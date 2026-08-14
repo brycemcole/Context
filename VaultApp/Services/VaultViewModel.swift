@@ -783,6 +783,10 @@ final class VaultEntryTransferState: ObservableObject {
         var label: String
         var detail: String
         var state: State
+        var progress: Double? = nil
+        var currentItemName: String? = nil
+        var previewURL: URL? = nil
+        var systemImage = "arrow.triangle.2.circlepath"
 
         var isError: Bool { state == .failed }
         var isActive: Bool { state == .running }
@@ -790,16 +794,30 @@ final class VaultEntryTransferState: ObservableObject {
     @Published var operations: [Operation] = []
     @Published var activeOperationCount: Int = 0
     private var cancellationHandlers: [UUID: () -> Void] = [:]
+    private var cancelledOperationIDs: Set<UUID> = []
 
     @discardableResult
     func log(
         _ label: String,
         detail: String = "",
         isError: Bool = false,
+        progress: Double? = nil,
+        currentItemName: String? = nil,
+        previewURL: URL? = nil,
+        systemImage: String = "arrow.triangle.2.circlepath",
         cancellation: (() -> Void)? = nil
     ) -> UUID {
         let id = UUID()
-        let op = Operation(id: id, label: label, detail: detail, state: isError ? .failed : .running)
+        let op = Operation(
+            id: id,
+            label: label,
+            detail: detail,
+            state: isError ? .failed : .running,
+            progress: progress,
+            currentItemName: currentItemName,
+            previewURL: previewURL,
+            systemImage: systemImage
+        )
         operations.append(op)
         if operations.count > 50 { operations.removeFirst(operations.count - 50) }
         if !isError {
@@ -809,8 +827,26 @@ final class VaultEntryTransferState: ObservableObject {
         return id
     }
 
+    func update(
+        _ id: UUID,
+        label: String? = nil,
+        detail: String? = nil,
+        progress: Double? = nil,
+        currentItemName: String? = nil,
+        previewURL: URL? = nil,
+        systemImage: String? = nil
+    ) {
+        guard let index = operations.firstIndex(where: { $0.id == id && $0.isActive }) else { return }
+        if let label { operations[index].label = label }
+        if let detail { operations[index].detail = detail }
+        if let progress { operations[index].progress = min(max(progress, 0), 1) }
+        if let currentItemName { operations[index].currentItemName = currentItemName }
+        if let previewURL { operations[index].previewURL = previewURL }
+        if let systemImage { operations[index].systemImage = systemImage }
+    }
+
     func complete(_ label: String, detail: String = "") {
-        operations.append(Operation(id: UUID(), label: "✓ \(label)", detail: detail, state: .completed))
+        operations.append(Operation(id: UUID(), label: "✓ \(label)", detail: detail, state: .completed, systemImage: "checkmark.circle.fill"))
         if operations.count > 50 { operations.removeFirst(operations.count - 50) }
         activeOperationCount = max(0, activeOperationCount - 1)
     }
@@ -819,6 +855,7 @@ final class VaultEntryTransferState: ObservableObject {
         guard let index = operations.firstIndex(where: { $0.id == id && $0.isActive }) else { return }
         operations[index].state = .completed
         operations[index].label = "✓ \(label ?? operations[index].label)"
+        operations[index].progress = 1
         if !detail.isEmpty { operations[index].detail = detail }
         cancellationHandlers[id] = nil
         activeOperationCount = max(0, activeOperationCount - 1)
@@ -826,7 +863,7 @@ final class VaultEntryTransferState: ObservableObject {
 
     func fail(_ label: String, error: Error) {
         let msg = error.localizedDescription
-        operations.append(Operation(id: UUID(), label: "✗ \(label)", detail: msg, state: .failed))
+        operations.append(Operation(id: UUID(), label: "✗ \(label)", detail: msg, state: .failed, systemImage: "exclamationmark.triangle.fill"))
         if operations.count > 50 { operations.removeFirst(operations.count - 50) }
         activeOperationCount = max(0, activeOperationCount - 1)
     }
@@ -842,9 +879,12 @@ final class VaultEntryTransferState: ObservableObject {
 
     func canCancel(_ id: UUID) -> Bool { cancellationHandlers[id] != nil }
 
+    func isCancellationRequested(_ id: UUID) -> Bool { cancelledOperationIDs.contains(id) }
+
     func cancel(_ id: UUID) {
         guard let cancellation = cancellationHandlers.removeValue(forKey: id),
               let index = operations.firstIndex(where: { $0.id == id && $0.isActive }) else { return }
+        cancelledOperationIDs.insert(id)
         cancellation()
         operations[index].state = .cancelled
         operations[index].label = "Cancelled: \(operations[index].label)"
@@ -853,6 +893,12 @@ final class VaultEntryTransferState: ObservableObject {
 
     func cancelAll() {
         for id in Array(cancellationHandlers.keys) { cancel(id) }
+    }
+
+    func clearCompleted() {
+        let removedIDs = Set(operations.filter { !$0.isActive }.map(\.id))
+        operations.removeAll { !$0.isActive }
+        cancelledOperationIDs.subtract(removedIDs)
     }
 }
 
@@ -2271,7 +2317,15 @@ final class VaultViewModel: ObservableObject {
         isBusy = true
         errorMessage = nil
         defer { isBusy = false }
-        let importOperationID = entryTransferState.log("Importing \(urls.count) item(s)", detail: "Encrypting and saving")
+        let importOperationID = entryTransferState.log(
+            "Importing \(urls.count) item(s)",
+            detail: "Preparing the first item",
+            progress: 0,
+            currentItemName: urls.first?.lastPathComponent,
+            previewURL: urls.first,
+            systemImage: "doc.fill",
+            cancellation: {}
+        )
         let existingIDs = Set(manifest.entries.map(\.id))
         let resolvedDestinationFolderID = destinationFolderID ?? selectedFolderID
         let total = urls.count
@@ -2279,8 +2333,15 @@ final class VaultViewModel: ObservableObject {
         var failedNames: [String] = []
 
         for (index, url) in urls.enumerated() {
-            guard !Task.isCancelled else { break }
+            guard !Task.isCancelled, !entryTransferState.isCancellationRequested(importOperationID) else { break }
             let itemNumber = index + 1
+            entryTransferState.update(
+                importOperationID,
+                detail: "Encrypting item \(itemNumber) of \(total)",
+                progress: Double(index) / Double(total),
+                currentItemName: url.lastPathComponent,
+                previewURL: url
+            )
             let previousIDs = Set(manifest.entries.map(\.id))
             transferProgress = Double(index) / Double(total)
             syncStatus = "Encrypting item \(itemNumber) of \(total)"
@@ -2334,7 +2395,9 @@ final class VaultViewModel: ObservableObject {
         statusMessage = duplicateCount == 0
             ? "Imported \(newCount) of \(urls.count) item\(urls.count == 1 ? "" : "s") sequentially."
             : "Imported \(newCount) new item\(newCount == 1 ? "" : "s"); \(duplicateCount) duplicate\(duplicateCount == 1 ? "" : "s") staged temporarily."
-        if imported > 0 {
+        if entryTransferState.isCancellationRequested(importOperationID) {
+            statusMessage = "Import stopped after \(imported) of \(urls.count) items."
+        } else if imported > 0 {
             entryTransferState.complete(importOperationID, label: "Import done", detail: "\(newCount) of \(urls.count) imported sequentially")
         } else {
             entryTransferState.fail(importOperationID, error: URLError(.cannotWriteToFile))
@@ -2703,9 +2766,19 @@ final class VaultViewModel: ObservableObject {
         defer { Task { await linkMetadataLimiter.release() } }
         guard !Task.isCancelled else { return }
 
+        let resolveOperationID: UUID?
         if isMediaLink {
             let host = url.host ?? "unknown"
-            entryTransferState.log("Resolving: \(entry.originalName)", detail: host)
+            resolveOperationID = entryTransferState.log(
+                "Resolving: \(entry.originalName)",
+                detail: host,
+                currentItemName: entry.originalName,
+                previewURL: url,
+                systemImage: "network",
+                cancellation: {}
+            )
+        } else {
+            resolveOperationID = nil
         }
 
         var title: String?
@@ -2849,9 +2922,14 @@ final class VaultViewModel: ObservableObject {
             }
         }
 
+        if let resolveOperationID, entryTransferState.isCancellationRequested(resolveOperationID) {
+            return
+        }
         guard mediaLinkResolved else {
             linkMetadataRetryAfter[entry.id] = Date().addingTimeInterval(isTweet ? 15 * 60 : 5 * 60)
-            entryTransferState.fail("Resolve \(entry.originalName)", error: URLError(.cannotLoadFromNetwork))
+            if let resolveOperationID {
+                entryTransferState.fail(resolveOperationID, error: URLError(.cannotLoadFromNetwork))
+            }
             return
         }
         linkMetadataRetryAfter.removeValue(forKey: entry.id)
@@ -2869,20 +2947,32 @@ final class VaultViewModel: ObservableObject {
                 clearResolvedVideoURL: isBunkr
             )
             guard committed else {
-                if isMediaLink {
-                    entryTransferState.complete("Skipped: \(entry.originalName)", detail: "Entry changed before metadata finished")
+                if let resolveOperationID {
+                    entryTransferState.complete(
+                        resolveOperationID,
+                        label: "Skipped: \(entry.originalName)",
+                        detail: "Entry changed before metadata finished"
+                    )
                 }
                 return
             }
             thumbnailCache.removeValue(forKey: entry.id)
             if isMediaLink {
                 if resolvedVideoURL != nil {
-                    entryTransferState.complete("Resolved: \(entry.originalName)", detail: "Video URL saved — downloading")
+                    if let resolveOperationID {
+                        entryTransferState.complete(
+                            resolveOperationID,
+                            label: "Resolved: \(entry.originalName)",
+                            detail: "Video URL saved — downloading"
+                        )
+                    }
                 } else {
                     let detail = isBunkr
                         ? "Album ready — open to choose media"
                         : "No video found — using thumbnail"
-                    entryTransferState.complete("Resolved: \(entry.originalName)", detail: detail)
+                    if let resolveOperationID {
+                        entryTransferState.complete(resolveOperationID, label: "Resolved: \(entry.originalName)", detail: detail)
+                    }
                 }
             }
             // Auto-download video in background if URL was resolved
@@ -2899,6 +2989,9 @@ final class VaultViewModel: ObservableObject {
                 }
             }
         } catch {
+            if let resolveOperationID {
+                entryTransferState.fail(resolveOperationID, error: error)
+            }
             // Keep the saved link usable when a site blocks metadata requests.
         }
     }
@@ -2914,19 +3007,32 @@ final class VaultViewModel: ObservableObject {
         guard let folderURL, let key else { return true }
         if let retryAfter = linkMetadataRetryAfter[entry.id], retryAfter > Date() { return true }
 
-        entryTransferState.log("Archiving: \(entry.originalName)", detail: provider)
+        let operationID = entryTransferState.log(
+            "Archiving: \(entry.originalName)",
+            detail: provider,
+            currentItemName: entry.linkTitle ?? entry.originalName,
+            previewURL: sourceURL,
+            systemImage: "archivebox.fill",
+            cancellation: {}
+        )
         guard var fetchedPayload = await resolveSharedMedia(from: sourceURL) else {
             linkMetadataRetryAfter[entry.id] = Date().addingTimeInterval(provider == "X" ? 15 * 60 : 10 * 60)
+            entryTransferState.fail(operationID, error: URLError(.cannotLoadFromNetwork))
             return true
         }
+        guard !entryTransferState.isCancellationRequested(operationID) else { return true }
         fetchedPayload.capturedAt = fetchedPayload.capturedAt ?? entry.capturedAt
         fetchedPayload.sourceApplication = fetchedPayload.sourceApplication ?? entry.sourceApplication
         let payload = fetchedPayload
 
         await importGate.acquire()
         defer { Task { await importGate.release() } }
-        guard !Task.isCancelled else { return true }
+        guard !Task.isCancelled else {
+            entryTransferState.complete(operationID, label: "Archive deferred", detail: "The link remains saved")
+            return true
+        }
         guard manifest.entries.contains(where: { $0.id == entry.id && $0.kind == .link }) else {
+            entryTransferState.complete(operationID, label: "Archive skipped", detail: "The saved link changed")
             return true
         }
 
@@ -2942,18 +3048,23 @@ final class VaultViewModel: ObservableObject {
                     key: key,
                     currentManifest: currentManifest
                 )
-            }) else { return true }
+            }) else {
+                entryTransferState.complete(operationID, label: "Archive deferred", detail: "The link remains saved")
+                return true
+            }
             manifest = migrated
             linkMetadataRetryAfter.removeValue(forKey: entry.id)
             thumbnailCache.removeValue(forKey: entry.id)
             entryTransferState.complete(
-                "Archived: \(entry.originalName)",
-                detail: "Saved as a (provider) post"
+                operationID,
+                label: "Archived: \(entry.originalName)",
+                detail: "Saved as a \(provider) post"
             )
-            syncStatus = localSaveStatus("Archived (provider) post")
+            syncStatus = localSaveStatus("Archived \(provider) post")
             scheduleICloudUploadMonitoring()
         } catch {
             linkMetadataRetryAfter[entry.id] = Date().addingTimeInterval(provider == "X" ? 15 * 60 : 10 * 60)
+            entryTransferState.fail(operationID, error: error)
         }
         return true
     }
@@ -2966,15 +3077,25 @@ final class VaultViewModel: ObservableObject {
         let candidates = manifest.entries.filter { $0.deletedAt == nil && $0.kind == .link }
         guard !candidates.isEmpty else { return }
 
-        entryTransferState.log(
+        let operationID = entryTransferState.log(
             "Checking saved links",
-            detail: "Looking for social posts among \(candidates.count) link\(candidates.count == 1 ? "" : "s")"
+            detail: "Looking for social posts among \(candidates.count) link\(candidates.count == 1 ? "" : "s")",
+            progress: 0,
+            currentItemName: candidates.first?.originalName,
+            systemImage: "link",
+            cancellation: {}
         )
         var eligibleCount = 0
         var migratedCount = 0
 
-        for entry in candidates {
-            guard !Task.isCancelled else { return }
+        for (index, entry) in candidates.enumerated() {
+            guard !Task.isCancelled, !entryTransferState.isCancellationRequested(operationID) else { return }
+            entryTransferState.update(
+                operationID,
+                detail: "Checking link \(index + 1) of \(candidates.count)",
+                progress: Double(index) / Double(candidates.count),
+                currentItemName: entry.originalName
+            )
             guard manifest.entries.contains(where: { $0.id == entry.id && $0.kind == .link }) else { continue }
             guard let sourceURL = await storedLinkURL(for: entry),
                   socialArchiveProvider(for: sourceURL) != nil else { continue }
@@ -2985,10 +3106,12 @@ final class VaultViewModel: ObservableObject {
             }
         }
 
-        guard eligibleCount > 0 else { return }
         entryTransferState.complete(
-            "Saved link check complete",
-            detail: migratedCount == 0
+            operationID,
+            label: "Saved link check complete",
+            detail: eligibleCount == 0
+                ? "No social posts found"
+                : migratedCount == 0
                 ? "No social links could be archived yet"
                 : "Archived \(migratedCount) of \(eligibleCount) social link\(eligibleCount == 1 ? "" : "s")"
         )
@@ -3373,7 +3496,12 @@ final class VaultViewModel: ObservableObject {
         guard let items = try? VaultShareInbox.pendingItems(), !items.isEmpty else { return }
         let importOperationID = entryTransferState.log(
             "Importing \(items.count) shared item\(items.count == 1 ? "" : "s")",
-            detail: "Importing shared items sequentially"
+            detail: "Preparing the first shared item",
+            progress: 0,
+            currentItemName: items.first?.metadata.originalName,
+            previewURL: items.first?.dataURL,
+            systemImage: "square.and.arrow.down.fill",
+            cancellation: {}
         )
         isBusy = true
         transferProgress = 0.05
@@ -3392,7 +3520,14 @@ final class VaultViewModel: ObservableObject {
         var importedCount = 0
         var failedNames: [String] = []
         for (index, item) in items.enumerated() {
-            guard !Task.isCancelled else { break }
+            guard !Task.isCancelled, !entryTransferState.isCancellationRequested(importOperationID) else { break }
+            entryTransferState.update(
+                importOperationID,
+                detail: "Importing shared item \(index + 1) of \(items.count)",
+                progress: Double(index) / Double(items.count),
+                currentItemName: item.metadata.originalName,
+                previewURL: item.dataURL
+            )
             do {
                 let prepared = try await Task.detached(priority: .utility) {
                     let data = try Data(contentsOf: item.dataURL)
@@ -3498,9 +3633,13 @@ final class VaultViewModel: ObservableObject {
             }
         }
 
-        transferProgress = 1
+        transferProgress = entryTransferState.isCancellationRequested(importOperationID)
+            ? Double(importedCount) / Double(items.count)
+            : 1
         syncStatus = localSaveStatus("Received \(importedCount) shared item\(importedCount == 1 ? "" : "s")")
-        if importedCount > 0 {
+        if entryTransferState.isCancellationRequested(importOperationID) {
+            syncStatus = localSaveStatus("Shared import stopped")
+        } else if importedCount > 0 {
             entryTransferState.complete(
                 importOperationID,
                 label: "Imported \(importedCount) shared item\(importedCount == 1 ? "" : "s")",
@@ -3509,7 +3648,9 @@ final class VaultViewModel: ObservableObject {
         } else {
             entryTransferState.fail(importOperationID, error: URLError(.cannotWriteToFile))
         }
-        statusMessage = "Imported \(importedCount) item\(importedCount == 1 ? "" : "s") into Input sequentially."
+        statusMessage = entryTransferState.isCancellationRequested(importOperationID)
+            ? "Shared import stopped after \(importedCount) of \(items.count) items."
+            : "Imported \(importedCount) item\(importedCount == 1 ? "" : "s") into Input sequentially."
         if !failedNames.isEmpty {
             let sample = failedNames.prefix(3).joined(separator: ", ")
             entryTransferState.fail("Input import failures", error: URLError(.cannotWriteToFile))
@@ -5043,13 +5184,16 @@ final class VaultViewModel: ObservableObject {
         guard let localRoot = folderURL, let cloudRoot = cloudFolderURL else { return }
         let operationID = entryTransferState.log(
             "Syncing encrypted vault",
-            detail: "Local import is already complete; copying to iCloud in background"
+            detail: "Local import is already complete; copying to iCloud in background",
+            systemImage: "icloud.and.arrow.up.fill",
+            cancellation: { [weak self] in self?.cloudSyncTask?.cancel() }
         )
         syncStatus = "Syncing encrypted vault to iCloud…"
         do {
             let result = try await Task.detached(priority: .utility) {
                 try VaultSyncService.synchronize(localRoot: localRoot, cloudRoot: cloudRoot)
             }.value
+            try Task.checkCancellation()
             guard generation == cloudSyncGeneration else {
                 entryTransferState.complete(
                     operationID,

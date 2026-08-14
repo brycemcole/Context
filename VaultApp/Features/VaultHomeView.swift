@@ -4815,29 +4815,78 @@ private struct OperationsLogSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var transferState: VaultEntryTransferState
 
+    private var activeOperations: [VaultEntryTransferState.Operation] {
+        transferState.operations.filter(\.isActive).reversed()
+    }
+
+    private var finishedOperations: [VaultEntryTransferState.Operation] {
+        transferState.operations.filter { !$0.isActive }.reversed()
+    }
+
     var body: some View {
         NavigationStack {
             List {
-                if transferState.activeOperationCount > 0 {
-                    Section("Active") {
+                if !activeOperations.isEmpty {
+                    Section {
+                        ForEach(activeOperations) { operation in
+                            HStack(alignment: .center, spacing: 12) {
+                                OperationThumbnail(operation: operation)
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text(operation.label)
+                                        .font(.subheadline.weight(.semibold))
+                                        .lineLimit(2)
+                                    if let currentItemName = operation.currentItemName {
+                                        Text(currentItemName)
+                                            .font(.caption)
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(2)
+                                    }
+                                    if !operation.detail.isEmpty {
+                                        Text(operation.detail)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(2)
+                                    }
+                                    if let progress = operation.progress {
+                                        ProgressView(value: progress)
+                                            .tint(.accentColor)
+                                    } else {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                    }
+                                }
+                                if transferState.canCancel(operation.id) {
+                                    Button(role: .destructive) { transferState.cancel(operation.id) } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.title3)
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .accessibilityLabel("Cancel \(operation.label)")
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    } header: {
                         HStack {
-                            ProgressView().controlSize(.small)
-                            Text("\(transferState.activeOperationCount) operation(s) running")
-                                .foregroundStyle(.secondary)
+                            Text("Active")
                             Spacer()
-                            if transferState.operations.contains(where: { $0.isActive && transferState.canCancel($0.id) }) {
+                            if activeOperations.contains(where: { transferState.canCancel($0.id) }) {
                                 Button("Cancel All", role: .destructive) { transferState.cancelAll() }
+                                    .textCase(nil)
                             }
                         }
                     }
                 }
                 Section("Activity Log") {
-                    if transferState.operations.isEmpty {
+                    if finishedOperations.isEmpty {
                         Text("No activity yet")
                             .foregroundStyle(.secondary)
                     } else {
-                        ForEach(transferState.operations.reversed()) { op in
+                        ForEach(finishedOperations) { op in
                             HStack(alignment: .top, spacing: 12) {
+                                Image(systemName: op.systemImage)
+                                    .frame(width: 24, height: 24)
+                                    .foregroundStyle(op.isError ? .red : .secondary)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(op.label)
                                         .font(.subheadline)
@@ -4854,10 +4903,6 @@ private struct OperationsLogSheet: View {
                                         .foregroundStyle(.tertiary)
                                 }
                                 Spacer()
-                                if op.isActive, transferState.canCancel(op.id) {
-                                    Button("Cancel", role: .destructive) { transferState.cancel(op.id) }
-                                        .buttonStyle(.borderless)
-                                }
                             }
                             .padding(.vertical, 2)
                         }
@@ -4869,12 +4914,62 @@ private struct OperationsLogSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Clear") { transferState.operations.removeAll() }
-                        .disabled(transferState.operations.isEmpty)
+                    Button("Clear") { transferState.clearCompleted() }
+                        .disabled(finishedOperations.isEmpty)
                 }
             }
         }
         .presentationDetents([.medium, .large])
+    }
+}
+
+private struct OperationThumbnail: View {
+    @Environment(\.displayScale) private var displayScale
+    let operation: VaultEntryTransferState.Operation
+    @State private var localImage: UIImage?
+
+    var body: some View {
+        Group {
+            if let localImage {
+                Image(uiImage: localImage)
+                    .resizable()
+                    .scaledToFill()
+            } else if let previewURL = operation.previewURL, !previewURL.isFileURL {
+                AsyncImage(url: previewURL) { phase in
+                    if let image = phase.image {
+                        image.resizable().scaledToFill()
+                    } else {
+                        fallback
+                    }
+                }
+            } else {
+                fallback
+            }
+        }
+        .frame(width: 54, height: 54)
+        .background(.quaternary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .task(id: operation.previewURL) {
+            localImage = nil
+            guard let previewURL = operation.previewURL, previewURL.isFileURL else { return }
+            if let image = UIImage(contentsOfFile: previewURL.path) {
+                localImage = image
+                return
+            }
+            let request = QLThumbnailGenerator.Request(
+                fileAt: previewURL,
+                size: CGSize(width: 108, height: 108),
+                scale: displayScale,
+                representationTypes: .thumbnail
+            )
+            localImage = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request).uiImage
+        }
+    }
+
+    private var fallback: some View {
+        Image(systemName: operation.systemImage)
+            .font(.title2)
+            .foregroundStyle(.secondary)
     }
 }
 

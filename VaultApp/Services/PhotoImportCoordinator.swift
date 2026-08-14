@@ -31,6 +31,9 @@ final class PhotoImportCoordinator: ObservableObject {
         operationID = model.entryTransferState.log(
             "Importing Photos",
             detail: "\(queuedItemCount) item\(queuedItemCount == 1 ? "" : "s") queued",
+            progress: 0,
+            currentItemName: "Waiting for Photos",
+            systemImage: "photo.on.rectangle.angled",
             cancellation: { [weak self] in self?.cancelDrain() }
         )
         drainTask = Task { await drain(model: model) }
@@ -59,6 +62,16 @@ final class PhotoImportCoordinator: ObservableObject {
             for (index, item) in batch.items.enumerated() {
                 guard !Task.isCancelled else { break }
                 model.syncStatus = "Preparing import • \(queuedItemCount) remaining"
+                if let operationID {
+                    let completedCount = importedCount
+                    let totalCount = completedCount + queuedItemCount
+                    model.entryTransferState.update(
+                        operationID,
+                        detail: "Preparing item \(completedCount + 1) of \(totalCount)",
+                        progress: totalCount == 0 ? 0 : Double(completedCount) / Double(totalCount),
+                        currentItemName: "Photo or video \(index + 1)"
+                    )
+                }
 
                 defer { queuedItemCount = max(0, queuedItemCount - 1) }
                 guard let data = try? await item.loadTransferable(type: Data.self) else { continue }
@@ -97,6 +110,16 @@ final class PhotoImportCoordinator: ObservableObject {
                     destinationFolderID: batch.destinationFolderID
                 )
                 if didImport { importedCount += 1 }
+                if let operationID {
+                    let remainingCount = max(0, queuedItemCount - 1)
+                    let totalCount = importedCount + remainingCount
+                    model.entryTransferState.update(
+                        operationID,
+                        detail: "Imported \(importedCount); \(remainingCount) remaining",
+                        progress: totalCount == 0 ? 1 : Double(importedCount) / Double(totalCount),
+                        currentItemName: payload.originalName
+                    )
+                }
             }
         }
 
