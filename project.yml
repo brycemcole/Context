@@ -1,0 +1,99 @@
+name: VaultApp
+options:
+  minimumXcodeGenVersion: 2.45.0
+  deploymentTarget:
+    iOS: "26.0"
+settings:
+  base:
+    SWIFT_VERSION: 6.0
+    SWIFT_STRICT_CONCURRENCY: complete
+    IPHONEOS_DEPLOYMENT_TARGET: "26.0"
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: A792L5W262
+packages:
+  ZIPFoundation:
+    url: https://github.com/weichsel/ZIPFoundation.git
+    from: 0.9.20
+  AMSMB2:
+    url: https://github.com/amosavian/AMSMB2.git
+    from: 4.0.3
+targets:
+  VaultApp:
+    type: application
+    platform: iOS
+    sources:
+      - path: VaultApp
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_NAME: VaultApp
+        PRODUCT_BUNDLE_IDENTIFIER: com.bryce.vault
+        CODE_SIGN_ENTITLEMENTS: VaultApp/VaultApp.entitlements
+        INFOPLIST_FILE: VaultApp/Info.plist
+        MARKETING_VERSION: 1.0
+        CURRENT_PROJECT_VERSION: 4
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        IPHONEOS_DEPLOYMENT_TARGET: "26.0"
+    dependencies:
+      - target: StorageShare
+        embed: true
+      - package: ZIPFoundation
+      - package: AMSMB2
+        embed: true
+  StorageShare:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: ShareExtension
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_NAME: StorageShare
+        PRODUCT_BUNDLE_IDENTIFIER: com.bryce.vault.ShareExtension
+        CODE_SIGN_ENTITLEMENTS: ShareExtension/ShareExtension.entitlements
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: ShareExtension/Info.plist
+        MARKETING_VERSION: 1.0
+        CURRENT_PROJECT_VERSION: 4
+        SKIP_INSTALL: YES
+        TARGETED_DEVICE_FAMILY: "1,2"
+        IPHONEOS_DEPLOYMENT_TARGET: "26.0"
+  VaultAppTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: VaultAppTests
+    dependencies:
+      - target: VaultApp
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.bryce.vault.tests
+        GENERATE_INFOPLIST_FILE: YES
+        IPHONEOS_DEPLOYMENT_TARGET: "26.0"
+  VaultAppUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: VaultAppUITests
+    dependencies:
+      - target: VaultApp
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.bryce.vault.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: VaultApp
+        IPHONEOS_DEPLOYMENT_TARGET: "26.0"
+schemes:
+  VaultApp:
+    build:
+      targets:
+        VaultApp: all
+        VaultAppTests: [test]
+        VaultAppUITests: [test]
+    test:
+      gatherCoverageData: false
+      targets:
+        - VaultAppTests
+        - VaultAppUITests

@@ -1,0 +1,318 @@
+import XCTest
+@testable import VaultApp
+
+/// Covers the pure decision layers added alongside the security, search,
+/// retention, and backup work. These are deliberately logic-only tests: they
+/// need no vault on disk, no scene, and no network.
+final class VaultSearchAndPolicyTests: XCTestCase {
+
+    // MARK: - Search parsing
+
+    func testParsesScopedTokensAndFreeText() {
+        let query = VaultSearchQuery.parse("kind:video tag:receipts is:favorite quarterly report")
+
+        XCTAssertEqual(query.kinds, [.video])
+        XCTAssertTrue(query.requiresFavorite)
+        XCTAssertEqual(
+            query.terms.map(\.text).sorted(),
+            ["quarterly", "receipts", "report"]
+        )
+        XCTAssertEqual(query.terms.first { $0.text == "receipts" }?.field, .tag)
+        XCTAssertNil(query.terms.first { $0.text == "quarterly" }?.field)
+    }
+
+    func testUnknownPrefixIsTreatedAsLiteralSoURLsKeepWorking() {
+        let query = VaultSearchQuery.parse("https://example.com/thing")
+
+        XCTAssertEqual(query.terms.count, 1)
+        XCTAssertNil(query.terms.first?.field)
+        XCTAssertEqual(query.terms.first?.text, "https://example.com/thing")
+    }
+
+    func testNegatedURLLiteralRemainsNegated() {
+        let query = VaultSearchQuery.parse("-https://example.com/thing")
+
+        XCTAssertEqual(query.terms.count, 1)
+        XCTAssertEqual(query.terms.first?.text, "https://example.com/thing")
+        XCTAssertTrue(query.terms.first?.isNegated == true)
+    }
+
+    func testQuotedPhraseStaysASingleTerm() {
+        let query = VaultSearchQuery.parse("\"annual review\"")
+
+        XCTAssertEqual(query.terms.map(\.text), ["annual review"])
+    }
+
+    func testNegatedStructuredFiltersRemainExclusions() {
+        let query = VaultSearchQuery.parse("-kind:video -is:favorite -has:text -has:notes")
+
+        XCTAssertEqual(query.excludedKinds, [.video])
+        XCTAssertTrue(query.excludesFavorite)
+        XCTAssertTrue(query.excludesText)
+        XCTAssertTrue(query.excludesNotes)
+        XCTAssertTrue(query.kinds.isEmpty)
+        XCTAssertFalse(query.requiresFavorite)
+    }
+
+    // MARK: - Search ranking
+
+    func testNameMatchOutranksRecognizedTextMatch() {
+        let named = document(name: "invoice-2026.pdf", text: "unrelated body copy")
+        let bodyOnly = document(name: "scan-0001.pdf", text: "this invoice covers March")
+        let query = VaultSearchQuery.parse("invoice")
+
+        let namedMatch = VaultSearchEngine.match(document: named, query: query)
+        let bodyMatch = VaultSearchEngine.match(document: bodyOnly, query: query)
+
+        XCTAssertNotNil(namedMatch)
+        XCTAssertNotNil(bodyMatch)
+        XCTAssertGreaterThan(
+            try XCTUnwrap(namedMatch).score,
+            try XCTUnwrap(bodyMatch).score
+        )
+    }
+
+    func testTextMatchProducesExplanatorySnippet() throws {
+        let doc = document(
+            name: "scan.pdf",
+            text: "The warranty period begins on delivery and lasts twenty four months from that date."
+        )
+        let match = try XCTUnwrap(
+            VaultSearchEngine.match(document: doc, query: VaultSearchQuery.parse("warranty"))
+        )
+
+        XCTAssertEqual(match.matchedFields, [.text])
+        let snippet = try XCTUnwrap(match.snippet)
+        XCTAssertTrue(snippet.contains("warranty"), snippet)
+    }
+
+    func testEveryTermMustMatchAndKindFilterExcludes() {
+        let doc = document(name: "invoice-2026.pdf", text: "", kind: .document)
+
+        XCTAssertNil(VaultSearchEngine.match(
+            document: doc,
+            query: VaultSearchQuery.parse("invoice missingword")
+        ))
+        XCTAssertNil(VaultSearchEngine.match(
+            document: doc,
+            query: VaultSearchQuery.parse("kind:video invoice")
+        ))
+        XCTAssertNotNil(VaultSearchEngine.match(
+            document: doc,
+            query: VaultSearchQuery.parse("kind:document invoice")
+        ))
+    }
+
+    func testNegatedTermExcludesMatchingDocument() {
+        let doc = document(name: "invoice-draft.pdf", text: "")
+
+        XCTAssertNil(VaultSearchEngine.match(
+            document: doc,
+            query: VaultSearchQuery.parse("invoice -draft")
+        ))
+        XCTAssertNotNil(VaultSearchEngine.match(
+            document: doc,
+            query: VaultSearchQuery.parse("invoice -final")
+        ))
+    }
+
+    func testNegatedStructuredFiltersExcludeOnlyMatchingDocuments() {
+        let favoriteVideo = document(
+            name: "favorite.mov",
+            text: "spoken words",
+            kind: .video,
+            isFavorite: true
+        )
+        let plainDocument = document(name: "plain.pdf", text: "", kind: .document)
+
+        XCTAssertNil(VaultSearchEngine.match(
+            document: favoriteVideo,
+            query: VaultSearchQuery.parse("-kind:video")
+        ))
+        XCTAssertNil(VaultSearchEngine.match(
+            document: favoriteVideo,
+            query: VaultSearchQuery.parse("-is:favorite")
+        ))
+        XCTAssertNotNil(VaultSearchEngine.match(
+            document: plainDocument,
+            query: VaultSearchQuery.parse("-kind:video -is:favorite -has:text")
+        ))
+    }
+
+    func testTranscriptStillCountsAsTextWhenOCRFieldIsWhitespace() {
+        var source = entry(name: "recording.m4a", kind: .audio)
+        source.ocrText = "   \n"
+        source.transcriptText = "searchable spoken words"
+
+        let doc = VaultSearchDocument.make(entry: source, folderPath: "Audio")
+
+        XCTAssertTrue(doc.hasText)
+        XCTAssertNotNil(VaultSearchEngine.match(
+            document: doc,
+            query: VaultSearchQuery.parse("has:text spoken")
+        ))
+    }
+
+    func testEmptyQueryMatchesEverything() {
+        let doc = document(name: "anything.pdf", text: "")
+        XCTAssertNotNil(VaultSearchEngine.match(document: doc, query: VaultSearchQuery.parse("   ")))
+    }
+
+    // MARK: - Session lock posture
+
+    func testBackgroundedSessionRequiresReauthenticationOnlyAfterTimeout() {
+        let backgrounded = Date()
+
+        XCTAssertFalse(ContextSecurityPolicy.requiresReauthentication(
+            backgroundedAt: backgrounded,
+            now: backgrounded.addingTimeInterval(60),
+            interval: .fiveMinutes
+        ))
+        XCTAssertTrue(ContextSecurityPolicy.requiresReauthentication(
+            backgroundedAt: backgrounded,
+            now: backgrounded.addingTimeInterval(301),
+            interval: .fiveMinutes
+        ))
+    }
+
+    func testNeverIntervalAndAbsentTimestampNeverLock() {
+        let backgrounded = Date()
+
+        XCTAssertFalse(ContextSecurityPolicy.requiresReauthentication(
+            backgroundedAt: backgrounded,
+            now: backgrounded.addingTimeInterval(60 * 60 * 24),
+            interval: .never
+        ))
+        XCTAssertFalse(ContextSecurityPolicy.requiresReauthentication(
+            backgroundedAt: nil,
+            now: Date(),
+            interval: .immediately
+        ))
+    }
+
+    func testImmediateIntervalLocksAsSoonAsTheAppLeaves() {
+        let backgrounded = Date()
+        XCTAssertTrue(ContextSecurityPolicy.requiresReauthentication(
+            backgroundedAt: backgrounded,
+            now: backgrounded,
+            interval: .immediately
+        ))
+    }
+
+    func testIdleLockIgnoresImmediateSoAnActiveSessionIsNeverInterrupted() {
+        let interaction = Date()
+        XCTAssertFalse(ContextSecurityPolicy.requiresIdleReauthentication(
+            lastInteractionAt: interaction,
+            now: interaction.addingTimeInterval(600),
+            interval: .immediately
+        ))
+        XCTAssertTrue(ContextSecurityPolicy.requiresIdleReauthentication(
+            lastInteractionAt: interaction,
+            now: interaction.addingTimeInterval(600),
+            interval: .fiveMinutes
+        ))
+    }
+
+    // MARK: - Trash retention
+
+    func testOnlyEntriesPastTheRetentionWindowExpire() {
+        let now = Date()
+        let fresh = entry(name: "fresh", deletedAt: now.addingTimeInterval(-60 * 60 * 24 * 3))
+        let stale = entry(name: "stale", deletedAt: now.addingTimeInterval(-60 * 60 * 24 * 45))
+        let active = entry(name: "active", deletedAt: nil)
+
+        let expired = VaultTrashRetention.expiredEntryIDs(
+            in: [fresh, stale, active],
+            retention: .thirtyDays,
+            now: now
+        )
+
+        XCTAssertEqual(expired, [stale.id])
+    }
+
+    func testKeepForeverNeverExpiresAnything() {
+        let now = Date()
+        let ancient = entry(name: "ancient", deletedAt: now.addingTimeInterval(-60 * 60 * 24 * 3650))
+
+        XCTAssertTrue(VaultTrashRetention.expiredEntryIDs(
+            in: [ancient],
+            retention: .forever,
+            now: now
+        ).isEmpty)
+    }
+
+    // MARK: - Link health
+
+    func testOnlyStaleLinksAreRecheckCandidates() {
+        let now = Date()
+        var recent = entry(name: "https://example.com/a", kind: .link)
+        recent.linkLastCheckedAt = now.addingTimeInterval(-60 * 60 * 24)
+        var stale = entry(name: "https://example.com/b", kind: .link)
+        stale.linkLastCheckedAt = now.addingTimeInterval(-60 * 60 * 24 * 30)
+        let neverChecked = entry(name: "https://example.com/c", kind: .link)
+        let photo = entry(name: "photo.heic", kind: .photo)
+
+        let candidates = VaultLinkHealthService.candidates(
+            in: [recent, stale, neverChecked, photo],
+            now: now
+        )
+
+        XCTAssertEqual(Set(candidates.map(\.id)), [stale.id, neverChecked.id])
+        // Least recently checked is examined first.
+        XCTAssertEqual(candidates.first?.id, neverChecked.id)
+    }
+
+    // MARK: - Audio classification
+
+    func testAudioContentBecomesTheAudioKind() {
+        XCTAssertEqual(VaultStore.kind(for: .mp3), .audio)
+        XCTAssertEqual(VaultStore.kind(for: .wav), .audio)
+        XCTAssertEqual(VaultStore.kind(for: .mpeg4Movie), .video)
+        XCTAssertEqual(VaultStore.kind(for: .pdf), .document)
+    }
+
+    func testAudioKindDecodesFromManifestJSONAndKeepsOlderValues() throws {
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        for kind in VaultItemKind.allCases {
+            let restored = try decoder.decode(
+                VaultItemKind.self,
+                from: try encoder.encode(kind)
+            )
+            XCTAssertEqual(restored, kind)
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func document(
+        name: String,
+        text: String,
+        kind: VaultItemKind = .document,
+        isFavorite: Bool = false
+    ) -> VaultSearchDocument {
+        var built = entry(name: name, kind: kind)
+        built.ocrText = text.isEmpty ? nil : text
+        built.isFavorite = isFavorite
+        return VaultSearchDocument.make(entry: built, folderPath: "Library Archive")
+    }
+
+    private func entry(
+        name: String,
+        kind: VaultItemKind = .document,
+        deletedAt: Date? = nil
+    ) -> VaultEntry {
+        VaultEntry(
+            id: UUID(),
+            originalName: name,
+            contentTypeIdentifier: "public.data",
+            importedAt: Date(),
+            plainByteCount: 1024,
+            encryptedByteCount: 2048,
+            blobName: "\(UUID().uuidString).vaultblob",
+            kind: kind,
+            folderID: nil,
+            deletedAt: deletedAt
+        )
+    }
+}
