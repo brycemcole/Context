@@ -8,8 +8,9 @@ struct VaultConfig: Codable, Equatable, Sendable {
     var vaultId: UUID
     var createdAt: Date
     var kdf: KDFConfig
-    /// A random data-encryption key, authenticated and wrapped by the PIN key.
-    /// Older version-1 vaults omit this and continue to use their derived key.
+    /// The master key wrapped by a PIN-derived key. Only vaults created before
+    /// Face ID unlock carry it, and it is deleted once the recovery code is
+    /// confirmed. Version-1 vaults never had one and derive the key directly.
     var wrappedMasterKeyBase64: String? = nil
     var recoveryKDF: KDFConfig? = nil
     var recoveryWrappedMasterKeyBase64: String? = nil
@@ -33,6 +34,9 @@ struct VaultHealthReport: Equatable, Sendable {
     var encryptedByteCount: Int64
     var missingFileNames: [String]
     var orphanedFileNames: [String]
+    /// Entries whose body lives only in the cloud mirror. Missing by design,
+    /// not an error, and never counted as unreferenced.
+    var cloudOnlyFileCount: Int = 0
 
     var isHealthy: Bool { missingFileNames.isEmpty }
 }
@@ -48,6 +52,10 @@ struct VaultIntegrityReport: Equatable, Sendable {
     var checkedByteCount: Int64
     var wasSampled: Bool
     var wasCancelled: Bool
+    /// Entries whose body lives only in the cloud mirror. They cannot be
+    /// decrypted locally without downloading the whole library back, so a
+    /// check reports them as skipped rather than verified or failed.
+    var skippedCloudOnlyCount: Int = 0
 
     var isHealthy: Bool { failedEntryIDs.isEmpty }
 }
@@ -61,6 +69,10 @@ struct VaultStorageBreakdown: Equatable, Sendable {
     var thumbnailByteCount: Int64
     var orphanedByteCount: Int64
     var byKind: [VaultItemKind: Int64]
+    /// Encrypted bodies that were removed locally after a verified copy
+    /// reached the cloud mirror. Already reclaimed, so it is reported
+    /// separately and never counted as reclaimable.
+    var cloudOnlyByteCount: Int64 = 0
 
     /// Bytes that can be recovered without losing anything the user still has.
     var reclaimableByteCount: Int64 { trashedByteCount + duplicateByteCount + orphanedByteCount }
@@ -97,6 +109,7 @@ struct VaultFolder: Codable, Identifiable, Equatable, Hashable, Sendable {
     /// keep decoding without a destructive migration; `nil` sorts last and
     /// falls back to the previous name/creation ordering.
     var sortIndex: Int? = nil
+    var deletedAt: Date? = nil
 
     var displayIconName: String { iconName ?? "folder.fill" }
     var privateFolder: Bool { isPrivate == true }
@@ -175,10 +188,32 @@ struct VaultEntry: Codable, Identifiable, Equatable, Hashable, Sendable {
     var linkLastCheckedAt: Date? = nil
     var linkLastStatusCode: Int? = nil
     var linkIsUnreachable: Bool? = nil
+    var pendingCompressionChoice: MediaCompressionChoice? = nil
+    /// Number of consecutive failed deferred-compression attempts. Bounded so
+    /// work that cannot finish (an iCloud source blob that never materializes)
+    /// stops being re-tried on every app launch rather than looping forever.
+    var compressionRetryCount: Int? = nil
+    /// Last time the user actually looked at or opened this item. Distinct
+    /// from `lastReadAt`, which only advances while paged reading is open.
+    /// Optional so historical encrypted manifests keep decoding.
+    var lastAccessedAt: Date? = nil
+    /// When the local encrypted body was removed because a byte-verified copy
+    /// already sat in the cloud mirror. `nil` means the body is on device or
+    /// was never tracked; the file system remains the authority for whether a
+    /// body is actually present.
+    var offloadedAt: Date? = nil
+    /// Set when the user asked for this body to stay on this iPhone via the
+    /// long-press Download action. Optional so historical manifests decode.
+    var pinnedLocally: Bool? = nil
 
     var favorite: Bool { isFavorite == true }
     var ephemeralDuplicate: Bool { isEphemeralDuplicate == true }
     var unreachableLink: Bool { linkIsUnreachable == true }
+    var offloadedToCloud: Bool { offloadedAt != nil }
+
+    /// Fallback ordering for storage decisions: a body that has never been
+    /// explicitly accessed is dated from when it arrived.
+    var lastAccessDate: Date { lastAccessedAt ?? lastReadAt ?? importedAt }
 
     var contentType: UTType {
         UTType(contentTypeIdentifier) ?? .data
@@ -195,8 +230,67 @@ struct VaultEntry: Codable, Identifiable, Equatable, Hashable, Sendable {
             ) == .orderedSame
     }
 
+    var isArchivableSocialPost: Bool {
+        if isSocialPostArchive { return true }
+        if let sourceURL, let url = URL(string: sourceURL.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            return ShareAttachmentPolicy.isArchivablePostURL(url)
+        }
+        if let url = URL(string: originalName.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            return ShareAttachmentPolicy.isArchivablePostURL(url)
+        }
+        let lower = originalName.lowercased()
+        if lower.contains("instagram.com") || lower.contains("x.com") || lower.contains("twitter.com") || lower.contains("reddit.com") || lower.contains("threads.net") {
+            return true
+        }
+        return false
+    }
+
+    /// A whole-page web archive captured from a saved link.
+    var isWebPageArchive: Bool {
+        contentTypeIdentifier == UTType.contextPage.identifier
+            || URL(fileURLWithPath: originalName).pathExtension.caseInsensitiveCompare(
+                WebPageArchiveService.fileExtension
+            ) == .orderedSame
+    }
+
+    var isBitcoinWallet: Bool {
+        kind == .wallet
+            || contentTypeIdentifier == UTType.contextBitcoinWallet.identifier
+            || URL(fileURLWithPath: originalName).pathExtension.caseInsensitiveCompare(
+                BitcoinWalletService.fileExtension
+            ) == .orderedSame
+    }
+
+    /// Notes written in-app. Matched like `isBitcoinWallet` so notes imported
+    /// by older builds (or written before the dedicated kind existed) still
+    /// open in the note editor.
+    var isSecureNote: Bool {
+        kind == .note
+            || contentTypeIdentifier == UTType.contextNote.identifier
+            || URL(fileURLWithPath: originalName).pathExtension.caseInsensitiveCompare(
+                VaultNoteService.fileExtension
+            ) == .orderedSame
+    }
+
     var displaySystemImage: String {
-        isSocialPostArchive ? "text.below.photo.fill" : kind.systemImage
+        if isBitcoinWallet {
+            if let subtitle = linkSubtitle {
+                if subtitle.localizedCaseInsensitiveContains("Ethereum") { return "diamond.fill" }
+                if subtitle.localizedCaseInsensitiveContains("XRP") { return "xmark.circle.fill" }
+                if subtitle.localizedCaseInsensitiveContains("Litecoin") { return "l.circle.fill" }
+                if subtitle.localizedCaseInsensitiveContains("Uniswap") { return "sparkles" }
+            }
+            if let title = linkTitle {
+                if title.localizedCaseInsensitiveContains("Ethereum") || title.localizedCaseInsensitiveContains("ETH") { return "diamond.fill" }
+                if title.localizedCaseInsensitiveContains("XRP") { return "xmark.circle.fill" }
+                if title.localizedCaseInsensitiveContains("Litecoin") || title.localizedCaseInsensitiveContains("LTC") { return "l.circle.fill" }
+                if title.localizedCaseInsensitiveContains("Uniswap") || title.localizedCaseInsensitiveContains("UNI") { return "sparkles" }
+            }
+            return "bitcoinsign.circle.fill"
+        }
+        if isSocialPostArchive { return "text.below.photo.fill" }
+        if isWebPageArchive { return "doc.richtext.fill" }
+        return kind.systemImage
     }
 }
 
@@ -264,6 +358,13 @@ enum VaultItemKind: String, Codable, CaseIterable, Sendable {
     /// existing audio files remain `.other` until they are re-imported or
     /// reclassified; decoding stays backward compatible either way.
     case audio
+    /// BIP39 seed stored as an encrypted Context wallet document. Older
+    /// manifests never wrote this value, so decoding stays backward compatible.
+    case wallet
+    /// Text written inside the app and stored as an encrypted Context note
+    /// document. Older manifests never wrote this value, so decoding stays
+    /// backward compatible either way.
+    case note
     case other
 
     var systemImage: String {
@@ -282,6 +383,10 @@ enum VaultItemKind: String, Codable, CaseIterable, Sendable {
             "doc.text"
         case .audio:
             "waveform"
+        case .wallet:
+            "bitcoinsign.circle.fill"
+        case .note:
+            "note.text"
         case .other:
             "doc"
         }
@@ -336,6 +441,8 @@ enum VaultError: LocalizedError, Sendable {
     case invalidPIN
     case biometricUnlockFailed
     case cryptoFailed
+    case pinRetired
+    case recoveryCodeMismatch
 
     var errorDescription: String? {
         switch self {
@@ -346,11 +453,11 @@ enum VaultError: LocalizedError, Sendable {
         case .missingKey:
             "Unlock storage first."
         case .invalidPassphrase:
-            "The PIN could not unlock this storage."
+            "That code could not unlock this storage."
         case .passphrasesDoNotMatch:
             "The passphrases do not match."
         case .weakPassphrase:
-            "Use at least 10 characters for the passphrase."
+            "Use at least 12 characters for the passphrase."
         case .invalidVaultConfig:
             "The storage configuration is missing or invalid."
         case .unreadableFile(let url):
@@ -362,9 +469,44 @@ enum VaultError: LocalizedError, Sendable {
         case .invalidPIN:
             "Enter a six-digit PIN."
         case .biometricUnlockFailed:
-            "Face ID could not unlock storage. Enter your PIN instead."
+            "Face ID could not unlock storage. Use your recovery code instead."
         case .cryptoFailed:
             "Encryption or decryption failed."
+        case .pinRetired:
+            "This storage no longer uses a PIN. Unlock with Face ID or your recovery code."
+        case .recoveryCodeMismatch:
+            "That recovery code does not match this storage."
         }
     }
+}
+
+/// Human-readable failures for background operations shown in the Activity
+/// log. Raw `URLError` codes surface as "NSURLErrorDomain error -2000",
+/// which tells the user nothing about what actually went wrong.
+enum VaultOperationError: LocalizedError, Sendable {
+    case linkUnreachable(String)
+    case mediaUnavailable(String)
+    case importFailed(count: Int)
+    case downloadFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .linkUnreachable(let provider):
+            "\(provider) didn’t return the post. It may be private, deleted, or rate limiting Context."
+        case .mediaUnavailable(let provider):
+            "No downloadable media was found in this \(provider) post."
+        case .importFailed(let count):
+            count == 1
+                ? "The item couldn’t be saved to your vault."
+                : "\(count) items couldn’t be saved to your vault."
+        case .downloadFailed(let name):
+            "The download for \(name) didn’t complete."
+        }
+    }
+}
+
+struct VaultImportFailure: LocalizedError, Sendable {
+    let message: String
+
+    var errorDescription: String? { message }
 }

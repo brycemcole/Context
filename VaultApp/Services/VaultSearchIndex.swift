@@ -171,6 +171,8 @@ struct VaultSearchQuery: Equatable, Sendable {
         case "book", "books", "ebook", "epub": .ebook
         case "doc", "docs", "document", "documents", "pdf": .document
         case "audio", "sound", "music", "voice": .audio
+        case "wallet", "wallets", "bitcoin", "btc", "seed": .wallet
+        case "note", "notes", "memo", "memos": .note
         case "other": .other
         default: nil
         }
@@ -205,6 +207,7 @@ struct VaultSearchDocument: Sendable {
     var isFavorite: Bool
     var hasText: Bool
     var hasNotes: Bool
+    var defaultFields: [VaultSearchField] = [.name]
 
     func value(for field: VaultSearchField) -> String? { fields[field] }
 
@@ -218,7 +221,8 @@ struct VaultSearchDocument: Sendable {
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
                 .joined(separator: " ")
-                .localizedLowercase
+            // Matching is case- and diacritic-insensitive, so a lowercased
+            // copy here would only double the corpus's memory footprint.
             guard !joined.isEmpty else { return }
             fields[field] = joined
         }
@@ -244,8 +248,59 @@ struct VaultSearchDocument: Sendable {
             },
             hasNotes: !(entry.userNotes ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-                .isEmpty
+                .isEmpty,
+            defaultFields: entry.isSocialPostArchive ? [.name, .title] : [.name]
         )
+    }
+}
+
+/// Cheap change signal for reusing a built `VaultSearchDocument`. Whole-entry
+/// equality byte-compared potentially hundreds of kilobytes of OCR text per
+/// entry per rebuild; bulk text only changes when its index stamp does —
+/// every writer updates `ocrIndexedAt`/`ocrVersion` (and the transcript
+/// pair) alongside the string — so the stamps plus the small metadata fields
+/// catch everything a document could reflect.
+struct VaultSearchReuseKey: Equatable, Sendable {
+    private let originalName: String
+    private let linkTitle: String?
+    private let linkSubtitle: String?
+    private let bookSeries: String?
+    private let bookTitle: String?
+    private let bookAuthor: String?
+    private let bookSummary: String?
+    private let tags: [String]?
+    private let userNotes: String?
+    private let sourceURL: String?
+    private let sourceApplication: String?
+    private let kindRawValue: String
+    private let favorite: Bool
+    private let isSocialPostArchive: Bool
+    private let folderPath: String
+    private let textStamps: String
+
+    init(entry: VaultEntry, folderPath: String) {
+        originalName = entry.originalName
+        linkTitle = entry.linkTitle
+        linkSubtitle = entry.linkSubtitle
+        bookSeries = entry.bookSeries
+        bookTitle = entry.bookTitle
+        bookAuthor = entry.bookAuthor
+        bookSummary = entry.bookSummary
+        tags = entry.tags
+        userNotes = entry.userNotes
+        sourceURL = entry.sourceURL
+        sourceApplication = entry.sourceApplication
+        kindRawValue = entry.kind.rawValue
+        favorite = entry.favorite
+        isSocialPostArchive = entry.isSocialPostArchive
+        self.folderPath = folderPath
+        textStamps = Self.textStamp(entry.ocrText, version: entry.ocrVersion, indexedAt: entry.ocrIndexedAt)
+            + "|" + Self.textStamp(entry.transcriptText, version: entry.transcriptVersion, indexedAt: entry.transcriptIndexedAt)
+    }
+
+    private static func textStamp(_ text: String?, version: Int?, indexedAt: Date?) -> String {
+        guard text?.isEmpty == false else { return "none" }
+        return "\(version ?? 0)/\(indexedAt?.timeIntervalSince1970 ?? 0)"
     }
 }
 
@@ -283,7 +338,7 @@ enum VaultSearchEngine {
         var snippet: String?
 
         for term in query.terms {
-            let candidateFields = term.field.map { [$0] } ?? VaultSearchField.allCases
+            let candidateFields = term.field.map { [$0] } ?? document.defaultFields
             var best: Double = 0
             var bestField: VaultSearchField?
             var bestRange: Range<String.Index>?
@@ -291,7 +346,7 @@ enum VaultSearchEngine {
 
             for field in candidateFields {
                 guard let value = document.value(for: field),
-                      let range = value.range(of: term.text) else { continue }
+                      let range = value.range(of: term.text, options: [.caseInsensitive, .diacriticInsensitive]) else { continue }
                 var score = field.weight
                 // A match at a word boundary is much more likely to be what the
                 // user meant than one inside a longer word.

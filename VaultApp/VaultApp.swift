@@ -6,16 +6,14 @@ struct VaultApp: App {
     @UIApplicationDelegateAdaptor(ContextAppDelegate.self) private var appDelegate
     @StateObject private var model = VaultViewModel()
     @Environment(\.scenePhase) private var scenePhase
-    @AppStorage(ContextSecurityPolicy.concealInSwitcherDefaultsKey) private var concealInSwitcher = true
+
+    @AppStorage(ContextHighlightColor.defaultsKey) private var highlightColor: ContextHighlightColor = .blue
 
     var body: some Scene {
         WindowGroup {
             ContentView(model: model)
-                .overlay {
-                    if scenePhase != .active, shouldConcealContent {
-                        HiddenContentCurtain(showsHiddenGlyph: model.isHiddenFolderSelected)
-                    }
-                }
+                .accentColor(highlightColor.color)
+                .modifier(VaultPrivacyCurtain(model: model))
                 .onReceive(NotificationCenter.default.publisher(
                     for: UIApplication.userDidTakeScreenshotNotification
                 )) { _ in
@@ -24,19 +22,24 @@ struct VaultApp: App {
                 .onReceive(NotificationCenter.default.publisher(
                     for: UIScreen.capturedDidChangeNotification
                 )) { _ in
-                    model.updateScreenCaptureState(UIScreen.main.isCaptured)
+                    model.updateScreenCaptureState(isAnyScreenCaptured())
                 }
-                .task { model.updateScreenCaptureState(UIScreen.main.isCaptured) }
+                .task { model.updateScreenCaptureState(isAnyScreenCaptured()) }
                 .task { attachIntentRouter() }
+                .onOpenURL { url in
+                    if let resume = MangaReadingResume(url: url) { model.pendingMangaResume = resume }
+                }
         }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
             case .active:
+                VaultPrivacyLog.event("scene active", category: "lifecycle")
                 Task {
                     await Task.yield()
                     await model.applicationDidBecomeActive()
                 }
             case .background:
+                VaultPrivacyLog.event("scene background", category: "lifecycle")
                 model.applicationDidEnterBackground()
             case .inactive:
                 break
@@ -46,12 +49,13 @@ struct VaultApp: App {
         }
     }
 
-    /// Hidden folders are always concealed. Everything else follows the
-    /// preference, which defaults to concealing an unlocked session so vault
-    /// content does not sit in the app switcher snapshot.
-    private var shouldConcealContent: Bool {
-        if model.isHiddenFolderSelected { return true }
-        return concealInSwitcher && model.isUnlocked
+    /// Screen capture state across every connected scene's screen. `UIScreen.main`
+    /// is deprecated and wrong for multi-scene or external-display setups.
+    @MainActor
+    private func isAnyScreenCaptured() -> Bool {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .contains { $0.screen.isCaptured }
     }
 
     /// Routes Shortcuts and Siri requests into the live view model. Intents can
@@ -70,6 +74,23 @@ struct VaultApp: App {
     }
 }
 
+private struct VaultPrivacyCurtain: ViewModifier {
+    @ObservedObject var model: VaultViewModel
+    @Environment(\.scenePhase) private var scenePhase
+    @AppStorage(ContextSecurityPolicy.concealInSwitcherDefaultsKey) private var concealInSwitcher = true
+
+    func body(content: Content) -> some View {
+        content.overlay {
+            if scenePhase == .background,
+               model.isHiddenFolderSelected || (concealInSwitcher && model.isUnlocked) {
+                HiddenContentCurtain(showsHiddenGlyph: model.isHiddenFolderSelected)
+                    .accessibilityIdentifier("PrivacyCurtain")
+                    .transition(.identity)
+            }
+        }
+    }
+}
+
 private struct HiddenContentCurtain: View {
     var showsHiddenGlyph = true
 
@@ -82,5 +103,25 @@ private struct HiddenContentCurtain: View {
                 .accessibilityHidden(true)
         }
         .zIndex(100_000)
+    }
+}
+
+enum ContextHighlightColor: String, CaseIterable, Identifiable {
+    case blue, green, orange, pink, purple, teal
+
+    static let defaultsKey = "appearance.highlightColor"
+
+    var id: String { rawValue }
+    var title: String { rawValue.capitalized }
+
+    var color: Color {
+        switch self {
+        case .blue: .blue
+        case .green: .green
+        case .orange: .orange
+        case .pink: Color(red: 1.0, green: 109.0 / 255.0, blue: 177.0 / 255.0)
+        case .purple: .purple
+        case .teal: .teal
+        }
     }
 }

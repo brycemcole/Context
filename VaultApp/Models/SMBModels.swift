@@ -110,6 +110,16 @@ struct SMBRemoteItem: Codable, Identifiable, Equatable, Hashable, Sendable {
     private static let videoExtensions: Set<String> = ["mp4", "m4v", "mov", "mkv", "avi", "webm"]
     private static let remotelyPreviewableVideoExtensions: Set<String> = ["mp4", "m4v", "mov"]
 
+    // Rendered rows re-evaluate these per item; compiling them per call
+    // dominated list redraws, so the patterns are built once.
+    nonisolated(unsafe) private static let qualityTagPatterns: [NSRegularExpression] = [
+        #"\s*[\(\[]\s*\d{3,4}p(?:\s+(?:HD|UHD))?\s*[\)\]]\s*$"#,
+        #"\s*[\(\[]\s*(?:HD|UHD|SD|HEVC|H\.?26[45]|x26[45]|AV1)\s*[\)\]]\s*$"#
+    ].map { try! NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+    nonisolated(unsafe) private static let resolutionPattern = try! NSRegularExpression(
+        pattern: #"(?i)(?:2160|1440|1080|720|480)p"#
+    )
+
     var path: String
     var name: String
     var isDirectory: Bool
@@ -161,18 +171,21 @@ struct SMBRemoteItem: Codable, Identifiable, Equatable, Hashable, Sendable {
     var cleanDisplayName: String {
         guard !isDirectory else { return name }
         var value = (name as NSString).deletingPathExtension
-        let patterns = [
-            #"\s*[\(\[]\s*\d{3,4}p(?:\s+(?:HD|UHD))?\s*[\)\]]\s*$"#,
-            #"\s*[\(\[]\s*(?:HD|UHD|SD|HEVC|H\.?26[45]|x26[45]|AV1)\s*[\)\]]\s*$"#
-        ]
-        for pattern in patterns {
-            value = value.replacingOccurrences(of: pattern, with: "", options: [.regularExpression, .caseInsensitive])
+        for pattern in Self.qualityTagPatterns {
+            value = pattern.stringByReplacingMatches(
+                in: value,
+                range: NSRange(value.startIndex..., in: value),
+                withTemplate: ""
+            )
         }
         return value.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     var resolutionLabel: String? {
-        guard let range = name.range(of: #"(?i)(?:2160|1440|1080|720|480)p"#, options: .regularExpression) else { return nil }
+        guard let match = Self.resolutionPattern.firstMatch(
+            in: name,
+            range: NSRange(name.startIndex..., in: name)
+        ), let range = Range(match.range, in: name) else { return nil }
         return String(name[range]).lowercased()
     }
 

@@ -7,17 +7,31 @@ enum VaultBiometrics {
     private static let service = "com.bryce.vault.biometric-key"
     private static let account = "default-vault"
 
+    /// True while an in-app Face ID/passcode prompt is on screen. The system
+    /// prompt drops the scene to .inactive; the app-switcher privacy curtain
+    /// uses this to avoid flashing a full-screen lock page behind the prompt.
+    @MainActor static var promptInFlight = false
+
+    @MainActor
+    private static func setPromptInFlight(_ value: Bool) {
+        promptInFlight = value
+    }
+
     static var isAvailable: Bool {
         let context = LAContext()
         var error: NSError?
         return context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error)
     }
 
+    /// The Secure Enclave releases this key only to the currently enrolled
+    /// face or finger. Enrolling a new one invalidates it on purpose, so a
+    /// thief who learns the device passcode cannot add their own face; the
+    /// recovery code restores access after a legitimate re-enrollment.
     static func save(_ key: SymmetricKey) throws {
         guard let access = SecAccessControlCreateWithFlags(
             nil,
             kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-            .biometryCurrentSet,
+            isAvailable ? .biometryCurrentSet : .devicePasscode,
             nil
         ) else {
             throw VaultError.cryptoFailed
@@ -41,7 +55,9 @@ enum VaultBiometrics {
     }
 
     static func load() async throws -> SymmetricKey {
-        try await Task.detached {
+        await setPromptInFlight(true)
+        defer { Task { await setPromptInFlight(false) } }
+        return try await Task.detached {
             let context = LAContext()
             context.localizedReason = "Unlock your encrypted storage"
             var result: CFTypeRef?
@@ -65,16 +81,46 @@ enum VaultBiometrics {
     }
 
     static func authenticateHiddenFolders() async -> Bool {
+        #if DEBUG && targetEnvironment(simulator)
+        if ProcessInfo.processInfo.arguments.contains("-ui-testing-hidden-auth") { return true }
+        #endif
         let context = LAContext()
         context.localizedReason = "Show hidden encrypted folders"
+        await setPromptInFlight(true)
+        defer { Task { await setPromptInFlight(false) } }
         do {
             return try await context.evaluatePolicy(
                 .deviceOwnerAuthenticationWithBiometrics,
                 localizedReason: context.localizedReason
             )
         } catch {
+            VaultPrivacyLog.warning("biometric unlock failed: \(String(describing: type(of: error)))", category: "biometrics")
             return false
         }
+    }
+
+    /// Face ID with a device-passcode fallback. Used to authorise actions that
+    /// replace the storage PIN itself, where requiring the old PIN would be
+    /// circular.
+    /// Throws so the caller can explain exactly why authorisation did not
+    /// happen; a silent `false` is indistinguishable from a dead button.
+    static func authenticateDeviceOwner(reason: String) async throws {
+        #if DEBUG && targetEnvironment(simulator)
+        if ProcessInfo.processInfo.arguments.contains("-ui-testing-hidden-auth") { return }
+        #endif
+        await setPromptInFlight(true)
+        defer { Task { await setPromptInFlight(false) } }
+        let context = LAContext()
+        context.localizedReason = reason
+        var policyError: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &policyError) else {
+            throw policyError ?? VaultError.biometricUnlockFailed
+        }
+        let approved = try await context.evaluatePolicy(
+            .deviceOwnerAuthentication,
+            localizedReason: reason
+        )
+        guard approved else { throw VaultError.biometricUnlockFailed }
     }
 
     static func remove() {
@@ -86,9 +132,8 @@ enum VaultBiometrics {
     }
 }
 
-/// The normal app is not a security boundary. Its master key is kept in the
-/// device-only Keychain so Context can decrypt automatically after iOS itself
-/// has been unlocked. Face ID remains a separate gate for concealed folders.
+/// Holds the master key without a user-presence check so a relaunch opens
+/// straight into the library. Removed when "Require Face ID to Open" is on.
 enum VaultAutomaticUnlock {
     private static let service = "com.bryce.vault.automatic-key"
     private static let account = "default-vault"
@@ -99,11 +144,8 @@ enum VaultAutomaticUnlock {
             kSecClass: kSecClassGenericPassword,
             kSecAttrService: service,
             kSecAttrAccount: account,
-            // The automatic key is available only while iOS itself is unlocked.
-            // Existing entries are replaced with this stronger accessibility
-            // class after the next successful unlock.
-            kSecAttrAccessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-            kSecValueData: key.withUnsafeBytes { Data($0) }
+            kSecValueData: key.withUnsafeBytes { Data($0) },
+            kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         ] as CFDictionary, nil)
         guard status == errSecSuccess else { throw VaultError.cryptoFailed }
     }

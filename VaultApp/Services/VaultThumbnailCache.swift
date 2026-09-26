@@ -2,8 +2,8 @@ import CryptoKit
 import Foundation
 
 enum VaultThumbnailFormat {
-    static let maxPixelSize = 320
-    static let jpegQuality: CGFloat = 0.62
+    static let maxPixelSize = 640
+    static let jpegQuality: CGFloat = 0.8
 }
 
 /// Stores the encrypted thumbnail bytes locally so a relaunch or iCloud

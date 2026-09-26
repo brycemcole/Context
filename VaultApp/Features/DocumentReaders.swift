@@ -127,47 +127,61 @@ private struct LegacyComicReaderView: View {
     @ObservedObject var model: VaultViewModel
     let request: ReaderRequest
     @State private var selectedPositionID: String?
+    @State private var orderedPositionIDs: [String] = []
+    @State private var positionsByID: [String: ComicReadingPosition] = [:]
 
     init(model: VaultViewModel, request: ReaderRequest) {
         self.model = model
         self.request = request
         _selectedPositionID = State(initialValue: "\(request.entry.id.uuidString)-cover")
-    }
-
-    private var chapters: [VaultEntry] {
-        model.manifest.entries
+        // The reading order is built once per presentation. Recomputing it in
+        // the body re-filtered the manifest and re-expanded one position per
+        // page of every chapter — tens of thousands of structs — several
+        // times per render, and an O(n) lookup per page turn on top.
+        let chapters = model.manifest.entries
             .filter { $0.folderID == request.entry.folderID && $0.deletedAt == nil && $0.kind == .comic }
             .sorted {
                 let lhs = $0.bookChapter ?? $0.bookVolume ?? .greatestFiniteMagnitude
                 let rhs = $1.bookChapter ?? $1.bookVolume ?? .greatestFiniteMagnitude
                 return lhs == rhs ? $0.originalName.localizedStandardCompare($1.originalName) == .orderedAscending : lhs < rhs
             }
-    }
-
-    private var positions: [ComicReadingPosition] {
-        chapters.flatMap { chapter in
-            [ComicReadingPosition(entry: chapter, pageIndex: nil)] +
-            (0..<(chapter.pageCount ?? 0)).map { ComicReadingPosition(entry: chapter, pageIndex: $0) }
+        var positionsByID: [String: ComicReadingPosition] = [:]
+        var orderedIDs: [String] = []
+        positionsByID.reserveCapacity(chapters.reduce(0) { $0 + 1 + ($1.pageCount ?? 0) })
+        orderedIDs.reserveCapacity(positionsByID.capacity)
+        for chapter in chapters {
+            let cover = ComicReadingPosition(entry: chapter, pageIndex: nil)
+            positionsByID[cover.id] = cover
+            orderedIDs.append(cover.id)
+            for page in 0..<(chapter.pageCount ?? 0) {
+                let position = ComicReadingPosition(entry: chapter, pageIndex: page)
+                positionsByID[position.id] = position
+                orderedIDs.append(position.id)
+            }
         }
+        _positionsByID = State(initialValue: positionsByID)
+        _orderedPositionIDs = State(initialValue: orderedIDs)
     }
 
     var body: some View {
         NavigationStack {
             ScrollView(.horizontal) {
                 LazyHStack(spacing: 0) {
-                    ForEach(positions) { position in
-                        Group {
-                            if let page = position.pageIndex {
-                                DynamicComicPage(model: model, entry: position.entry, pageIndex: page)
-                            } else {
-                                ComicChapterCover(model: model, entry: position.entry) {
-                                    let target = min(position.entry.lastPageIndex ?? 0, max(0, (position.entry.pageCount ?? 1) - 1))
-                                    withAnimation(.snappy) { selectedPositionID = "\(position.entry.id.uuidString)-page-\(target)" }
+                    ForEach(orderedPositionIDs, id: \.self) { id in
+                        if let position = positionsByID[id] {
+                            Group {
+                                if let page = position.pageIndex {
+                                    DynamicComicPage(model: model, entry: position.entry, pageIndex: page)
+                                } else {
+                                    ComicChapterCover(model: model, entry: position.entry) {
+                                        let target = min(position.entry.lastPageIndex ?? 0, max(0, (position.entry.pageCount ?? 1) - 1))
+                                        withAnimation(.snappy) { selectedPositionID = "\(position.entry.id.uuidString)-page-\(target)" }
+                                    }
                                 }
                             }
+                            .containerRelativeFrame(.horizontal)
+                            .id(id)
                         }
-                        .containerRelativeFrame(.horizontal)
-                        .id(position.id)
                     }
                 }
                 .scrollTargetLayout()
@@ -195,14 +209,14 @@ private struct LegacyComicReaderView: View {
         }
         .preferredColorScheme(.dark)
         .onChange(of: selectedPositionID) { _, id in
-            guard let id, let position = positions.first(where: { $0.id == id }), let page = position.pageIndex else { return }
+            guard let id, let position = positionsByID[id], let page = position.pageIndex else { return }
             Task { await model.saveReadingState(entryID: position.entry.id, page: page) }
         }
         .interactiveDismissDisabled()
     }
 
     private var currentPosition: ComicReadingPosition? {
-        selectedPositionID.flatMap { id in positions.first { $0.id == id } }
+        selectedPositionID.flatMap { positionsByID[$0] }
     }
 }
 

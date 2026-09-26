@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 // MARK: - Common result type
 
@@ -66,6 +67,43 @@ struct RedditPostMedia: Equatable {
 }
 
 enum RedditMediaService {
+    // Link fetching re-runs this scraping on every page; the patterns are
+    // fixed, so compile them once.
+    nonisolated(unsafe) private static let fallbackVideoPattern = try! NSRegularExpression(
+        pattern: #""fallback_url"\s*:\s*"(https://v\.redd\.it/[^"]+\.mp4[^"]*)""#)
+    nonisolated(unsafe) private static let galleryImagePattern = try! NSRegularExpression(
+        pattern: #""s"\s*:\s*\{[^}]*"u"\s*:\s*"(https://preview\.redd\.it/[^"]+)""#)
+    nonisolated(unsafe) private static let previewJSONPattern = try! NSRegularExpression(
+        pattern: #""url"\s*:\s*"(https://preview\.redd\.it/[^"]+)""#)
+    nonisolated(unsafe) private static let canonicalUpdaterPattern = try! NSRegularExpression(
+        pattern: #"id="canonical-url-updater"\s+value="([^"]+)""#)
+    nonisolated(unsafe) private static let canonicalLinkPattern = try! NSRegularExpression(
+        pattern: #"<link[^>]+rel="canonical"[^>]+href="([^"]+)""#)
+    nonisolated(unsafe) private static let embedPostIDPattern = try! NSRegularExpression(
+        pattern: #"id="t3_([A-Za-z0-9]+)-embed-wrapper""#)
+    nonisolated(unsafe) private static let embedTitlePattern = try! NSRegularExpression(
+        pattern: #"<h1[^>]*>(.*?)</h1>"#)
+    nonisolated(unsafe) private static let embedAuthorPattern = try! NSRegularExpression(
+        // No trailing quote: embed URLs continue with "/?utm_source=…", and
+        // the class already stops at "?", "/", and the closing quote.
+        pattern: #"href="https://www\.reddit\.com/user/([^/?\"]+)"#)
+    nonisolated(unsafe) private static let embedTimestampPattern = try! NSRegularExpression(
+        pattern: #"<faceplate-timeago\s+ts="([^"]+)""#)
+    nonisolated(unsafe) private static let embedBodyPattern = try! NSRegularExpression(
+        pattern: #"<div[^>]*class="[^"]*snippet[^"]*"[^>]*>(.*?)</div>"#,
+        options: [.dotMatchesLineSeparators])
+    nonisolated(unsafe) private static let embedGalleryItemPattern = try! NSRegularExpression(
+        pattern: #"(<li\s+slot="page-[^"]+".*?</li>)"#,
+        options: [.dotMatchesLineSeparators])
+    nonisolated(unsafe) private static let embedPreviewURLPattern = try! NSRegularExpression(
+        pattern: #"https://preview\.redd\.it/[^\s\"<]+"#)
+    nonisolated(unsafe) private static let embedVideoURLPattern = try! NSRegularExpression(
+        pattern: #"https://v\.redd\.it/[^\s\"<]+\.mp4[^\s\"<]*"#)
+    nonisolated(unsafe) private static let lineBreakPattern = try! NSRegularExpression(
+        pattern: #"<br\s*/?>|</p>|</li>"#)
+    nonisolated(unsafe) private static let htmlTagPattern = try! NSRegularExpression(
+        pattern: #"<[^>]+>"#)
+
     static func isRedditURL(_ url: URL) -> Bool {
         let host = (url.host ?? "").lowercased().replacingOccurrences(of: "www.", with: "")
         return host == "reddit.com" || host == "m.reddit.com" || host == "old.reddit.com"
@@ -121,34 +159,26 @@ enum RedditMediaService {
 
         // Check for v.redd.it video in the page source
         // Pattern: "fallback_url":"https://v.redd.it/.../DASH_720.mp4"
-        let vredditPattern = #""fallback_url"\s*:\s*"(https://v\.redd\.it/[^"]+\.mp4[^"]*)""#
-        if let regex = try? NSRegularExpression(pattern: vredditPattern),
-           let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+        if let match = fallbackVideoPattern.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
            let range = Range(match.range(at: 1), in: html) {
             let urlString = String(html[range]).replacingOccurrences(of: "\\u002F", with: "/")
             if let u = URL(string: urlString) { videoURLs.append(u) }
         }
 
         // Check for Reddit gallery images
-        let galleryPattern = #""s"\s*:\s*\{[^}]*"u"\s*:\s*"(https://preview\.redd\.it/[^"]+)""#
-        if let regex = try? NSRegularExpression(pattern: galleryPattern) {
-            let matches = regex.matches(in: html, range: NSRange(html.startIndex..., in: html))
-            for match in matches {
-                if let range = Range(match.range(at: 1), in: html) {
-                    let urlString = String(html[range]).replacingOccurrences(of: "&amp;", with: "&")
-                        .replacingOccurrences(of: "\\u002F", with: "/")
-                    if let u = URL(string: urlString), !galleryImageURLs.contains(u) {
-                        galleryImageURLs.append(u)
-                    }
+        for match in galleryImagePattern.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
+            if let range = Range(match.range(at: 1), in: html) {
+                let urlString = String(html[range]).replacingOccurrences(of: "&amp;", with: "&")
+                    .replacingOccurrences(of: "\\u002F", with: "/")
+                if let u = URL(string: urlString), !galleryImageURLs.contains(u) {
+                    galleryImageURLs.append(u)
                 }
             }
         }
 
         // Also look for preview images
-        let previewPattern = #""url"\s*:\s*"(https://preview\.redd\.it/[^"]+)""#
-        if galleryImageURLs.isEmpty, let regex = try? NSRegularExpression(pattern: previewPattern) {
-            let matches = regex.matches(in: html, range: NSRange(html.startIndex..., in: html))
-            for match in matches {
+        if galleryImageURLs.isEmpty {
+            for match in previewJSONPattern.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
                 if let range = Range(match.range(at: 1), in: html) {
                     let urlString = String(html[range]).replacingOccurrences(of: "&amp;", with: "&")
                         .replacingOccurrences(of: "\\u002F", with: "/")
@@ -263,35 +293,34 @@ enum RedditMediaService {
     }
 
     static func parseEmbedHTML(_ html: String, fallbackURL: URL) -> RedditPostMedia? {
-        let canonical = firstCapture(#"id="canonical-url-updater"\s+value="([^"]+)""#, in: html)
+        let canonical = firstCapture(canonicalUpdaterPattern, in: html)
             .map(decodeHTML).flatMap(URL.init(string:)) ?? fallbackURL
         let postID = postID(from: canonical)
-            ?? firstCapture(#"id="t3_([A-Za-z0-9]+)-embed-wrapper""#, in: html)
+            ?? firstCapture(embedPostIDPattern, in: html)
         guard let postID else { return nil }
 
-        let title = firstCapture(#"<h1[^>]*>(.*?)</h1>"#, in: html)
+        let title = firstCapture(embedTitlePattern, in: html)
             .map(plainText) ?? "Reddit Post"
-        let author = firstCapture(#"href="https://www\.reddit\.com/user/([^/?\"]+)"#, in: html)
+        let author = firstCapture(embedAuthorPattern, in: html)
             .map(decodeHTML) ?? "Reddit"
-        let postedAt = firstCapture(#"<faceplate-timeago\s+ts="([^"]+)""#, in: html)
+        let postedAt = firstCapture(embedTimestampPattern, in: html)
             .flatMap(parseISO8601Date)
 
-        let body = firstCapture(#"<div[^>]*class="[^"]*snippet[^"]*"[^>]*>(.*?)</div>"#, in: html,
-                                options: [.dotMatchesLineSeparators])
+        let body = firstCapture(embedBodyPattern, in: html)
             .map(plainText) ?? ""
 
         var media: [SocialPostMediaReference] = []
-        let galleryItems = allCaptures(#"(<li\s+slot="page-[^"]+".*?</li>)"#, in: html, options: [.dotMatchesLineSeparators])
+        let galleryItems = allCaptures(embedGalleryItemPattern, in: html)
         let imageScopes = galleryItems.isEmpty ? [html] : galleryItems
         for scope in imageScopes {
-            let candidates = allCaptures(#"https://preview\.redd\.it/[^\s\"<]+"#, in: scope)
+            let candidates = allCaptures(embedPreviewURLPattern, in: scope)
                 .map(decodeHTML)
             guard let best = candidates.compactMap(URL.init(string:)).max(by: { imageWidth($0) < imageWidth($1) }) else { continue }
             media.append(.init(kind: best.pathExtension.lowercased() == "gif" ? .animatedGIF : .photo,
                                url: best, thumbnailURL: nil, width: nil, height: nil))
         }
 
-        for raw in allCaptures(#"https://v\.redd\.it/[^\s\"<]+\.mp4[^\s\"<]*"#, in: html) {
+        for raw in allCaptures(embedVideoURLPattern, in: html) {
             if let videoURL = URL(string: decodeHTML(raw)) {
                 media.append(.init(kind: .video, url: videoURL,
                                    thumbnailURL: media.first(where: { $0.kind == .photo })?.url,
@@ -312,8 +341,8 @@ enum RedditMediaService {
     }
 
     private static func canonicalPostURL(from html: String, finalURL: URL) -> URL {
-        let embedded = firstCapture(#"id="canonical-url-updater"\s+value="([^"]+)""#, in: html)
-            ?? firstCapture(#"<link[^>]+rel="canonical"[^>]+href="([^"]+)""#, in: html)
+        let embedded = firstCapture(canonicalUpdaterPattern, in: html)
+            ?? firstCapture(canonicalLinkPattern, in: html)
         let resolved = embedded.map(decodeHTML).flatMap(URL.init(string:)) ?? finalURL
         guard var components = URLComponents(url: resolved, resolvingAgainstBaseURL: false) else { return resolved }
         components.query = nil
@@ -331,19 +360,15 @@ enum RedditMediaService {
         return components.url
     }
 
-    private static func firstCapture(_ pattern: String, in text: String,
-                                     options: NSRegularExpression.Options = []) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: options),
-              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+    private static func firstCapture(_ regex: NSRegularExpression, in text: String) -> String? {
+        guard let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
               match.numberOfRanges > 1,
               let range = Range(match.range(at: 1), in: text) else { return nil }
         return String(text[range])
     }
 
-    private static func allCaptures(_ pattern: String, in text: String,
-                                    options: NSRegularExpression.Options = []) -> [String] {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: options) else { return [] }
-        return regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap {
+    private static func allCaptures(_ regex: NSRegularExpression, in text: String) -> [String] {
+        regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap {
             let captureIndex = $0.numberOfRanges > 1 ? 1 : 0
             guard let range = Range($0.range(at: captureIndex), in: text) else { return nil }
             return String(text[range])
@@ -369,8 +394,10 @@ enum RedditMediaService {
     }
 
     private static func plainText(_ html: String) -> String {
-        let withLines = html.replacingOccurrences(of: #"<br\s*/?>|</p>|</li>"#, with: "\n", options: .regularExpression)
-        let stripped = withLines.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+        let withLines = lineBreakPattern.stringByReplacingMatches(
+            in: html, range: NSRange(html.startIndex..., in: html), withTemplate: "\n")
+        let stripped = htmlTagPattern.stringByReplacingMatches(
+            in: withLines, range: NSRange(withLines.startIndex..., in: withLines), withTemplate: "")
         return decodeHTML(stripped).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -493,82 +520,127 @@ enum RedgifsMediaService {
 
 // MARK: - Gofile
 
-private actor GofileTokenCache {
-    private var token: String?
-
-    func value() -> String? { token }
-    func store(_ value: String) { token = value }
-}
-
 enum GofileMediaService {
+    private static let websiteTokenSecret = "12af056dacea0b"
+    private static let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+
     static func isGofileURL(_ url: URL) -> Bool {
         let host = (url.host ?? "").lowercased().replacingOccurrences(of: "www.", with: "")
         return host == "gofile.io" || host.hasSuffix(".gofile.io")
     }
 
-    private static let tokenCache = GofileTokenCache()
+    private actor TokenCache {
+        private var token: String?
+
+        func value() -> String? { token }
+        func store(_ value: String) { token = value }
+    }
+
+    private static let tokenCache = TokenCache()
+
+    private static func websiteToken(accountToken: String) -> String {
+        let timeSlot = Int(Date().timeIntervalSince1970) / 14400
+        let raw = "\(userAgent)::en-US::\(accountToken)::\(timeSlot)::\(websiteTokenSecret)"
+        let digest = SHA256.hash(data: Data(raw.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
 
     private static func getGuestToken() async -> String? {
         if let token = await tokenCache.value() { return token }
         var request = URLRequest(url: URL(string: "https://api.gofile.io/accounts")!)
         request.httpMethod = "POST"
+        request.setValue(websiteToken(accountToken: ""), forHTTPHeaderField: "X-Website-Token")
+        request.setValue("en-US", forHTTPHeaderField: "X-BL")
+        request.setValue("https://gofile.io/", forHTTPHeaderField: "Referer")
+        request.setValue("https://gofile.io", forHTTPHeaderField: "Origin")
         guard let (data, _) = try? await mediaSession.data(for: request),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              json["status"] as? String == "ok",
               let d = json["data"] as? [String: Any],
               let token = d["token"] as? String else { return nil }
         await tokenCache.store(token)
         return token
     }
 
+    static func downloadHeaders() async -> [String: String] {
+        guard let token = await getGuestToken() else { return [:] }
+        return ["Cookie": "accountToken=\(token)"]
+    }
+
     static func fetchMedia(for url: URL) async -> MediaResult? {
-        // Extract content ID from URL: /d/{id} or /pages/{id}
         let pathComponents = url.pathComponents.filter { $0 != "/" }
         guard let contentID = pathComponents.last, !contentID.isEmpty else { return nil }
 
         guard let token = await getGuestToken() else { return nil }
-        let apiURL = URL(string: "https://api.gofile.io/contents/\(contentID)?token=\(token)")!
-        guard let json = await fetchJSON(from: apiURL) as? [String: Any],
-              let data = json["data"] as? [String: Any],
-              let files = data["files"] as? [String: [String: Any]] else { return nil }
+        let apiURL = URL(string: "https://api.gofile.io/contents/\(contentID)?cache=true&sortField=createTime&sortDirection=1")!
+        guard let json = await fetchJSON(
+            from: apiURL,
+            headers: [
+                "Authorization": "Bearer \(token)",
+                "X-Website-Token": websiteToken(accountToken: token),
+                "X-BL": "en-US",
+                "Referer": "https://gofile.io/",
+                "Origin": "https://gofile.io"
+            ]
+        ) as? [String: Any],
+              json["status"] as? String == "ok",
+              let data = json["data"] as? [String: Any] else { return nil }
 
         var videoURLs: [URL] = []
         var imageURLs: [URL] = []
         var thumbnailURL: URL?
 
-        for (_, file) in files {
-            guard let link = file["link"] as? String, let u = URL(string: link) else { continue }
-            let mimeType = file["mimetype"] as? String ?? ""
-            let thumb = file["thumbnail"] as? String
-            if mimeType.hasPrefix("video/") {
-                videoURLs.append(u)
-                if thumbnailURL == nil, let t = thumb, let tu = URL(string: t) { thumbnailURL = tu }
-            } else if mimeType.hasPrefix("image/") {
-                imageURLs.append(u)
-                if thumbnailURL == nil { thumbnailURL = u }
-            } else {
-                // Unknown type, still add as file
-                imageURLs.append(u)
-            }
-        }
+        collectFiles(from: data, videoURLs: &videoURLs, imageURLs: &imageURLs, thumbnailURL: &thumbnailURL)
 
         let name = data["name"] as? String ?? "Gofile"
         guard !videoURLs.isEmpty || !imageURLs.isEmpty else { return nil }
         return MediaResult(title: name, videoURLs: videoURLs, imageURLs: imageURLs, thumbnailURL: thumbnailURL)
     }
+
+    private static func collectFiles(
+        from data: [String: Any],
+        videoURLs: inout [URL],
+        imageURLs: inout [URL],
+        thumbnailURL: inout URL?
+    ) {
+        if data["type"] as? String == "folder" {
+            guard let children = data["children"] as? [String: [String: Any]] else { return }
+            for (_, child) in children {
+                collectFiles(from: child, videoURLs: &videoURLs, imageURLs: &imageURLs, thumbnailURL: &thumbnailURL)
+            }
+            return
+        }
+
+        guard let link = data["link"] as? String, let u = URL(string: link) else { return }
+        let mimeType = data["mimetype"] as? String ?? ""
+        let thumb = data["thumbnail"] as? String
+        if mimeType.hasPrefix("video/") {
+            videoURLs.append(u)
+            if thumbnailURL == nil, let t = thumb, let tu = URL(string: t) { thumbnailURL = tu }
+        } else if mimeType.hasPrefix("image/") {
+            imageURLs.append(u)
+            if thumbnailURL == nil { thumbnailURL = u }
+        } else {
+            imageURLs.append(u)
+        }
+    }
 }
 
 // MARK: - Bunkr
 
-struct BunkrAlbumItem: Identifiable, Equatable, Sendable {
+struct BunkrAlbumItem: Identifiable, Equatable, Hashable, Sendable {
     var id: String { pageURL.absoluteString }
     let pageURL: URL
     let name: String
     let thumbnailURL: URL?
+    /// Album pages mark each item's media type; Bunkr's opaque `/f/<slug>` URLs
+    /// carry no file extension, so the name alone cannot identify a video.
+    var isVideoHint: Bool = false
     var isVideo: Bool {
         let ext = URL(fileURLWithPath: name).pathExtension.lowercased()
         let pageExtension = pageURL.pathExtension.lowercased()
         let videoExtensions = ["mp4", "webm", "mov", "m4v", "mkv", "ts"]
-        return videoExtensions.contains(ext) || videoExtensions.contains(pageExtension)
+        return isVideoHint || videoExtensions.contains(ext) || videoExtensions.contains(pageExtension)
     }
 }
 
@@ -603,27 +675,68 @@ enum BunkrAlbumSavedItemMatcher {
         entries: [VaultEntry],
         linkFolderID: UUID?
     ) -> Set<String> {
+        Set(savedEntries(items: items, entries: entries, linkFolderID: linkFolderID).keys)
+    }
+
+    /// Maps each album item onto the vault entry that already holds its saved
+    /// copy, so the viewer can play the local file instead of re-fetching it.
+    static func savedEntries(
+        items: [BunkrAlbumItem],
+        entries: [VaultEntry],
+        linkFolderID: UUID?
+    ) -> [String: VaultEntry] {
         let savedEntries = entries.filter {
             $0.deletedAt == nil && $0.kind != .link
         }
-        let savedSourceURLs = Set(
-            savedEntries.compactMap { $0.sourceURL?.trimmingCharacters(in: .whitespacesAndNewlines) }
-        )
-        let savedNamesInLinkFolder = Set(
-            savedEntries
-                .filter { $0.folderID == linkFolderID }
-                .map { $0.originalName.lowercased() }
-        )
+        var bySourceURL: [String: VaultEntry] = [:]
+        var byNameInLinkFolder: [String: VaultEntry] = [:]
+        for entry in savedEntries {
+            if let source = entry.sourceURL?.trimmingCharacters(in: .whitespacesAndNewlines), !source.isEmpty {
+                bySourceURL[source] = bySourceURL[source] ?? entry
+            }
+            if entry.folderID == linkFolderID {
+                let name = entry.originalName.lowercased()
+                byNameInLinkFolder[name] = byNameInLinkFolder[name] ?? entry
+            }
+        }
 
-        return Set(items.compactMap { item in
-            let hasMatchingSource = savedSourceURLs.contains(item.pageURL.absoluteString)
-            let hasLegacyFilenameMatch = savedNamesInLinkFolder.contains(item.name.lowercased())
-            return hasMatchingSource || hasLegacyFilenameMatch ? item.id : nil
-        })
+        var result: [String: VaultEntry] = [:]
+        for item in items {
+            if let entry = bySourceURL[item.pageURL.absoluteString] {
+                result[item.id] = entry
+            } else if let entry = byNameInLinkFolder[item.name.lowercased()] {
+                result[item.id] = entry
+            }
+        }
+        return result
     }
 }
 
 enum BunkrMediaService {
+    // Page and album HTML are fixed per source template; compile the
+    // patterns once.
+    nonisolated(unsafe) private static let directMediaPattern = try! NSRegularExpression(
+        pattern: #"https?://[a-zA-Z0-9\-\.]*bunkr[a-zA-Z0-9\-\.]*/[^\s"\'<>]+\.(mp4|webm|mov|jpg|jpeg|png|gif|webp)"#,
+        options: .caseInsensitive)
+    nonisolated(unsafe) private static let imageSourcePattern = try! NSRegularExpression(
+        pattern: #"src\s*=\s*["\']?(https?://[a-zA-Z0-9\-\.]*bunkr[a-zA-Z0-9\-\.]*/[^\s"\'<>]+\.(jpg|jpeg|png|gif|webp))"#,
+        options: .caseInsensitive)
+    nonisolated(unsafe) private static let fileAnchorPattern = try! NSRegularExpression(
+        pattern: #"href\s*=\s*"([^"]*(?:/f/|/d/)[^"]*)""#,
+        options: .caseInsensitive)
+    nonisolated(unsafe) private static let thumbnailSourcePattern = try! NSRegularExpression(
+        pattern: #"src\s*=\s*"(https?://(?:thumbs?|i\d*)\.[a-zA-Z0-9\-\.]*bunkr[a-zA-Z0-9\-\.]*/[^\s"']+)""#,
+        options: .caseInsensitive)
+    nonisolated(unsafe) private static let albumFallbackMediaPattern = try! NSRegularExpression(
+        pattern: #"https?://[a-zA-Z0-9\-\.]*bunkr[a-zA-Z0-9\-\.]*/[^\s"'<>]+\.(mp4|webm|mov|jpg|jpeg|png|gif|webp)"#,
+        options: .caseInsensitive)
+    nonisolated(unsafe) private static let sourceTagPattern = try! NSRegularExpression(
+        pattern: #"(?:<source|<video)[^>]*src\s*=\s*"(https?://[^"]+)""#,
+        options: .caseInsensitive)
+    nonisolated(unsafe) private static let cdnMediaPattern = try! NSRegularExpression(
+        pattern: #"https?://[a-zA-Z0-9\-\.]*bunkr[a-zA-Z0-9\-\.]*/[^\s"'<>]+\.(mp4|webm|mov|jpg|jpeg|png|gif|webp|zip)"#,
+        options: .caseInsensitive)
+
     static func isBunkrURL(_ url: URL) -> Bool {
         let host = (url.host ?? "").lowercased().replacingOccurrences(of: "www.", with: "")
         return host.hasPrefix("bunkr.") || host.hasSuffix(".bunkr.cr")
@@ -639,37 +752,29 @@ enum BunkrMediaService {
 
         // Bunkr stores media on CDN domains like cdn.bunkr.*, i.bunkr.*, etc.
         // Look for direct media links in the HTML
-        let mediaPattern = #"https?://[a-zA-Z0-9\-\.]*bunkr[a-zA-Z0-9\-\.]*/[^\s"\'<>]+\.(mp4|webm|mov|jpg|jpeg|png|gif|webp)"#
-        if let regex = try? NSRegularExpression(pattern: mediaPattern, options: .caseInsensitive) {
-            let matches = regex.matches(in: html, range: NSRange(html.startIndex..., in: html))
-            var seen = Set<String>()
-            for match in matches {
-                if let range = Range(match.range, in: html) {
-                    let urlString = String(html[range])
-                        .replacingOccurrences(of: "\\\"", with: "")
-                        .replacingOccurrences(of: "\\/", with: "/")
-                    guard !seen.contains(urlString), let u = URL(string: urlString) else { continue }
-                    seen.insert(urlString)
-                    let ext = urlString.lowercased()
-                    if ext.hasSuffix(".mp4") || ext.hasSuffix(".webm") || ext.hasSuffix(".mov") {
-                        videoURLs.append(u)
-                    } else {
-                        imageURLs.append(u)
-                    }
+        var seen = Set<String>()
+        for match in directMediaPattern.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
+            if let range = Range(match.range, in: html) {
+                let urlString = String(html[range])
+                    .replacingOccurrences(of: "\\\"", with: "")
+                    .replacingOccurrences(of: "\\/", with: "/")
+                guard !seen.contains(urlString), let u = URL(string: urlString) else { continue }
+                seen.insert(urlString)
+                let ext = urlString.lowercased()
+                if ext.hasSuffix(".mp4") || ext.hasSuffix(".webm") || ext.hasSuffix(".mov") {
+                    videoURLs.append(u)
+                } else {
+                    imageURLs.append(u)
                 }
             }
         }
 
         // Also check for img tags with bunkr CDN sources
-        let imgPattern = #"src\s*=\s*["\']?(https?://[a-zA-Z0-9\-\.]*bunkr[a-zA-Z0-9\-\.]*/[^\s"\'<>]+\.(jpg|jpeg|png|gif|webp))"#
-        if let regex = try? NSRegularExpression(pattern: imgPattern, options: .caseInsensitive) {
-            let matches = regex.matches(in: html, range: NSRange(html.startIndex..., in: html))
-            for match in matches {
-                if let range = Range(match.range(at: 1), in: html) {
-                    let urlString = String(html[range])
-                    if let u = URL(string: urlString), !imageURLs.contains(u) {
-                        imageURLs.append(u)
-                    }
+        for match in imageSourcePattern.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
+            if let range = Range(match.range(at: 1), in: html) {
+                let urlString = String(html[range])
+                if let u = URL(string: urlString), !imageURLs.contains(u) {
+                    imageURLs.append(u)
                 }
             }
         }
@@ -694,34 +799,26 @@ enum BunkrMediaService {
         var seen = Set<String>()
 
         // Item links: relative /f/... or absolute bunkr URLs pointing at a file page.
-        let anchorPattern = #"href\s*=\s*"([^"]*(?:/f/|/d/)[^"]*)""#
-        if let regex = try? NSRegularExpression(pattern: anchorPattern, options: .caseInsensitive) {
-            let matches = regex.matches(in: html, range: NSRange(html.startIndex..., in: html))
-            for match in matches {
-                guard let range = Range(match.range(at: 1), in: html) else { continue }
-                let raw = String(html[range]).replacingOccurrences(of: "&amp;", with: "&")
-                guard let pageURL = URL(string: raw, relativeTo: url)?.absoluteURL else { continue }
-                let key = pageURL.absoluteString
-                guard seen.insert(key).inserted else { continue }
-                // Skip pagination/duplicates that don't carry a file slug.
-                guard pageURL.pathComponents.count >= 2 else { continue }
-                let name = pageURL.lastPathComponent
-                    .removingPercentEncoding ?? pageURL.lastPathComponent
-                items.append(BunkrAlbumItem(pageURL: pageURL, name: name, thumbnailURL: nil))
-            }
+        for match in fileAnchorPattern.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
+            guard let range = Range(match.range(at: 1), in: html) else { continue }
+            let raw = String(html[range]).replacingOccurrences(of: "&amp;", with: "&")
+            guard let pageURL = URL(string: raw, relativeTo: url)?.absoluteURL else { continue }
+            let key = pageURL.absoluteString
+            guard seen.insert(key).inserted else { continue }
+            // Skip pagination/duplicates that don't carry a file slug.
+            guard pageURL.pathComponents.count >= 2 else { continue }
+            let name = pageURL.lastPathComponent
+                .removingPercentEncoding ?? pageURL.lastPathComponent
+            items.append(BunkrAlbumItem(pageURL: pageURL, name: name, thumbnailURL: nil))
         }
 
         // Thumbnails: album grid images live on thumbs.* / i.* CDN hosts. Match them
         // to items in document order when counts line up.
         var thumbnails: [URL] = []
-        let thumbPattern = #"src\s*=\s*"(https?://(?:thumbs?|i\d*)\.[a-zA-Z0-9\-\.]*bunkr[a-zA-Z0-9\-\.]*/[^\s"']+)""#
-        if let regex = try? NSRegularExpression(pattern: thumbPattern, options: .caseInsensitive) {
-            let matches = regex.matches(in: html, range: NSRange(html.startIndex..., in: html))
-            for match in matches {
-                guard let range = Range(match.range(at: 1), in: html),
-                      let thumb = URL(string: String(html[range])) else { continue }
-                thumbnails.append(thumb)
-            }
+        for match in thumbnailSourcePattern.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
+            guard let range = Range(match.range(at: 1), in: html),
+                  let thumb = URL(string: String(html[range])) else { continue }
+            thumbnails.append(thumb)
         }
         if thumbnails.count == items.count, !items.isEmpty {
             for index in items.indices {
@@ -735,18 +832,14 @@ enum BunkrMediaService {
 
         // Some album pages embed direct CDN media links; use them as a fallback list.
         if items.isEmpty {
-            let mediaPattern = #"https?://[a-zA-Z0-9\-\.]*bunkr[a-zA-Z0-9\-\.]*/[^\s"'<>]+\.(mp4|webm|mov|jpg|jpeg|png|gif|webp)"#
-            if let regex = try? NSRegularExpression(pattern: mediaPattern, options: .caseInsensitive) {
-                let matches = regex.matches(in: html, range: NSRange(html.startIndex..., in: html))
-                for match in matches {
-                    guard let range = Range(match.range, in: html) else { continue }
-                    let urlString = String(html[range])
-                        .replacingOccurrences(of: "\\\"", with: "")
-                        .replacingOccurrences(of: "\\/", with: "/")
-                    guard seen.insert(urlString).inserted, let mediaURL = URL(string: urlString) else { continue }
-                    let name = mediaURL.lastPathComponent.removingPercentEncoding ?? mediaURL.lastPathComponent
-                    items.append(BunkrAlbumItem(pageURL: mediaURL, name: name, thumbnailURL: nil))
-                }
+            for match in albumFallbackMediaPattern.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
+                guard let range = Range(match.range, in: html) else { continue }
+                let urlString = String(html[range])
+                    .replacingOccurrences(of: "\\\"", with: "")
+                    .replacingOccurrences(of: "\\/", with: "/")
+                guard seen.insert(urlString).inserted, let mediaURL = URL(string: urlString) else { continue }
+                let name = mediaURL.lastPathComponent.removingPercentEncoding ?? mediaURL.lastPathComponent
+                items.append(BunkrAlbumItem(pageURL: mediaURL, name: name, thumbnailURL: nil))
             }
         }
 
@@ -771,33 +864,28 @@ enum BunkrMediaService {
         if let og = extractMeta(html, property: "og:video:url"), let u = URL(string: og) { return u }
 
         // <source src="..."> / <video src="...">
-        let sourcePattern = #"(?:<source|<video)[^>]*src\s*=\s*"(https?://[^"]+)""#
-        if let regex = try? NSRegularExpression(pattern: sourcePattern, options: .caseInsensitive),
-           let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+        if let match = sourceTagPattern.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
            let range = Range(match.range(at: 1), in: html),
            let u = URL(string: String(html[range])) { return u }
 
         // CDN download button or direct bunkr CDN link.
-        let mediaPattern = #"https?://[a-zA-Z0-9\-\.]*bunkr[a-zA-Z0-9\-\.]*/[^\s"'<>]+\.(mp4|webm|mov|jpg|jpeg|png|gif|webp|zip)"#
-        if let regex = try? NSRegularExpression(pattern: mediaPattern, options: .caseInsensitive) {
-            let matches = regex.matches(in: html, range: NSRange(html.startIndex..., in: html))
-            // Prefer non-thumbnail hosts (skip i./thumbs. which are previews).
-            var fallback: URL?
-            for match in matches {
-                guard let range = Range(match.range, in: html) else { continue }
-                let urlString = String(html[range])
-                    .replacingOccurrences(of: "\\\"", with: "")
-                    .replacingOccurrences(of: "\\/", with: "/")
-                guard let u = URL(string: urlString) else { continue }
-                let host = (u.host ?? "").lowercased()
-                if host.hasPrefix("i.") || host.hasPrefix("thumb") {
-                    fallback = fallback ?? u
-                } else {
-                    return u
-                }
+        let matches = cdnMediaPattern.matches(in: html, range: NSRange(html.startIndex..., in: html))
+        // Prefer non-thumbnail hosts (skip i./thumbs. which are previews).
+        var fallback: URL?
+        for match in matches {
+            guard let range = Range(match.range, in: html) else { continue }
+            let urlString = String(html[range])
+                .replacingOccurrences(of: "\\\"", with: "")
+                .replacingOccurrences(of: "\\/", with: "/")
+            guard let u = URL(string: urlString) else { continue }
+            let host = (u.host ?? "").lowercased()
+            if host.hasPrefix("i.") || host.hasPrefix("thumb") {
+                fallback = fallback ?? u
+            } else {
+                return u
             }
-            if let fallback { return fallback }
         }
+        if let fallback { return fallback }
 
         if let og = extractMeta(html, property: "og:image"), let u = URL(string: og) { return u }
         return nil
@@ -812,9 +900,11 @@ enum BunkrMediaService {
     }
 }
 
+nonisolated(unsafe) private let titleTagPattern = try! NSRegularExpression(
+    pattern: #"<title[^>]*>([^<]+)</title>"#, options: .caseInsensitive)
+
 private func extractTitleTag(_ html: String) -> String? {
-    guard let regex = try? NSRegularExpression(pattern: #"<title[^>]*>([^<]+)</title>"#, options: .caseInsensitive),
-          let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+    guard let match = titleTagPattern.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
           let range = Range(match.range(at: 1), in: html) else { return nil }
     return String(html[range]).trimmingCharacters(in: .whitespacesAndNewlines)
 }
@@ -822,6 +912,10 @@ private func extractTitleTag(_ html: String) -> String? {
 // MARK: - Turboimagehost
 
 enum TurboImageHostMediaService {
+    nonisolated(unsafe) private static let directImagePattern = try! NSRegularExpression(
+        pattern: #"https?://[^"\']+turboimagehost[^"\']+\.(jpg|jpeg|png|gif|webp)"#,
+        options: .caseInsensitive)
+
     static func isTurboImageHostURL(_ url: URL) -> Bool {
         let host = (url.host ?? "").lowercased().replacingOccurrences(of: "www.", with: "")
         return host == "turboimagehost.com" || host == "www.turboimagehost.com"
@@ -838,15 +932,11 @@ enum TurboImageHostMediaService {
         }
 
         // Also look for direct image links
-        let imgPattern = #"https?://[^"\']+turboimagehost[^"\']+\.(jpg|jpeg|png|gif|webp)"#
-        if let regex = try? NSRegularExpression(pattern: imgPattern, options: .caseInsensitive) {
-            let matches = regex.matches(in: html, range: NSRange(html.startIndex..., in: html))
-            for match in matches {
-                if let range = Range(match.range, in: html) {
-                    let urlString = String(html[range])
-                    if let u = URL(string: urlString), !imageURLs.contains(u) {
-                        imageURLs.append(u)
-                    }
+        for match in directImagePattern.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
+            if let range = Range(match.range, in: html) {
+                let urlString = String(html[range])
+                if let u = URL(string: urlString), !imageURLs.contains(u) {
+                    imageURLs.append(u)
                 }
             }
         }
@@ -862,7 +952,19 @@ enum TurboImageHostMediaService {
 enum PixeldrainMediaService {
     static func isPixeldrainURL(_ url: URL) -> Bool {
         let host = (url.host ?? "").lowercased().replacingOccurrences(of: "www.", with: "")
-        return host == "pixeldrain.com" || host.hasSuffix(".pixeldrain.com")
+        return host == "pixeldrain.com" || host.hasPrefix("pixeldrain.") || host.contains(".pixeldrain.")
+    }
+
+    static func isPixeldrainListURL(_ url: URL) -> Bool {
+        guard isPixeldrainURL(url) else { return false }
+        let components = url.pathComponents.filter { $0 != "/" }
+        return components.count >= 2 && components[0] == "l"
+    }
+
+    private static func listID(for url: URL) -> String? {
+        let components = url.pathComponents.filter { $0 != "/" }
+        guard isPixeldrainListURL(url), components.count >= 2 else { return nil }
+        return components[1]
     }
 
     static func fetchMedia(for url: URL) async -> MediaResult? {
@@ -883,7 +985,7 @@ enum PixeldrainMediaService {
               json["success"] as? Bool != false else { return nil }
 
         let name = json["name"] as? String ?? "Pixeldrain"
-        let mimeType = json["mimeType"] as? String ?? ""
+        let mimeType = json["mime_type"] as? String ?? json["mimeType"] as? String ?? ""
         let downloadURL = URL(string: "https://pixeldrain.com/api/file/\(id)")!
         let thumbURL = URL(string: "https://pixeldrain.com/api/file/\(id)/thumbnail")
 
@@ -916,7 +1018,7 @@ enum PixeldrainMediaService {
 
         for file in files {
             guard let fileID = file["id"] as? String else { continue }
-            let mimeType = file["mimeType"] as? String ?? ""
+            let mimeType = file["mime_type"] as? String ?? file["mimeType"] as? String ?? ""
             let downloadURL = URL(string: "https://pixeldrain.com/api/file/\(fileID)")!
             if mimeType.hasPrefix("video/") {
                 videoURLs.append(downloadURL)
@@ -930,29 +1032,96 @@ enum PixeldrainMediaService {
         guard !videoURLs.isEmpty || !imageURLs.isEmpty else { return nil }
         return MediaResult(title: name, videoURLs: videoURLs, imageURLs: imageURLs, thumbnailURL: thumbnailURL)
     }
+
+    static func fetchAlbum(for url: URL) async -> BunkrAlbum? {
+        guard let id = listID(for: url),
+              let json = await fetchJSON(from: URL(string: "https://pixeldrain.com/api/list/\(id)")!) as? [String: Any] else {
+            return nil
+        }
+        return parseAlbum(json: json, sourceURL: url)
+    }
+
+    static func parseAlbum(json: [String: Any], sourceURL: URL) -> BunkrAlbum? {
+        guard json["success"] as? Bool != false,
+              let files = json["files"] as? [[String: Any]] else { return nil }
+
+        let items = files.compactMap { file -> BunkrAlbumItem? in
+            guard let fileID = file["id"] as? String, !fileID.isEmpty else { return nil }
+            let name = file["name"] as? String ?? fileID
+            let mimeType = file["mime_type"] as? String ?? file["mimeType"] as? String ?? ""
+            let thumbnail = thumbnailURL(
+                fileID: fileID,
+                href: file["thumbnail_href"] as? String ?? file["thumbnailHref"] as? String
+            )
+            return BunkrAlbumItem(
+                pageURL: URL(string: "https://pixeldrain.com/api/file/\(fileID)")!,
+                name: name,
+                thumbnailURL: thumbnail,
+                isVideoHint: mimeType.hasPrefix("video/") || mimeType.hasPrefix("audio/")
+            )
+        }
+        guard !items.isEmpty else { return nil }
+        let title = json["title"] as? String ?? "Pixeldrain"
+        return BunkrAlbum(sourceURL: sourceURL, title: title, items: items)
+    }
+
+    static func fetchLinkMetadata(for url: URL) async -> BunkrDownloaderService.LinkMetadata? {
+        guard let album = await fetchAlbum(for: url) else { return nil }
+        return BunkrDownloaderService.LinkMetadata(
+            title: album.title,
+            thumbnailURL: album.items.first?.thumbnailURL
+        )
+    }
+
+    private static func thumbnailURL(fileID: String, href: String?) -> URL {
+        if let href, let url = URL(string: href), url.scheme != nil {
+            return url
+        }
+        if let href {
+            return URL(string: "https://pixeldrain.com" + href)
+                ?? URL(string: "https://pixeldrain.com/api/file/\(fileID)/thumbnail")!
+        }
+        return URL(string: "https://pixeldrain.com/api/file/\(fileID)/thumbnail")!
+    }
 }
 
 // MARK: - Meta tag helper
 
+/// Meta patterns interpolate the tag name, so their compiled forms cannot
+/// be fixed static lets. The tag set in use is tiny, so memoize the
+/// compilations instead of rebuilding them on every call.
+private enum MediaRegexCache {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var compiled: [String: NSRegularExpression] = [:]
+
+    static func regex(_ pattern: String, options: NSRegularExpression.Options = []) -> NSRegularExpression? {
+        let key = "\(options.rawValue)|\(pattern)"
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = compiled[key] { return existing }
+        guard let built = try? NSRegularExpression(pattern: pattern, options: options) else { return nil }
+        compiled[key] = built
+        return built
+    }
+}
+
 private func extractMeta(_ html: String, property: String) -> String? {
+    let whole = NSRange(html.startIndex..., in: html)
     // Try property="..."
-    let pattern1 = #"property="\#(property)"[^>]*content="([^"]+)""#
-    if let regex = try? NSRegularExpression(pattern: pattern1),
-       let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+    if let regex = MediaRegexCache.regex(#"property="\#(property)"[^>]*content="([^"]+)""#),
+       let match = regex.firstMatch(in: html, range: whole),
        let range = Range(match.range(at: 1), in: html) {
         return String(html[range]).replacingOccurrences(of: "&amp;", with: "&")
     }
     // Try name="..."
-    let pattern2 = #"name="\#(property)"[^>]*content="([^"]+)""#
-    if let regex = try? NSRegularExpression(pattern: pattern2),
-       let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+    if let regex = MediaRegexCache.regex(#"name="\#(property)"[^>]*content="([^"]+)""#),
+       let match = regex.firstMatch(in: html, range: whole),
        let range = Range(match.range(at: 1), in: html) {
         return String(html[range]).replacingOccurrences(of: "&amp;", with: "&")
     }
     // Try content="..." property="..."
-    let pattern3 = #"content="([^"]+)"[^>]*property="\#(property)""#
-    if let regex = try? NSRegularExpression(pattern: pattern3),
-       let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+    if let regex = MediaRegexCache.regex(#"content="([^"]+)"[^>]*property="\#(property)""#),
+       let match = regex.firstMatch(in: html, range: whole),
        let range = Range(match.range(at: 1), in: html) {
         return String(html[range]).replacingOccurrences(of: "&amp;", with: "&")
     }
@@ -981,6 +1150,58 @@ enum BunkrDownloaderService {
     private static let videoExtensions: Set<String> = ["mp4", "webm", "mov", "m4v", "mkv", "ts"]
     private static let mediaExtensions: Set<String> = videoExtensions.union(["jpg", "jpeg", "png", "gif", "webp", "zip"])
 
+    // Album grid parsing walks these per item card; the templates are fixed
+    // per source revision, so compile them once.
+    nonisolated(unsafe) private static let itemBlockPattern = try! NSRegularExpression(
+        pattern: #"class\s*=\s*["'][^"']*\btheItem\b[^"']*["']"#,
+        options: .caseInsensitive)
+    nonisolated(unsafe) private static let fileLinkPattern = try! NSRegularExpression(
+        pattern: #"href\s*=\s*["']([^"']*(?:/f/|/i/|/v/|/d/)[^"']*)["']"#,
+        options: .caseInsensitive)
+    nonisolated(unsafe) private static let itemTitlePattern = try! NSRegularExpression(
+        pattern: #"\btitle\s*=\s*["']([^"']*)["']"#,
+        options: .caseInsensitive)
+    nonisolated(unsafe) private static let itemNamePattern = try! NSRegularExpression(
+        pattern: #"\bclass\s*=\s*["'][^"']*\btheName\b[^"']*["'][^>]*>([^<]*)<"#,
+        options: .caseInsensitive)
+    nonisolated(unsafe) private static let thumbnailAttributePattern = try! NSRegularExpression(
+        pattern: #"(?:src|data-src|data-lazy-src|data-original|data-thumbnail|data-preview|poster)\s*=\s*["']([^"']+)["']"#,
+        options: .caseInsensitive)
+    nonisolated(unsafe) private static let srcsetPattern = try! NSRegularExpression(
+        pattern: #"srcset\s*=\s*["']([^"']+)["']"#,
+        options: .caseInsensitive)
+    nonisolated(unsafe) private static let pageLinkPattern = try! NSRegularExpression(
+        pattern: #"href\s*=\s*["']([^"']*page=\d+[^"']*)["']"#,
+        options: .caseInsensitive)
+    nonisolated(unsafe) private static let paginationNavPattern = try! NSRegularExpression(
+        pattern: #"<nav[^>]*class\s*=\s*["'][^"']*pagination[^"']*["'][^>]*>(.*?)</nav>"#,
+        options: [.caseInsensitive, .dotMatchesLineSeparators])
+    nonisolated(unsafe) private static let pageNumberPattern = try! NSRegularExpression(pattern: #"\b(\d+)\b"#)
+    nonisolated(unsafe) private static let anyURLPattern = try! NSRegularExpression(
+        pattern: #"https?://[^\s"'<>\\]+"#,
+        options: .caseInsensitive)
+    nonisolated(unsafe) private static let pageVariablePattern = try! NSRegularExpression(
+        pattern: #"(?:var|let|const)\s+(\w+)\s*=\s*("[^"]*"|'[^']*'|[^;]+);"#,
+        options: .dotMatchesLineSeparators)
+    nonisolated(unsafe) private static let fileIDPatterns: [NSRegularExpression] = [
+        #"data-file-id\s*=\s*["']([^"']+)["']"#,
+        #"data-file-id\s*:\s*["']([^"']+)["']"#
+    ].map { try! NSRegularExpression(pattern: $0, options: .caseInsensitive) }
+    nonisolated(unsafe) private static let truncatedTitlePattern = try! NSRegularExpression(
+        pattern: #"<h1[^>]*class\s*=\s*["'][^"']*truncate[^"']*["'][^>]*>(.*?)</h1>"#,
+        options: [.caseInsensitive, .dotMatchesLineSeparators])
+    nonisolated(unsafe) private static let headingTitlePattern = try! NSRegularExpression(
+        pattern: #"<h1[^>]*>(.*?)</h1>"#,
+        options: [.caseInsensitive, .dotMatchesLineSeparators])
+    // NSString regex search never sets dotMatches; keep the span pattern
+    // single-line so replacement behavior is unchanged.
+    nonisolated(unsafe) private static let cloudflareSpanPattern = try! NSRegularExpression(
+        pattern: #"<span[^>]*class\s*=\s*["'][^"']*__cf_email__[^"']*["'][^>]*>.*?</span>"#,
+        options: .caseInsensitive)
+    nonisolated(unsafe) private static let plainTagPattern = try! NSRegularExpression(pattern: #"<[^>]+>"#)
+    nonisolated(unsafe) private static let cloudflareEmailPattern = try! NSRegularExpression(
+        pattern: #"data-cfemail\s*=\s*["']([0-9a-fA-F]+)["']"#)
+
     struct LinkMetadata: Equatable, Sendable {
         let title: String
         let thumbnailURL: URL?
@@ -992,6 +1213,9 @@ enum BunkrDownloaderService {
     }
 
     static func fetchLinkMetadata(for url: URL) async -> LinkMetadata? {
+        if PixeldrainMediaService.isPixeldrainURL(url) {
+            return await PixeldrainMediaService.fetchLinkMetadata(for: url)
+        }
         guard let html = await fetchPage(url) else { return nil }
         return LinkMetadata(
             title: extractMeta(html, property: "og:title") ?? extractTitleTag(html) ?? "Bunkr",
@@ -1003,6 +1227,9 @@ enum BunkrDownloaderService {
     /// `fetchAlbumPage(for:sourceURL:)` as the user reaches the end of the
     /// visible grid; opening a link must not fetch every page up front.
     static func fetchAlbum(for url: URL) async -> BunkrAlbum? {
+        if PixeldrainMediaService.isPixeldrainListURL(url) {
+            return await PixeldrainMediaService.fetchAlbum(for: url)
+        }
         guard let firstHTML = await fetchPage(url) else { return nil }
         let title = extractMeta(firstHTML, property: "og:title")
             ?? extractTitleTag(firstHTML)
@@ -1018,6 +1245,9 @@ enum BunkrDownloaderService {
     }
 
     static func fetchAlbumPage(for pageURL: URL, sourceURL: URL) async -> BunkrAlbumPage? {
+        if PixeldrainMediaService.isPixeldrainListURL(sourceURL) || PixeldrainMediaService.isPixeldrainURL(pageURL) {
+            return nil
+        }
         guard let html = await fetchPage(pageURL), !Task.isCancelled else { return nil }
         let page = makeAlbumPage(from: html, pageURL: pageURL, allowDirectFallback: false)
         guard !page.items.isEmpty else { return nil }
@@ -1027,6 +1257,9 @@ enum BunkrDownloaderService {
     /// Resolves exactly one selected item through the page-variable / download
     /// endpoint / signing API fallback chain used by BunkrDownloader.
     static func resolveDownloadInfo(for item: BunkrAlbumItem, sourceURL _: URL) async -> DownloadInfo? {
+        if PixeldrainMediaService.isPixeldrainURL(item.pageURL) {
+            return DownloadInfo(url: item.pageURL, filename: item.name)
+        }
         if mediaExtensions.contains(item.pageURL.pathExtension.lowercased()) {
             return DownloadInfo(url: item.pageURL, filename: item.name)
         }
@@ -1063,8 +1296,14 @@ enum BunkrDownloaderService {
         return DownloadInfo(url: signedURL, filename: filename)
     }
 
-    static func downloadHeaders(sourceURL _: URL) -> [String: String] {
-        [
+    static func downloadHeaders(sourceURL: URL) -> [String: String] {
+        if PixeldrainMediaService.isPixeldrainURL(sourceURL) {
+            return [
+                "Connection": "keep-alive",
+                "User-Agent": "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:136.0) Gecko/20100101 Firefox/136.0"
+            ]
+        }
+        return [
             "Connection": "keep-alive",
             "Referer": downloadReferer,
             "Origin": "https://get.bunkrr.su",
@@ -1088,7 +1327,24 @@ enum BunkrDownloaderService {
         return try? Data(contentsOf: temporaryURL)
     }
 
+    static func fetchMediaData(from url: URL, sourceURL: URL) async -> Data? {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 30
+        for (key, value) in downloadHeaders(sourceURL: sourceURL) {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode) else { return nil }
+        return data
+    }
+
     static func fetchThumbnailData(for item: BunkrAlbumItem, sourceURL: URL) async -> Data? {
+        if PixeldrainMediaService.isPixeldrainURL(item.pageURL) {
+            let fallback = item.pageURL.absoluteString + "/thumbnail"
+            guard let thumbnailURL = item.thumbnailURL ?? URL(string: fallback) else { return nil }
+            return await fetchThumbnailData(for: thumbnailURL, sourceURL: sourceURL)
+        }
         let thumbnailURL: URL?
         if let itemThumbnail = item.thumbnailURL {
             thumbnailURL = itemThumbnail
@@ -1166,11 +1422,79 @@ enum BunkrDownloaderService {
     }
 
     private static func extractAlbumItems(from html: String, baseURL: URL) -> [BunkrAlbumItem] {
-        let pattern = #"href\s*=\s*["']([^"']*(?:/f/|/i/|/v/|/d/)[^"']*)["']"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return [] }
+        let blocks = itemBlocks(in: html).compactMap { albumItem(from: $0, baseURL: baseURL) }
+        if !blocks.isEmpty {
+            // Duplicate identifiers make `ForEach` ambiguous, so a repeated slug
+            // must never reach the grid twice.
+            var seen = Set<String>()
+            return blocks.filter { seen.insert($0.id).inserted }
+        }
+        return extractAlbumItemsByAnchor(html, baseURL: baseURL)
+    }
+
+    /// Each album entry is a `theItem` card carrying the real filename, an
+    /// explicit media type, and its own thumbnail, in document order. Reading
+    /// the cards keeps those three facts together instead of pairing a list of
+    /// slugs against a list of images purely by position.
+    private static func itemBlocks(in html: String) -> [String] {
+        let matches = itemBlockPattern.matches(in: html, range: NSRange(html.startIndex..., in: html))
+        return matches.enumerated().compactMap { index, match in
+            let start = match.range.location
+            let end = index + 1 < matches.count ? matches[index + 1].range.location : html.utf16.count
+            guard let range = Range(NSRange(location: start, length: max(0, end - start)), in: html) else { return nil }
+            return String(html[range])
+        }
+    }
+
+    private static func albumItem(from block: String, baseURL: URL) -> BunkrAlbumItem? {
+        guard let anchorMatch = fileLinkPattern.firstMatch(in: block, range: NSRange(block.startIndex..., in: block)),
+              let anchorRange = Range(anchorMatch.range(at: 1), in: block) else { return nil }
+        let raw = htmlDecode(String(block[anchorRange])).replacingOccurrences(of: "\\/", with: "/")
+        guard let pageURL = URL(string: raw, relativeTo: baseURL)?.absoluteURL,
+              BunkrMediaService.isBunkrURL(pageURL),
+              pageURL.pathComponents.count >= 2,
+              validSlug(pageURL.lastPathComponent) else { return nil }
+
+        var name = attribute(itemTitlePattern, in: block) ?? ""
+        if name.isEmpty, let text = innerText(itemNamePattern, in: block) { name = text }
+        if name.isEmpty { name = pageURL.lastPathComponent.removingPercentEncoding ?? pageURL.lastPathComponent }
+
+        let isVideoHint = block.range(of: "type-Video", options: .caseInsensitive) != nil
+            || !extractDirectMediaURLs(from: block).filter { videoExtensions.contains($0.pathExtension.lowercased()) }.isEmpty
+
+        let thumbnailURL = extractThumbnailURL(from: block, baseURL: baseURL)
+        return BunkrAlbumItem(
+            pageURL: pageURL,
+            name: name,
+            thumbnailURL: thumbnailURL,
+            isVideoHint: isVideoHint
+        )
+    }
+
+    private static func attribute(_ pattern: NSRegularExpression, in block: String) -> String? {
+        guard let match = pattern.firstMatch(in: block, range: NSRange(block.startIndex..., in: block)),
+              let range = Range(match.range(at: 1), in: block) else { return nil }
+        let value = htmlDecode(String(block[range])).trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
+    }
+
+    private static func innerText(_ pattern: NSRegularExpression, in block: String) -> String? {
+        guard let match = pattern.firstMatch(in: block, range: NSRange(block.startIndex..., in: block)),
+              let range = Range(match.range(at: 1), in: block) else { return nil }
+        let value = htmlDecode(String(block[range])).trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
+    }
+
+    private static func validSlug(_ value: String) -> Bool {
+        let decoded = value.removingPercentEncoding ?? value
+        return !decoded.isEmpty
+            && decoded.rangeOfCharacter(from: CharacterSet(charactersIn: "+/'\\ ")) == nil
+    }
+
+    private static func extractAlbumItemsByAnchor(_ html: String, baseURL: URL) -> [BunkrAlbumItem] {
+        let matches = fileLinkPattern.matches(in: html, range: NSRange(html.startIndex..., in: html))
         var items: [BunkrAlbumItem] = []
         var seen = Set<String>()
-        let matches = regex.matches(in: html, range: NSRange(html.startIndex..., in: html))
 
         for (index, match) in matches.enumerated() {
             guard let range = Range(match.range(at: 1), in: html) else { continue }
@@ -1215,13 +1539,19 @@ enum BunkrDownloaderService {
 
     private static func extractThumbnailURL(from fragment: String, baseURL: URL) -> URL? {
         let candidates = extractThumbnailURLs(from: fragment, baseURL: baseURL)
-        return candidates.sorted { thumbnailScore($0) > thumbnailScore($1) }.first
+        return candidates
+            .enumerated()
+            .sorted { lhs, rhs in
+                let left = thumbnailScore(lhs.element)
+                let right = thumbnailScore(rhs.element)
+                return left == right ? lhs.offset < rhs.offset : left > right
+            }
+            .first?
+            .element
     }
 
     private static func extractThumbnailURLs(from html: String, baseURL: URL) -> [URL] {
-        let pattern = #"(?:src|data-src|data-lazy-src|data-original|data-thumbnail|data-preview|poster)\s*=\s*["']([^"']+)["']"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return [] }
-        var urls = regex.matches(in: html, range: NSRange(html.startIndex..., in: html)).compactMap { match -> URL? in
+        var urls = thumbnailAttributePattern.matches(in: html, range: NSRange(html.startIndex..., in: html)).compactMap { match -> URL? in
             guard let range = Range(match.range(at: 1), in: html) else { return nil }
             let raw = htmlDecode(String(html[range])).replacingOccurrences(of: "\\/", with: "/")
             guard let url = URL(string: raw, relativeTo: baseURL)?.absoluteURL else { return nil }
@@ -1230,20 +1560,16 @@ enum BunkrDownloaderService {
             guard host.contains("bunkr") || host.hasSuffix(".cr") || path.contains("thumb") else { return nil }
             return url
         }
-        let srcsetPattern = #"srcset\s*=\s*["']([^"']+)["']"#
-        if let srcsetRegex = try? NSRegularExpression(pattern: srcsetPattern, options: .caseInsensitive) {
-            let matches = srcsetRegex.matches(in: html, range: NSRange(html.startIndex..., in: html))
-            for match in matches {
-                guard let range = Range(match.range(at: 1), in: html) else { continue }
-                let value = String(html[range])
-                let firstCandidate = value.split(separator: ",").first.map(String.init) ?? ""
-                let raw = firstCandidate.split(separator: " ").first.map(String.init) ?? ""
-                guard let url = URL(string: htmlDecode(raw), relativeTo: baseURL)?.absoluteURL else { continue }
-                let host = url.host?.lowercased() ?? ""
-                let path = url.path.lowercased()
-                guard host.contains("bunkr") || host.hasSuffix(".cr") || path.contains("thumb") else { continue }
-                urls.append(url)
-            }
+        for match in srcsetPattern.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
+            guard let range = Range(match.range(at: 1), in: html) else { continue }
+            let value = String(html[range])
+            let firstCandidate = value.split(separator: ",").first.map(String.init) ?? ""
+            let raw = firstCandidate.split(separator: " ").first.map(String.init) ?? ""
+            guard let url = URL(string: htmlDecode(raw), relativeTo: baseURL)?.absoluteURL else { continue }
+            let host = url.host?.lowercased() ?? ""
+            let path = url.path.lowercased()
+            guard host.contains("bunkr") || host.hasSuffix(".cr") || path.contains("thumb") else { continue }
+            urls.append(url)
         }
         var seen = Set<String>()
         return urls.filter { seen.insert($0.absoluteString).inserted }
@@ -1254,16 +1580,16 @@ enum BunkrDownloaderService {
         var score = 0
         if value.contains("thumb") || value.contains("preview") || value.contains("poster") { score += 4 }
         if value.hasSuffix(".jpg") || value.hasSuffix(".jpeg") || value.hasSuffix(".png") || value.hasSuffix(".webp") { score += 2 }
-        if value.contains("logo") || value.contains("avatar") || value.contains("icon") { score -= 5 }
+        // Album cards carry the media-type badge as an inline SVG alongside the real
+        // thumbnail, so a vector asset is never the item's picture.
+        if value.contains("logo") || value.contains("avatar") || value.contains("icon") || value.hasSuffix(".svg") { score -= 5 }
         return score
     }
 
     private static func extractPaginationURLs(from html: String, baseURL: URL) -> [URL] {
-        let pattern = #"href\s*=\s*["']([^"']*page=\d+[^"']*)["']"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return [] }
         var urls: [URL] = []
         var seen = Set<String>()
-        for match in regex.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
+        for match in pageLinkPattern.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
             guard let range = Range(match.range(at: 1), in: html),
                   let pageURL = URL(string: htmlDecode(String(html[range])), relativeTo: baseURL)?.absoluteURL,
                   seen.insert(pageURL.absoluteString).inserted else { continue }
@@ -1271,13 +1597,10 @@ enum BunkrDownloaderService {
         }
         if !urls.isEmpty { return urls.sorted { pageNumber($0) < pageNumber($1) } }
 
-        let navPattern = #"<nav[^>]*class\s*=\s*["'][^"']*pagination[^"']*["'][^>]*>(.*?)</nav>"#
-        guard let navRegex = try? NSRegularExpression(pattern: navPattern, options: [.caseInsensitive, .dotMatchesLineSeparators]),
-              let navMatch = navRegex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+        guard let navMatch = paginationNavPattern.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
               let navRange = Range(navMatch.range(at: 1), in: html) else { return [] }
         let nav = String(html[navRange])
-        guard let numberRegex = try? NSRegularExpression(pattern: #"\b(\d+)\b"#) else { return [] }
-        let numbers = numberRegex.matches(in: nav, range: NSRange(nav.startIndex..., in: nav)).compactMap { match -> Int? in
+        let numbers = pageNumberPattern.matches(in: nav, range: NSRange(nav.startIndex..., in: nav)).compactMap { match -> Int? in
             guard let range = Range(match.range(at: 1), in: nav) else { return nil }
             return Int(String(nav[range]))
         }
@@ -1304,10 +1627,8 @@ enum BunkrDownloaderService {
     }
 
     private static func extractDirectMediaURLs(from html: String) -> [URL] {
-        let pattern = #"https?://[^\s"'<>\\]+"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return [] }
         var seen = Set<String>()
-        return regex.matches(in: html, range: NSRange(html.startIndex..., in: html)).compactMap { match in
+        return anyURLPattern.matches(in: html, range: NSRange(html.startIndex..., in: html)).compactMap { match in
             guard let range = Range(match.range, in: html) else { return nil }
             let raw = htmlDecode(String(html[range]))
                 .replacingOccurrences(of: "\\\"", with: "")
@@ -1318,10 +1639,8 @@ enum BunkrDownloaderService {
     }
 
     private static func extractPageVariables(from html: String) -> [String: String] {
-        let pattern = #"(?:var|let|const)\s+(\w+)\s*=\s*("[^"]*"|'[^']*'|[^;]+);"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: .dotMatchesLineSeparators) else { return [:] }
         var values: [String: String] = [:]
-        for match in regex.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
+        for match in pageVariablePattern.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
             guard let keyRange = Range(match.range(at: 1), in: html),
                   let valueRange = Range(match.range(at: 2), in: html) else { continue }
             values[String(html[keyRange])] = String(html[valueRange])
@@ -1334,13 +1653,8 @@ enum BunkrDownloaderService {
     }
 
     private static func extractFileID(from html: String) -> String? {
-        let patterns = [
-            #"data-file-id\s*=\s*["']([^"']+)["']"#,
-            #"data-file-id\s*:\s*["']([^"']+)["']"#
-        ]
-        for pattern in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
-                  let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+        for regex in fileIDPatterns {
+            guard let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
                   let range = Range(match.range(at: 1), in: html) else { continue }
             return String(html[range])
         }
@@ -1401,23 +1715,22 @@ enum BunkrDownloaderService {
     }
 
     private static func extractItemFilename(from html: String) -> String? {
-        let patterns = [
-            #"<h1[^>]*class\s*=\s*["'][^"']*truncate[^"']*["'][^>]*>(.*?)</h1>"#,
-            #"<h1[^>]*>(.*?)</h1>"#
-        ]
-        for pattern in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive, .dotMatchesLineSeparators]),
-                  let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+        for regex in [truncatedTitlePattern, headingTitlePattern] {
+            guard let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
                   let range = Range(match.range(at: 1), in: html) else { continue }
             var value = String(html[range])
             if let email = extractCloudflareEmail(from: value) {
-                value = value.replacingOccurrences(
-                    of: #"<span[^>]*class\s*=\s*["'][^"']*__cf_email__[^"']*["'][^>]*>.*?</span>"#,
-                    with: email,
-                    options: [.caseInsensitive, .regularExpression]
+                value = cloudflareSpanPattern.stringByReplacingMatches(
+                    in: value,
+                    range: NSRange(value.startIndex..., in: value),
+                    withTemplate: email
                 )
             }
-            value = value.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+            value = plainTagPattern.stringByReplacingMatches(
+                in: value,
+                range: NSRange(value.startIndex..., in: value),
+                withTemplate: ""
+            )
             let result = htmlDecode(value).trimmingCharacters(in: .whitespacesAndNewlines)
             if !result.isEmpty { return result }
         }
@@ -1425,9 +1738,7 @@ enum BunkrDownloaderService {
     }
 
     private static func extractCloudflareEmail(from html: String) -> String? {
-        let pattern = #"data-cfemail\s*=\s*["']([0-9a-fA-F]+)["']"#
-        guard let regex = try? NSRegularExpression(pattern: pattern),
-              let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+        guard let match = cloudflareEmailPattern.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
               let range = Range(match.range(at: 1), in: html) else { return nil }
         let hex = String(html[range])
         guard hex.count.isMultiple(of: 2) else { return nil }

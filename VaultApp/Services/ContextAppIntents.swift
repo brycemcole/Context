@@ -63,7 +63,7 @@ struct SaveFilesToContextIntent: AppIntent {
     )
     static let openAppWhenRun = false
 
-    @Parameter(title: "Files", supportedTypeIdentifiers: ["public.data"])
+    @Parameter(title: "Files", supportedContentTypes: [.data])
     var files: [IntentFile]
 
     static var parameterSummary: some ParameterSummary {

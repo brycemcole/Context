@@ -2,6 +2,12 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>com.bryce.vault.storage-reclaim</string>
+	</array>
+	<key>CADisableMinimumFrameDurationOnPhone</key>
+	<true/>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
@@ -18,35 +24,37 @@
 	<string>$(PRODUCT_BUNDLE_PACKAGE_TYPE)</string>
 	<key>CFBundleShortVersionString</key>
 	<string>$(MARKETING_VERSION)</string>
-	<key>CFBundleVersion</key>
-	<string>$(CURRENT_PROJECT_VERSION)</string>
-	<key>UTExportedTypeDeclarations</key>
+	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
-			<key>UTTypeConformsTo</key>
+			<key>CFBundleURLName</key>
+			<string>com.bryce.vault</string>
+			<key>CFBundleURLSchemes</key>
 			<array>
-				<string>public.json</string>
+				<string>contextvault</string>
 			</array>
-			<key>UTTypeDescription</key>
-			<string>Context Entry Batch</string>
-			<key>UTTypeIdentifier</key>
-			<string>com.bryce.vault.entry-batch</string>
 		</dict>
 	</array>
-	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Context needs Photos access only when you choose to remove originals after encrypting them.</string>
-	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>Context saves a manga page to Photos only when you choose Save to Photos.</string>
-	<key>NSLocalNetworkUsageDescription</key>
-	<string>Context connects to SMB folders that you add on your local network.</string>
+	<key>CFBundleVersion</key>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
-	<key>CADisableMinimumFrameDurationOnPhone</key>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
 	<key>NSFaceIDUsageDescription</key>
-	<string>Face ID reveals hidden encrypted folders when you ask to view them.</string>
+	<string>Face ID unlocks your encrypted storage and reveals hidden folders when you ask to view them.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Context connects to SMB folders that you add on your local network.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Context records voice memos only when you start a recording. Audio is encrypted into this vault and never leaves the device.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Context saves a manga page to Photos only when you choose Save to Photos.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Context needs Photos access only when you choose to remove originals after encrypting them.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Audio and video you choose to transcribe are processed entirely on this device so recordings become searchable. Nothing is sent to a server.</string>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
 	<key>NSUbiquitousContainers</key>
 	<dict>
 		<key>iCloud.com.bryce.vault</key>
@@ -59,8 +67,6 @@
 			<string>Any</string>
 		</dict>
 	</dict>
-	<key>LSSupportsOpeningDocumentsInPlace</key>
-	<true/>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
@@ -97,6 +103,87 @@
 		<string>UIInterfaceOrientationPortraitUpsideDown</string>
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.json</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Context Entry Batch</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.bryce.vault.entry-batch</string>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.archive</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Context Social Post</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.bryce.context.social-post</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>socialpost</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.json</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Context Bitcoin Wallet</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.bryce.context.bitcoin-wallet</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>ctxbtc</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.text</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Context Note</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.bryce.context.note</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>contextnote</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.archive</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Context Web Page</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.bryce.context.page</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>contextpage</string>
+				</array>
+			</dict>
+		</dict>
 	</array>
 </dict>
 </plist>

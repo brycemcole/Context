@@ -69,16 +69,61 @@ struct LoadedSocialPostArchive: Sendable {
     struct Media: Identifiable, Sendable {
         let metadata: SocialPostArchiveDocument.Media
         let fileURL: URL
+        var extraction: SocialPostArchiveExtraction? = nil
         var id: Int { metadata.id }
+
+        func preparedFileURL() async throws -> URL {
+            try Task.checkCancellation()
+            if let extraction { return try await extraction.prepare(path: metadata.path) }
+            return fileURL
+        }
     }
 
     let document: SocialPostArchiveDocument
     let avatarURL: URL?
     let media: [Media]
     let extractionRoot: URL
+    var extraction: SocialPostArchiveExtraction? = nil
 
     func removeExtractedFiles() {
         try? FileManager.default.removeItem(at: extractionRoot)
+    }
+}
+
+actor SocialPostArchiveExtraction {
+    private let archiveURL: URL
+    private let root: URL
+    private var archive: Archive?
+    private var preparedPaths: Set<String> = []
+    private var isClosed = false
+
+    init(archiveURL: URL, root: URL) {
+        self.archiveURL = archiveURL
+        self.root = root
+    }
+
+    func prepare(path: String) throws -> URL {
+        try Task.checkCancellation()
+        guard !isClosed else { throw CancellationError() }
+        let destination = root.appendingPathComponent(path)
+        if preparedPaths.contains(path) { return destination }
+        let source = try archive ?? Archive(url: archiveURL, accessMode: .read)
+        archive = source
+        do {
+            let url = try SocialPostArchiveService.extract(path: path, from: source, to: root, sourceURL: archiveURL)
+            preparedPaths.insert(path)
+            return url
+        } catch {
+            try? FileManager.default.removeItem(at: destination)
+            throw error
+        }
+    }
+
+    func close() {
+        isClosed = true
+        archive = nil
+        preparedPaths.removeAll()
+        try? FileManager.default.removeItem(at: root)
     }
 }
 
@@ -168,6 +213,9 @@ enum SocialPostArchiveService {
                     thumbnailData = image.preparingThumbnail(of: CGSize(width: 640, height: 640))?
                         .jpegData(compressionQuality: 0.82)
                 }
+                if thumbnailData == nil, reference.kind == .video {
+                    thumbnailData = VaultStore.videoThumbnailData(at: localURL)
+                }
 
                 let metadata = SocialPostArchiveDocument.Media(
                     id: index,
@@ -194,6 +242,23 @@ enum SocialPostArchiveService {
                 await fetchSmallImageData(from: avatarURL, headers: requestHeaders)
             } else {
                 nil
+            }
+            // Text-only posts still archive: author, text, timestamp, and
+            // source link are the content. Media-only importers can still
+            // extract attachments separately from the saved archive.
+            if sources.isEmpty {
+                var textThumbnail: Data?
+                if let avatarURL = post.authorAvatarURL,
+                   let imageData = await fetchSmallImageData(from: avatarURL, headers: requestHeaders),
+                   let image = UIImage(data: imageData) {
+                    textThumbnail = image.preparingThumbnail(of: CGSize(width: 640, height: 640))?
+                        .jpegData(compressionQuality: 0.82)
+                }
+                if textThumbnail == nil, let avatarData, let image = UIImage(data: avatarData) {
+                    textThumbnail = image.preparingThumbnail(of: CGSize(width: 640, height: 640))?
+                        .jpegData(compressionQuality: 0.82)
+                }
+                if textThumbnail != nil { thumbnailData = textThumbnail }
             }
             let handle = post.authorHandle?.trimmingCharacters(in: .whitespacesAndNewlines)
             let author = SocialPostArchiveDocument.Author(
@@ -236,21 +301,32 @@ enum SocialPostArchiveService {
         }
     }
 
-    static func loadArchive(at archiveURL: URL) throws -> LoadedSocialPostArchive {
+    static func loadArchive(at archiveURL: URL, extractMedia: Bool = true) throws -> LoadedSocialPostArchive {
         let archive = try Archive(url: archiveURL, accessMode: .read)
         guard let manifestEntry = archive[manifestPath], manifestEntry.type == .file else {
-            throw VaultError.unreadableFile(archiveURL)
+            throw ArchiveOpenError.missingManifest
         }
         var manifestData = Data()
-        _ = try archive.extract(manifestEntry) { chunk in
-            guard manifestData.count + chunk.count <= 2 * 1_024 * 1_024 else {
-                throw VaultError.unreadableFile(archiveURL)
+        do {
+            _ = try archive.extract(manifestEntry) { chunk in
+                guard manifestData.count + chunk.count <= 2 * 1_024 * 1_024 else {
+                    throw ArchiveOpenError.unreadableManifest
+                }
+                manifestData.append(chunk)
             }
-            manifestData.append(chunk)
+        } catch let error as ArchiveOpenError {
+            throw error
+        } catch {
+            throw ArchiveOpenError.unreadableManifest
         }
-        let document = try decoder.decode(SocialPostArchiveDocument.self, from: manifestData)
-        guard document.version == 1 else { throw VaultError.unreadableFile(archiveURL) }
-        try validate(document: document, in: archive, sourceURL: archiveURL)
+        let document: SocialPostArchiveDocument
+        do {
+            document = try decoder.decode(SocialPostArchiveDocument.self, from: manifestData)
+        } catch {
+            throw ArchiveOpenError.unreadableManifest
+        }
+        guard document.version == 1 else { throw ArchiveOpenError.unsupportedVersion(document.version) }
+        try validateForOpening(document: document, in: archive, sourceURL: archiveURL)
 
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("ContextPostPreviews", isDirectory: true)
@@ -260,21 +336,72 @@ enum SocialPostArchiveService {
             let avatarURL = try document.author.avatarPath.map {
                 try extract(path: $0, from: archive, to: root, sourceURL: archiveURL)
             }
+            let extraction = extractMedia ? nil : SocialPostArchiveExtraction(archiveURL: archiveURL, root: root)
             let media = try document.media.map { item in
                 LoadedSocialPostArchive.Media(
                     metadata: item,
-                    fileURL: try extract(path: item.path, from: archive, to: root, sourceURL: archiveURL)
+                    fileURL: try extractMedia
+                        ? extract(path: item.path, from: archive, to: root, sourceURL: archiveURL)
+                        : root.appendingPathComponent(item.path),
+                    extraction: extraction
                 )
             }
             return LoadedSocialPostArchive(
                 document: document,
                 avatarURL: avatarURL,
                 media: media,
-                extractionRoot: root
+                extractionRoot: root,
+                extraction: extraction
             )
         } catch {
             try? FileManager.default.removeItem(at: root)
             throw error
+        }
+    }
+
+    static func thumbnailData(forArchiveAt url: URL) -> Data? {
+        do {
+            let archive = try Archive(url: url, accessMode: .read)
+            guard let manifestEntry = archive[manifestPath], manifestEntry.type == .file else { return nil }
+            var manifestData = Data()
+            _ = try archive.extract(manifestEntry) { chunk in
+                guard manifestData.count + chunk.count <= 2 * 1_024 * 1_024 else { return }
+                manifestData.append(chunk)
+            }
+            guard let document = try? decoder.decode(SocialPostArchiveDocument.self, from: manifestData) else {
+                return nil
+            }
+
+            let tempRoot = FileManager.default.temporaryDirectory
+                .appendingPathComponent("PostThumb-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+            if let photoMedia = document.media.first(where: { $0.kind == .photo }) {
+                if let photoURL = try? extract(path: photoMedia.path, from: archive, to: tempRoot, sourceURL: url),
+                   let photoData = try? Data(contentsOf: photoURL),
+                   let thumb = VaultImageLoader.thumbnailJPEGData(from: photoData) {
+                    return thumb
+                }
+            }
+
+            if let videoMedia = document.media.first(where: { $0.kind == .video }) {
+                if let videoURL = try? extract(path: videoMedia.path, from: archive, to: tempRoot, sourceURL: url),
+                   let thumb = VaultStore.videoThumbnailData(at: videoURL) {
+                    return thumb
+                }
+            }
+
+            if let avatarPath = document.author.avatarPath {
+                if let avatarURL = try? extract(path: avatarPath, from: archive, to: tempRoot, sourceURL: url),
+                   let avatarData = try? Data(contentsOf: avatarURL),
+                   let thumb = VaultImageLoader.thumbnailJPEGData(from: avatarData) {
+                    return thumb
+                }
+            }
+
+            return nil
+        } catch {
+            return nil
         }
     }
 
@@ -332,7 +459,109 @@ enum SocialPostArchiveService {
         }
         try FileManager.default.zipItem(at: contentRoot, to: archiveURL, shouldKeepParent: false)
         try applyFileProtection(to: archiveURL)
-        return try Data(contentsOf: archiveURL, options: .mappedIfSafe)
+        // Copy the bytes while the working directory still exists: a mapped
+        // read can outlive this file, and on device it reads back as zeros once
+        // the bundle's protection class is raised, which stores a post that can
+        // never open.
+        let data = try Data(contentsOf: archiveURL)
+        guard isCompleteBundleData(data) else { throw ArchiveOpenError.incompleteBundle }
+        return data
+    }
+
+    /// The reader seeks to the bundle's end-of-central-directory record, so a
+    /// payload that lost its index can never open. Verify the local header, the
+    /// EOCD record, and a central-directory offset that lands inside the
+    /// payload before the bundle is handed to the store.
+    static func isCompleteBundleData(_ data: Data) -> Bool {
+        let endOfCentralDirectory = Data([0x50, 0x4B, 0x05, 0x06])
+        guard data.count > 22 else { return false }
+        let tailLength = min(data.count, endOfCentralDirectorySearchBytes)
+        let tailStart = data.index(data.endIndex, offsetBy: -tailLength)
+        guard data.range(of: Data([0x50, 0x4B, 0x03, 0x04]))?.lowerBound == data.startIndex,
+              let record = data.range(of: endOfCentralDirectory, options: .backwards, in: tailStart..<data.endIndex) else {
+            return false
+        }
+        let recordOffset = data.distance(from: data.startIndex, to: record.lowerBound)
+        guard data.count - recordOffset >= 22 else { return false }
+        let offsetStart = data.index(record.lowerBound, offsetBy: 16)
+        let directoryOffset = data[offsetStart..<data.index(offsetStart, offsetBy: 4)]
+            .reversed()
+            .reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+        return recordOffset > 0 && Int(directoryOffset) < data.count
+    }
+
+    private static let endOfCentralDirectorySearchBytes = 65_558
+
+    enum ArchiveOpenError: LocalizedError {
+        case missingManifest
+        case unreadableManifest
+        case incompleteBundle
+        case unsupportedVersion(Int)
+        case missingEntry(String)
+        case sizeMismatch(path: String, expected: Int64, actual: UInt64)
+        case exceedsLimit(UInt64)
+        case invalidAvatar
+        case invalidPaths
+
+        var errorDescription: String? {
+            switch self {
+            case .missingManifest:
+                return "post.json is missing from this bundle."
+            case .unreadableManifest:
+                return "post.json could not be decoded."
+            case .incompleteBundle:
+                return "the bundle was stored without its index, so it cannot be read."
+            case .unsupportedVersion(let version):
+                return "unsupported bundle version " + String(version) + "."
+            case .missingEntry(let path):
+                return path + " is listed but missing from the bundle."
+            case .sizeMismatch(let path, let expected, let actual):
+                return path + " size mismatch (listed " + String(expected) + ", zipped " + String(actual) + ")."
+            case .exceedsLimit(let bytes):
+                return "bundle expands to " + String(bytes) + " bytes, over the limit."
+            case .invalidAvatar:
+                return "author avatar entry is invalid."
+            case .invalidPaths:
+                return "bundle paths are invalid."
+            }
+        }
+    }
+
+    /// Opening-time validation with specific errors so a bundle that fails
+    /// to open says why instead of a generic failure.
+    private static func validateForOpening(
+        document: SocialPostArchiveDocument,
+        in archive: Archive,
+        sourceURL: URL
+    ) throws {
+        let mediaPaths: Set<String>
+        do {
+            mediaPaths = try validatedMediaPaths(in: document, sourceURL: sourceURL)
+        } catch {
+            throw ArchiveOpenError.invalidPaths
+        }
+        var expandedBytes: UInt64 = 0
+        for item in document.media {
+            guard let entry = archive[item.path], entry.type == .file else {
+                throw ArchiveOpenError.missingEntry(item.path)
+            }
+            guard entry.uncompressedSize == UInt64(item.byteCount) else {
+                throw ArchiveOpenError.sizeMismatch(path: item.path, expected: item.byteCount, actual: entry.uncompressedSize)
+            }
+            let (next, overflow) = expandedBytes.addingReportingOverflow(entry.uncompressedSize)
+            guard !overflow, next <= maximumExpandedMediaBytes else {
+                throw ArchiveOpenError.exceedsLimit(entry.uncompressedSize)
+            }
+            expandedBytes = next
+        }
+        if let avatarPath = document.author.avatarPath {
+            guard !mediaPaths.contains(avatarPath),
+                  let entry = archive[avatarPath],
+                  entry.type == .file,
+                  entry.uncompressedSize <= maximumAvatarBytes else {
+                throw ArchiveOpenError.invalidAvatar
+            }
+        }
     }
 
     /// Validates the manifest before extraction so malformed IDs, colliding
@@ -346,9 +575,12 @@ enum SocialPostArchiveService {
         let mediaPaths = try validatedMediaPaths(in: document, sourceURL: sourceURL)
         var expandedBytes: UInt64 = 0
         for item in document.media {
-            guard let entry = archive[item.path],
-                  entry.type == .file,
-                  entry.uncompressedSize == UInt64(item.byteCount) else {
+            guard let entry = archive[item.path], entry.type == .file else {
+                VaultPrivacyLog.warning("archive integrity: missing zip entry for \(VaultPrivacyLog.fileToken(item.path))", category: "social-archive")
+                throw VaultError.unreadableFile(sourceURL)
+            }
+            guard entry.uncompressedSize == UInt64(item.byteCount) else {
+                VaultPrivacyLog.warning("archive integrity: size mismatch for \(VaultPrivacyLog.fileToken(item.path)) — zip has \(entry.uncompressedSize), manifest declares \(item.byteCount)", category: "social-archive")
                 throw VaultError.unreadableFile(sourceURL)
             }
             let (next, overflow) = expandedBytes.addingReportingOverflow(entry.uncompressedSize)
@@ -429,7 +661,7 @@ enum SocialPostArchiveService {
         return paths
     }
 
-    private static func extract(
+    fileprivate static func extract(
         path: String,
         from archive: Archive,
         to root: URL,

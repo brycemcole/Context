@@ -1,39 +1,162 @@
 import ImageIO
 import UIKit
 
-private actor VaultDecodedImageCache {
-    private let images = NSCache<NSString, UIImage>()
-    private var requests: [String: Task<UIImage?, Never>] = [:]
+private actor VaultImageDecodeGate {
+    private let limit: Int
+    private var active = 0
+    private var waiters: [(UUID, CheckedContinuation<Bool, Never>)] = []
 
-    init() {
+    init(limit: Int) {
+        self.limit = max(1, limit)
+    }
+
+    func acquire() async -> Bool {
+        if active < limit {
+            active += 1
+            return true
+        }
+
+        let id = UUID()
+        return await withTaskCancellationHandler(operation: {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled else {
+                    continuation.resume(returning: false)
+                    return
+                }
+                waiters.append((id, continuation))
+            }
+        }, onCancel: {
+            Task { await self.cancel(id: id) }
+        })
+    }
+
+    func release() {
+        if waiters.isEmpty {
+            active = max(0, active - 1)
+        } else {
+            let (_, continuation) = waiters.removeFirst()
+            continuation.resume(returning: true)
+        }
+    }
+
+    private func cancel(id: UUID) {
+        guard let index = waiters.firstIndex(where: { $0.0 == id }) else { return }
+        let (_, continuation) = waiters.remove(at: index)
+        continuation.resume(returning: false)
+    }
+}
+
+private actor VaultDecodedImageCache {
+    private nonisolated(unsafe) let images = NSCache<NSString, UIImage>()
+    private let decodeGate = VaultImageDecodeGate(limit: 2)
+    private var requests: [String: Task<UIImage?, Never>] = [:]
+    private var waiterCounts: [String: Int] = [:]
+    private var generation = 0
+
+    init(countLimit: Int = 20, costLimit: Int = 256 * 1_024 * 1_024) {
         // Keep a full reader burst decoded so scrolling normally performs no
         // image work. The byte cap remains authoritative for unusually large
         // pages, and NSCache can shed pages immediately under memory pressure.
-        images.countLimit = 20
-        images.totalCostLimit = 256 * 1_024 * 1_024
+        images.countLimit = countLimit
+        images.totalCostLimit = costLimit
+    }
+
+    private nonisolated static func cacheKey(for url: URL, maxPixelSize: Int) -> String {
+        let metadata = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let modified = (metadata?[.modificationDate] as? Date)?.timeIntervalSinceReferenceDate ?? 0
+        let size = (metadata?[.size] as? NSNumber)?.int64Value ?? 0
+        let inode = (metadata?[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
+        return "\(url.path)#\(maxPixelSize)#\(modified)#\(size)#\(inode)"
+    }
+
+    nonisolated func cachedImage(at url: URL, maxPixelSize: Int) -> UIImage? {
+        images.object(forKey: Self.cacheKey(for: url, maxPixelSize: maxPixelSize) as NSString)
     }
 
     func image(at url: URL, maxPixelSize: Int, priority: TaskPriority) async -> UIImage? {
-        let key = "\(url.path)#\(maxPixelSize)"
+        guard !Task.isCancelled else { return nil }
+        let key = Self.cacheKey(for: url, maxPixelSize: maxPixelSize)
         if let cached = images.object(forKey: key as NSString) { return cached }
-        if let request = requests[key] { return await request.value }
 
-        let request = Task.detached(priority: priority) {
-            VaultImageLoader.downsampledImage(at: url, maxPixelSize: maxPixelSize)
+        let requestGeneration = generation
+        let request: Task<UIImage?, Never>
+        if let existing = requests[key] {
+            request = existing
+        } else {
+            let decodeGate = self.decodeGate
+            request = Task.detached(priority: priority) {
+                guard !Task.isCancelled else { return nil as UIImage? }
+                guard await decodeGate.acquire() else { return nil }
+                let image = VaultImageLoader.downsampledImage(at: url, maxPixelSize: maxPixelSize)
+                await decodeGate.release()
+                return image
+            }
+            requests[key] = request
         }
-        requests[key] = request
-        let image = await request.value
-        requests[key] = nil
+        waiterCounts[key, default: 0] += 1
+        let image = await withTaskCancellationHandler {
+            await request.value
+        } onCancel: {
+            Task { await self.abandon(key: key, request: request) }
+        }
+        guard requestGeneration == generation else { return nil }
+        if requests[key] == request {
+            requests[key] = nil
+            waiterCounts[key] = nil
+        }
         if let image {
             let cost = image.cgImage.map { $0.bytesPerRow * $0.height } ?? 0
             images.setObject(image, forKey: key as NSString, cost: cost)
         }
         return image
     }
+    private func abandon(key: String, request: Task<UIImage?, Never>) {
+        guard requests[key] == request else { return }
+        let remaining = (waiterCounts[key] ?? 1) - 1
+        guard remaining <= 0 else {
+            waiterCounts[key] = remaining
+            return
+        }
+        requests[key] = nil
+        waiterCounts[key] = nil
+        request.cancel()
+    }
+
+    func clear() {
+        generation &+= 1
+        requests.values.forEach { $0.cancel() }
+        requests.removeAll()
+        waiterCounts.removeAll()
+        images.removeAllObjects()
+    }
 }
 
 enum VaultImageLoader {
-    private static let decodedImages = VaultDecodedImageCache()
+    static let mangaDecodedCostLimit: Int = {
+        let megabytes = Int(min(ProcessInfo.processInfo.physicalMemory / 16, UInt64(Int.max)) >> 20)
+        return min(512, max(192, megabytes)) << 20
+    }()
+    private static let decodedImages = VaultDecodedImageCache(countLimit: 40, costLimit: mangaDecodedCostLimit)
+    private static let thumbnails = VaultDecodedImageCache(countLimit: 320, costLimit: 200 * 1_024 * 1_024)
+
+    static func isAnimatedGIF(at url: URL) -> Bool {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              CGImageSourceGetType(source) as String? == "com.compuserve.gif" else { return false }
+        return CGImageSourceGetCount(source) > 1
+    }
+
+    static func clearCaches() async {
+        await thumbnails.clear()
+        await decodedImages.clear()
+    }
+
+    static func thumbnailImage(
+        at url: URL,
+        maxPixelSize: Int = VaultThumbnailFormat.maxPixelSize,
+        priority: TaskPriority = .utility
+    ) async -> UIImage? {
+        await thumbnails.image(at: url, maxPixelSize: maxPixelSize, priority: priority)
+    }
 
     /// Decodes directly to a bounded bitmap so a large camera/comic image never
     /// allocates its full source resolution merely to fit an iPhone display.
@@ -99,5 +222,39 @@ enum VaultImageLoader {
         priority: TaskPriority = .userInitiated
     ) async -> UIImage? {
         await decodedImages.image(at: url, maxPixelSize: maxPixelSize, priority: priority)
+    }
+
+    static func cachedMangaPageImage(at url: URL, maxPixelSize: Int) -> UIImage? {
+        decodedImages.cachedImage(at: url, maxPixelSize: maxPixelSize)
+    }
+}
+
+@MainActor
+final class VaultGIFPlayback {
+    private var generation = UUID()
+    private var url: URL?
+
+    func update(url: URL?, isPlaying: Bool, imageView: UIImageView) {
+        let requestedURL = isPlaying ? url : nil
+        guard requestedURL != self.url else { return }
+        stop()
+        guard let requestedURL else { return }
+        self.url = requestedURL
+        let requestGeneration = generation
+        let status = CGAnimateImageAtURLWithBlock(requestedURL as CFURL, nil) { [weak self, weak imageView] _, frame, stop in
+            MainActor.assumeIsolated {
+                guard let self, self.generation == requestGeneration, let imageView else {
+                    stop.pointee = true
+                    return
+                }
+                imageView.image = UIImage(cgImage: frame)
+            }
+        }
+        if status != 0 { stop() }
+    }
+
+    func stop() {
+        generation = UUID()
+        url = nil
     }
 }

@@ -78,13 +78,36 @@ enum TweetMetadataService {
         }
         guard !Task.isCancelled else { return nil }
 
+        if let vxResult = await fetchViaVXTwitter(for: url) {
+            return vxResult
+        }
+        guard !Task.isCancelled else { return nil }
+
         if let markdownURL = tweetMarkdownURL(for: url),
            let markdown = await fetchText(from: markdownURL, acceptedType: "text/markdown"),
            let parsed = parseMarkdown(markdown, matchingStatusID: statusID) {
             return parsed
         }
         guard !Task.isCancelled else { return nil }
+
+        if let syndicated = await fetchViaSyndication(statusID: statusID) {
+            return syndicated
+        }
+        guard !Task.isCancelled else { return nil }
         return await fetchOEmbed(for: url)
+    }
+
+    static func fetchFallback(for url: URL) async -> TweetLinkMetadata? {
+        guard let statusID = statusID(in: url), !Task.isCancelled else { return nil }
+        if let result = await fetchViaVXTwitter(for: url) { return result }
+        guard !Task.isCancelled else { return nil }
+        if let result = await fetchViaSyndication(statusID: statusID) { return result }
+        guard !Task.isCancelled else { return nil }
+        if let markdownURL = tweetMarkdownURL(for: url),
+           let markdown = await fetchText(from: markdownURL, acceptedType: "text/markdown") {
+            return parseMarkdown(markdown, matchingStatusID: statusID)
+        }
+        return nil
     }
 
     static func fetchImageData(from url: URL) async -> Data? {
@@ -268,6 +291,184 @@ enum TweetMetadataService {
             postedAt: postedAt,
             media: deduplicated(mediaItems)
         )
+    }
+
+    // MARK: - vxtwitter fallback
+
+    private static func fetchViaVXTwitter(for url: URL) async -> TweetLinkMetadata? {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        components.scheme = "https"
+        components.host = "api.vxtwitter.com"
+        components.query = nil
+        guard let endpoint = components.url else { return nil }
+
+        var request = URLRequest(url: endpoint, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 15)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        guard let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              data.count <= 2 * 1_024 * 1_024 else { return nil }
+        return parseVXTwitterResponse(data)
+    }
+
+    static func parseVXTwitterResponse(_ data: Data) -> TweetLinkMetadata? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let tweetID = (json["tweetID"] as? String), !tweetID.isEmpty else { return nil }
+
+        let author = (json["user_name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Unknown"
+        let handle = (json["user_screen_name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let text = (json["text"] as? String) ?? ""
+
+        var references: [SocialPostMediaReference] = []
+        if let items = json["media_extended"] as? [[String: Any]] {
+            for item in items {
+                guard let raw = item["url"] as? String, let mediaURL = URL(string: raw) else { continue }
+                let size = item["size"] as? [String: Any]
+                references.append(SocialPostMediaReference(
+                    kind: mediaKind(from: item["type"] as? String) ?? .photo,
+                    url: mediaURL,
+                    thumbnailURL: (item["thumbnail_url"] as? String).flatMap(URL.init(string:)),
+                    width: integer(size?["width"]),
+                    height: integer(size?["height"])
+                ))
+            }
+        }
+        if references.isEmpty, let rawURLs = json["mediaURLs"] as? [String] {
+            references = rawURLs.compactMap(URL.init(string:)).map { mediaURL in
+                SocialPostMediaReference(
+                    kind: mediaURL.pathExtension.lowercased() == "mp4" ? .video : .photo,
+                    url: mediaURL,
+                    thumbnailURL: nil,
+                    width: nil,
+                    height: nil
+                )
+            }
+        }
+        guard !text.isEmpty || !references.isEmpty else { return nil }
+
+        let media = deduplicated(references)
+        return TweetLinkMetadata(
+            author: author,
+            handle: handle,
+            text: text,
+            imageURL: media.first(where: { $0.kind == .photo })?.url ?? media.first?.thumbnailURL,
+            avatarURL: (json["user_profile_image_url"] as? String).flatMap(URL.init(string:)),
+            sourceURL: (json["tweetURL"] as? String).flatMap(URL.init(string:)),
+            postedAt: (json["date_epoch"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) },
+            media: media
+        )
+    }
+
+    // MARK: - syndication fallback
+
+    private static func fetchViaSyndication(statusID: String) async -> TweetLinkMetadata? {
+        var components = URLComponents(string: "https://cdn.syndication.twimg.com/tweet-result")
+        components?.queryItems = [
+            URLQueryItem(name: "id", value: statusID),
+            // The endpoint rejects an empty token but never checks its value,
+            // so the id itself is enough to keep the request well formed.
+            URLQueryItem(name: "token", value: statusID),
+            URLQueryItem(name: "lang", value: "en")
+        ]
+        guard let endpoint = components?.url else { return nil }
+
+        var request = URLRequest(url: endpoint, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 15)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        guard let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              data.count <= 2 * 1_024 * 1_024 else { return nil }
+        return parseSyndicationResponse(data)
+    }
+
+    static func parseSyndicationResponse(_ data: Data) -> TweetLinkMetadata? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (json["__typename"] as? String) != "TweetTombstone",
+              let tweetID = (json["id_str"] as? String), !tweetID.isEmpty else { return nil }
+
+        let user = json["user"] as? [String: Any]
+        let author = (user?["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Unknown"
+        let handle = (user?["screen_name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let text = (json["text"] as? String) ?? ""
+
+        var references: [SocialPostMediaReference] = []
+        if let details = json["mediaDetails"] as? [[String: Any]] {
+            for item in details {
+                guard let kind = mediaKind(from: item["type"] as? String) else { continue }
+                let original = item["original_info"] as? [String: Any]
+                let width = integer(original?["width"])
+                let height = integer(original?["height"])
+                let poster = (item["media_url_https"] as? String).flatMap(URL.init(string:))
+
+                if kind == .photo, let poster {
+                    references.append(SocialPostMediaReference(
+                        kind: .photo,
+                        url: poster,
+                        thumbnailURL: nil,
+                        width: width,
+                        height: height
+                    ))
+                    continue
+                }
+
+                let variants = ((item["video_info"] as? [String: Any])?["variants"] as? [[String: Any]]) ?? []
+                let bestMP4 = variants
+                    .filter { ($0["content_type"] as? String) == "video/mp4" }
+                    .max { (integer($0["bitrate"]) ?? 0) < (integer($1["bitrate"]) ?? 0) }
+                guard let raw = bestMP4?["url"] as? String, let videoURL = URL(string: raw) else {
+                    if let poster {
+                        references.append(SocialPostMediaReference(
+                            kind: .photo,
+                            url: poster,
+                            thumbnailURL: nil,
+                            width: width,
+                            height: height
+                        ))
+                    }
+                    continue
+                }
+                references.append(SocialPostMediaReference(
+                    kind: kind,
+                    url: videoURL,
+                    thumbnailURL: poster,
+                    width: width,
+                    height: height
+                ))
+            }
+        }
+        if references.isEmpty, let photos = json["photos"] as? [[String: Any]] {
+            for photo in photos {
+                guard let raw = photo["url"] as? String, let photoURL = URL(string: raw) else { continue }
+                references.append(SocialPostMediaReference(
+                    kind: .photo,
+                    url: photoURL,
+                    thumbnailURL: nil,
+                    width: integer(photo["width"]),
+                    height: integer(photo["height"])
+                ))
+            }
+        }
+        guard !text.isEmpty || !references.isEmpty else { return nil }
+
+        let media = deduplicated(references)
+        return TweetLinkMetadata(
+            author: author,
+            handle: handle,
+            text: text,
+            imageURL: media.first(where: { $0.kind == .photo })?.url ?? media.first?.thumbnailURL,
+            avatarURL: (user?["profile_image_url_https"] as? String).flatMap(URL.init(string:)),
+            sourceURL: URL(string: "https://x.com/\(handle ?? "i")/status/\(tweetID)"),
+            postedAt: syndicationDate(from: json["created_at"] as? String),
+            media: media
+        )
+    }
+
+    private static func syndicationDate(from raw: String?) -> Date? {
+        guard let raw else { return nil }
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = fractional.date(from: raw) { return date }
+        return ISO8601DateFormatter().date(from: raw)
     }
 
     private static let session: URLSession = {

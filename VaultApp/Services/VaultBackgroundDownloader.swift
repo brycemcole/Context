@@ -13,9 +13,14 @@ import UIKit
 /// The session is a singleton because iOS permits exactly one session per
 /// background identifier per process.
 final class VaultBackgroundDownloader: NSObject, @unchecked Sendable {
-    static let shared = VaultBackgroundDownloader()
-
     static let sessionIdentifier = "com.bryce.vault.background-downloads"
+
+    static let shared = VaultBackgroundDownloader(identifier: sessionIdentifier)
+
+    /// Foreground transfers that need byte progress. The async
+    /// `download(for:)` API has no progress hook, so these run through a
+    /// delegate on a default configuration instead.
+    static let foreground = VaultBackgroundDownloader(identifier: nil)
 
     struct Completion: Sendable {
         let fileURL: URL
@@ -31,13 +36,28 @@ final class VaultBackgroundDownloader: NSObject, @unchecked Sendable {
     /// Set by the app delegate when iOS relaunches us to finish transfers.
     private var systemCompletionHandler: (() -> Void)?
 
+    private let identifier: String?
+    private var progressHandlers: [Int: @Sendable (Double) -> Void] = [:]
+
+    private init(identifier: String?) {
+        self.identifier = identifier
+        super.init()
+    }
+
     private lazy var session: URLSession = {
-        let configuration = URLSessionConfiguration.background(withIdentifier: Self.sessionIdentifier)
-        configuration.isDiscretionary = false
-        configuration.sessionSendsLaunchEvents = true
-        configuration.allowsCellularAccess = true
-        configuration.waitsForConnectivity = true
-        configuration.timeoutIntervalForResource = 60 * 60 * 6
+        let configuration: URLSessionConfiguration
+        if let identifier {
+            configuration = URLSessionConfiguration.background(withIdentifier: identifier)
+            configuration.isDiscretionary = false
+            configuration.sessionSendsLaunchEvents = true
+            configuration.allowsCellularAccess = true
+            configuration.waitsForConnectivity = true
+            configuration.timeoutIntervalForResource = 60 * 60 * 6
+        } else {
+            configuration = URLSessionConfiguration.default
+            configuration.timeoutIntervalForRequest = 30
+            configuration.waitsForConnectivity = false
+        }
         return URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
     }()
 
@@ -45,6 +65,12 @@ final class VaultBackgroundDownloader: NSObject, @unchecked Sendable {
     /// outlived the previous launch.
     func activate() {
         _ = session
+        let cleanupKey = "downloads.cancelAutomaticMediaQueue.v1"
+        guard identifier != nil, !UserDefaults.standard.bool(forKey: cleanupKey) else { return }
+        UserDefaults.standard.set(true, forKey: cleanupKey)
+        session.getAllTasks { tasks in
+            tasks.forEach { $0.cancel() }
+        }
     }
 
     func setSystemCompletionHandler(_ handler: @escaping () -> Void) {
@@ -53,14 +79,21 @@ final class VaultBackgroundDownloader: NSObject, @unchecked Sendable {
         lock.unlock()
     }
 
-    /// Downloads `request` using the background session. The returned file
-    /// lives in a caller-owned temporary directory.
-    func download(_ request: URLRequest) async -> Result<Completion, Error> {
+    /// Downloads `request`. The returned file lives in a caller-owned
+    /// temporary directory. `onProgress` receives a 0...1 fraction from the
+    /// session's delegate queue.
+    func download(
+        _ request: URLRequest,
+        onProgress: (@Sendable (Double) -> Void)? = nil
+    ) async -> Result<Completion, Error> {
         let task = session.downloadTask(with: request)
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 lock.lock()
                 waiters[task.taskIdentifier] = continuation
+                if let onProgress {
+                    progressHandlers[task.taskIdentifier] = onProgress
+                }
                 lock.unlock()
                 task.resume()
             }
@@ -69,9 +102,16 @@ final class VaultBackgroundDownloader: NSObject, @unchecked Sendable {
         }
     }
 
+    private func progressHandler(for taskIdentifier: Int) -> (@Sendable (Double) -> Void)? {
+        lock.lock()
+        defer { lock.unlock() }
+        return progressHandlers[taskIdentifier]
+    }
+
     private func finish(taskIdentifier: Int, with result: Result<Completion, Error>) {
         lock.lock()
         let continuation = waiters.removeValue(forKey: taskIdentifier)
+        progressHandlers[taskIdentifier] = nil
         lock.unlock()
         continuation?.resume(returning: result)
     }
@@ -103,9 +143,23 @@ extension VaultBackgroundDownloader: URLSessionDownloadDelegate {
                 with: .success(Completion(fileURL: destination, response: response))
             )
         } catch {
+            VaultPrivacyLog.failure("background download failed", error: error, category: "transfer")
             try? FileManager.default.removeItem(at: directory)
             finish(taskIdentifier: downloadTask.taskIdentifier, with: .failure(error))
         }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        guard totalBytesExpectedToWrite > 0 else { return }
+        progressHandler(for: downloadTask.taskIdentifier)?(
+            min(1, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite))
+        )
     }
 
     func urlSession(
@@ -114,6 +168,7 @@ extension VaultBackgroundDownloader: URLSessionDownloadDelegate {
         didCompleteWithError error: Error?
     ) {
         guard let error else { return } // Success is handled above.
+        VaultPrivacyLog.failure("background transfer failed", error: error, category: "transfer")
         finish(taskIdentifier: task.taskIdentifier, with: .failure(error))
     }
 

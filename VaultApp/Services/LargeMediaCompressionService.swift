@@ -1,8 +1,9 @@
 import AVFoundation
 import Foundation
+import ImageIO
 import UniformTypeIdentifiers
 
-enum MediaCompressionChoice: String, CaseIterable, Identifiable {
+enum MediaCompressionChoice: String, CaseIterable, Identifiable, Codable, Sendable {
     case original
     case fullHD
     case HD
@@ -71,6 +72,12 @@ struct LargeMediaCandidate: Identifiable, Hashable {
 }
 
 struct MediaCompressionResult: Sendable {
+    enum RetentionReason: Sendable {
+        case requestedOriginal
+        case outputNotSmaller
+        case missingAudio
+    }
+
     /// Always points to an app-owned file that is safe to upload.
     let url: URL
 
@@ -82,6 +89,8 @@ struct MediaCompressionResult: Sendable {
 
     /// Indicates that the service owns this temporary file.
     let isTemporaryFile: Bool
+
+    let retentionReason: RetentionReason?
 
     var bytesSaved: Int64 {
         max(0, originalByteCount - outputByteCount)
@@ -131,6 +140,7 @@ final class MediaImportLease: @unchecked Sendable {
 
 enum LargeMediaCompressionService {
     static let reviewThreshold: Int64 = 100 * 1_024 * 1_024
+    static let photoReviewThreshold: Int64 = 10 * 1_024 * 1_024
 
     static func cleanupAbandonedWork() {
         for name in ["ContextImports", "ContextCompression", "ContextCompressionInput", "VaultPreviews", "VaultThumbnails"] {
@@ -203,7 +213,8 @@ enum LargeMediaCompressionService {
     /// before the uploader reads it.
     static func compressedURL(
         for candidate: LargeMediaCandidate,
-        choice: MediaCompressionChoice
+        choice: MediaCompressionChoice,
+        onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> MediaCompressionResult {
         let didAccess = candidate.url.startAccessingSecurityScopedResource()
         defer { if didAccess { candidate.url.stopAccessingSecurityScopedResource() } }
@@ -216,7 +227,41 @@ enum LargeMediaCompressionService {
                 originalByteCount: originalByteCount,
                 outputByteCount: originalByteCount,
                 usesCompressedFile: false,
-                isTemporaryFile: false
+                isTemporaryFile: false,
+                retentionReason: .requestedOriginal
+            )
+        }
+
+        let contentType = (try? candidate.url.resourceValues(forKeys: [.contentTypeKey]).contentType)
+            ?? UTType(filenameExtension: candidate.url.pathExtension)
+        if contentType?.conforms(to: .image) == true {
+            return try await compressedImageURL(
+                sourceURL: candidate.url,
+                originalByteCount: originalByteCount,
+                choice: choice,
+                onProgress: onProgress
+            )
+        }
+
+        let asset = AVURLAsset(url: candidate.url)
+        if choice == .HD {
+            return try await compressed720VideoURL(
+                sourceURL: candidate.url,
+                originalByteCount: originalByteCount,
+                onProgress: onProgress
+            )
+        }
+        let exporter = try await videoExporter(
+            asset: asset,
+            requestedPreset: preset,
+            originalByteCount: originalByteCount
+        )
+
+        guard let exporter else {
+            return try await compressed720VideoURL(
+                sourceURL: candidate.url,
+                originalByteCount: originalByteCount,
+                onProgress: onProgress
             )
         }
 
@@ -225,14 +270,6 @@ enum LargeMediaCompressionService {
         )
 
         do {
-            let asset = AVURLAsset(url: candidate.url)
-
-            guard let exporter = AVAssetExportSession(
-                asset: asset,
-                presetName: preset
-            ) else {
-                throw CompressionError.unsupported
-            }
 
             exporter.shouldOptimizeForNetworkUse = true
             // A second source pass materially increases time, thermal load and
@@ -248,6 +285,15 @@ enum LargeMediaCompressionService {
             if FileManager.default.fileExists(atPath: destination.path) {
                 try FileManager.default.removeItem(at: destination)
             }
+
+            let states = exporter.states(updateInterval: 0.25)
+            let progressTask = Task { [onProgress] in
+                for await state in states {
+                    guard case .exporting(let exportProgress) = state else { continue }
+                    onProgress?(exportProgress.fractionCompleted)
+                }
+            }
+            defer { progressTask.cancel() }
 
             do {
                 try await exporter.export(
@@ -294,7 +340,8 @@ enum LargeMediaCompressionService {
                     originalByteCount: originalByteCount,
                     outputByteCount: originalByteCount,
                     usesCompressedFile: false,
-                    isTemporaryFile: false
+                    isTemporaryFile: false,
+                    retentionReason: .missingAudio
                 )
             }
 
@@ -312,7 +359,8 @@ enum LargeMediaCompressionService {
                     originalByteCount: originalByteCount,
                     outputByteCount: originalByteCount,
                     usesCompressedFile: false,
-                    isTemporaryFile: false
+                    isTemporaryFile: false,
+                    retentionReason: .outputNotSmaller
                 )
             }
 
@@ -321,11 +369,115 @@ enum LargeMediaCompressionService {
                 originalByteCount: originalByteCount,
                 outputByteCount: outputByteCount,
                 usesCompressedFile: true,
-                isTemporaryFile: true
+                isTemporaryFile: true,
+                retentionReason: nil
             )
         } catch {
             try? FileManager.default.removeItem(at: workingDirectory)
             throw error
+        }
+    }
+
+    private static func compressedImageURL(
+        sourceURL: URL,
+        originalByteCount: Int64,
+        choice: MediaCompressionChoice,
+        onProgress: (@Sendable (Double) -> Void)? = nil
+    ) async throws -> MediaCompressionResult {
+        let workingDirectory = try makeWorkingDirectory(named: "ContextCompression")
+        do {
+            let result = try await Task.detached(priority: .utility) {
+                try compressImage(
+                    at: sourceURL,
+                    originalByteCount: originalByteCount,
+                    choice: choice,
+                    workingDirectory: workingDirectory,
+                    onProgress: onProgress
+                )
+            }.value
+            if !result.usesCompressedFile {
+                try? FileManager.default.removeItem(at: workingDirectory)
+            }
+            return result
+        } catch {
+            try? FileManager.default.removeItem(at: workingDirectory)
+            throw error
+        }
+    }
+
+    private static func compressImage(
+        at sourceURL: URL,
+        originalByteCount: Int64,
+        choice: MediaCompressionChoice,
+        workingDirectory: URL,
+        onProgress: (@Sendable (Double) -> Void)?
+    ) throws -> MediaCompressionResult {
+        guard let source = CGImageSourceCreateWithURL(sourceURL as CFURL, nil) else {
+            throw CompressionError.unsupported
+        }
+        onProgress?(0.05)
+        let maxPixelSize = choice == .fullHD ? 2_560 : 1_920
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            throw CompressionError.unsupported
+        }
+        onProgress?(0.45)
+        let outputType: UTType = hasAlpha(image) ? .png : .jpeg
+        let destination = workingDirectory.appendingPathComponent(
+            "compressed.\(outputType.preferredFilenameExtension ?? "jpg")"
+        )
+        guard let destinationSource = CGImageDestinationCreateWithURL(
+            destination as CFURL,
+            outputType.identifier as CFString,
+            1,
+            nil
+        ) else {
+            throw CompressionError.unsupported
+        }
+        let properties: [CFString: Any] = outputType == .jpeg
+            ? [kCGImageDestinationLossyCompressionQuality: choice == .fullHD ? 0.84 : 0.72]
+            : [:]
+        CGImageDestinationAddImage(destinationSource, image, properties as CFDictionary)
+        guard CGImageDestinationFinalize(destinationSource) else {
+            throw CompressionError.exportFailed("Image encoding did not finish.")
+        }
+        onProgress?(0.9)
+        let outputByteCount = try fileSize(at: destination)
+        guard outputByteCount > 0 else { throw CompressionError.emptyOutput }
+        guard outputByteCount < originalByteCount else {
+            return MediaCompressionResult(
+                url: sourceURL,
+                originalByteCount: originalByteCount,
+                outputByteCount: originalByteCount,
+                usesCompressedFile: false,
+                isTemporaryFile: false,
+                retentionReason: .outputNotSmaller
+            )
+        }
+        onProgress?(1)
+        return MediaCompressionResult(
+            url: destination,
+            originalByteCount: originalByteCount,
+            outputByteCount: outputByteCount,
+            usesCompressedFile: true,
+            isTemporaryFile: true,
+            retentionReason: nil
+        )
+    }
+
+    private static func hasAlpha(_ image: CGImage) -> Bool {
+        switch image.alphaInfo {
+        case .first, .last, .premultipliedFirst, .premultipliedLast, .alphaOnly:
+            true
+        case .none, .noneSkipFirst, .noneSkipLast:
+            false
+        @unknown default:
+            false
         }
     }
 
@@ -468,73 +620,6 @@ enum LargeMediaCompressionService {
         return directory
     }
 
-    /// Copies an imported/file-provider URL into the app's temporary directory.
-    private static func stageSourceFile(
-        _ sourceURL: URL,
-        in workingDirectory: URL
-    ) throws -> URL {
-        let didAccess = sourceURL.startAccessingSecurityScopedResource()
-
-        defer {
-            if didAccess {
-                sourceURL.stopAccessingSecurityScopedResource()
-            }
-        }
-
-        let sourceExtension = sourceURL.pathExtension.isEmpty
-            ? "mov"
-            : sourceURL.pathExtension
-
-        let stagedURL = workingDirectory.appendingPathComponent(
-            "original.\(sourceExtension)"
-        )
-
-        let coordinator = NSFileCoordinator()
-        var coordinationError: NSError?
-        var copyError: Error?
-
-        coordinator.coordinate(
-            readingItemAt: sourceURL,
-            options: [],
-            error: &coordinationError
-        ) { coordinatedURL in
-            do {
-                if FileManager.default.fileExists(
-                    atPath: stagedURL.path
-                ) {
-                    try FileManager.default.removeItem(at: stagedURL)
-                }
-
-                try FileManager.default.copyItem(
-                    at: coordinatedURL,
-                    to: stagedURL
-                )
-            } catch {
-                copyError = error
-            }
-        }
-
-        if let coordinationError {
-            throw CompressionError.sourceAccessFailed(
-                coordinationError.localizedDescription
-            )
-        }
-
-        if let copyError {
-            throw CompressionError.sourceAccessFailed(
-                copyError.localizedDescription
-            )
-        }
-
-        guard FileManager.default.fileExists(atPath: stagedURL.path) else {
-            throw CompressionError.sourceAccessFailed(
-                "The selected file couldn't be copied into the app."
-            )
-        }
-
-        return stagedURL
-    }
-
     private static func preferredOutputType(
         for exporter: AVAssetExportSession
     ) throws -> AVFileType {
@@ -547,6 +632,283 @@ enum LargeMediaCompressionService {
         }
 
         throw CompressionError.unsupported
+    }
+
+    private static func videoExporter(
+        asset: AVAsset,
+        requestedPreset: String,
+        originalByteCount: Int64
+    ) async throws -> AVAssetExportSession? {
+        guard let requested = AVAssetExportSession(asset: asset, presetName: requestedPreset) else {
+            throw CompressionError.unsupported
+        }
+        requested.shouldOptimizeForNetworkUse = true
+        requested.canPerformMultiplePassesOverSourceMediaData = false
+        let requestedEstimate = (try? await requested.estimatedOutputFileLengthInBytes) ?? 0
+        if shouldBeginVideoExport(
+            originalByteCount: originalByteCount,
+            estimatedOutputByteCount: requestedEstimate
+        ) {
+            return requested
+        }
+        return nil
+    }
+
+    static func shouldBeginVideoExport(
+        originalByteCount: Int64,
+        estimatedOutputByteCount: Int64,
+        allowUnknownEstimate: Bool = true
+    ) -> Bool {
+        guard originalByteCount > 0 else { return false }
+        guard estimatedOutputByteCount > 0 else { return allowUnknownEstimate }
+        return estimatedOutputByteCount <= originalByteCount * 95 / 100
+    }
+
+    private static func compressed720VideoURL(
+        sourceURL: URL,
+        originalByteCount: Int64,
+        onProgress: (@Sendable (Double) -> Void)?
+    ) async throws -> MediaCompressionResult {
+        let workingDirectory = try makeWorkingDirectory(named: "ContextCompression")
+        let destination = workingDirectory.appendingPathComponent("compressed.mp4")
+        do {
+            let result = try await Task.detached(priority: .utility) {
+                try await transcode720Video(
+                    sourceURL: sourceURL,
+                    destination: destination,
+                    originalByteCount: originalByteCount,
+                    onProgress: onProgress
+                )
+            }.value
+            if !result.usesCompressedFile {
+                try? FileManager.default.removeItem(at: workingDirectory)
+            }
+            return result
+        } catch {
+            try? FileManager.default.removeItem(at: workingDirectory)
+            throw error
+        }
+    }
+
+    private static func transcode720Video(
+        sourceURL: URL,
+        destination: URL,
+        originalByteCount: Int64,
+        onProgress: (@Sendable (Double) -> Void)?
+    ) async throws -> MediaCompressionResult {
+        let asset = AVURLAsset(url: sourceURL)
+        guard let videoTrack = try await asset.loadTracks(withMediaType: .video).first else {
+            throw CompressionError.unsupported
+        }
+        let duration = try await asset.load(.duration)
+        let durationSeconds = duration.seconds
+        guard durationSeconds.isFinite, durationSeconds > 0 else {
+            throw CompressionError.unsupported
+        }
+        let naturalSize = try await videoTrack.load(.naturalSize)
+        let preferredTransform = try await videoTrack.load(.preferredTransform)
+        let nominalFrameRate = try await videoTrack.load(.nominalFrameRate)
+        let dimensions = scaled720Dimensions(for: naturalSize)
+        let audioTrack = try await asset.loadTracks(withMediaType: .audio).first
+        let audioBitRate = audioTrack == nil ? 0 : 128_000
+        let videoBitRate = adaptive720VideoBitRate(
+            originalByteCount: originalByteCount,
+            durationSeconds: durationSeconds,
+            audioBitRate: audioBitRate
+        )
+
+        let reader = try AVAssetReader(asset: asset)
+        let videoOutput = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelBufferWidthKey as String: dimensions.width,
+            kCVPixelBufferHeightKey as String: dimensions.height
+        ])
+        videoOutput.alwaysCopiesSampleData = false
+        guard reader.canAdd(videoOutput) else { throw CompressionError.unsupported }
+        reader.add(videoOutput)
+
+        let writer = try AVAssetWriter(outputURL: destination, fileType: .mp4)
+        writer.shouldOptimizeForNetworkUse = true
+        let frameRate = max(1, Int(nominalFrameRate.rounded()))
+        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: dimensions.width,
+            AVVideoHeightKey: dimensions.height,
+            AVVideoScalingModeKey: AVVideoScalingModeResizeAspect,
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAverageBitRateKey: videoBitRate,
+                AVVideoExpectedSourceFrameRateKey: frameRate,
+                AVVideoMaxKeyFrameIntervalKey: frameRate * 2,
+                AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel
+            ]
+        ])
+        videoInput.transform = preferredTransform
+        videoInput.expectsMediaDataInRealTime = false
+        guard writer.canAdd(videoInput) else { throw CompressionError.unsupported }
+        writer.add(videoInput)
+
+        var audioOutput: AVAssetReaderTrackOutput?
+        var audioInput: AVAssetWriterInput?
+        if let audioTrack {
+            let audioFormat = try await audioSettings(for: audioTrack)
+            let output = AVAssetReaderTrackOutput(track: audioTrack, outputSettings: audioFormat.reader)
+            output.alwaysCopiesSampleData = false
+            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: audioFormat.writer)
+            input.expectsMediaDataInRealTime = false
+            guard reader.canAdd(output), writer.canAdd(input) else {
+                throw CompressionError.unsupported
+            }
+            reader.add(output)
+            writer.add(input)
+            audioOutput = output
+            audioInput = input
+        }
+
+        var didFinishWriting = false
+        defer {
+            if !didFinishWriting {
+                reader.cancelReading()
+                writer.cancelWriting()
+            }
+        }
+
+        guard writer.startWriting() else {
+            throw CompressionError.exportFailed(writer.error?.localizedDescription ?? "Video writer could not start.")
+        }
+        guard reader.startReading() else {
+            writer.cancelWriting()
+            throw CompressionError.exportFailed(reader.error?.localizedDescription ?? "Video reader could not start.")
+        }
+        writer.startSession(atSourceTime: .zero)
+        onProgress?(0.01)
+
+        var videoFinished = false
+        var audioFinished = audioOutput == nil
+        while !videoFinished || !audioFinished {
+            try Task.checkCancellation()
+            if writer.status == .failed {
+                reader.cancelReading()
+                throw CompressionError.exportFailed(writer.error?.localizedDescription ?? "Video encoding failed.")
+            }
+            var advanced = false
+            if !videoFinished, videoInput.isReadyForMoreMediaData {
+                if let sample = videoOutput.copyNextSampleBuffer() {
+                    guard videoInput.append(sample) else {
+                        reader.cancelReading()
+                        throw CompressionError.exportFailed(writer.error?.localizedDescription ?? "A video frame could not be encoded.")
+                    }
+                    let seconds = CMSampleBufferGetPresentationTimeStamp(sample).seconds
+                    if seconds.isFinite {
+                        onProgress?(min(0.98, max(0.01, seconds / durationSeconds)))
+                    }
+                } else {
+                    videoInput.markAsFinished()
+                    videoFinished = true
+                }
+                advanced = true
+            }
+            if !audioFinished, let audioOutput, let audioInput, audioInput.isReadyForMoreMediaData {
+                if let sample = audioOutput.copyNextSampleBuffer() {
+                    guard audioInput.append(sample) else {
+                        reader.cancelReading()
+                        throw CompressionError.exportFailed(writer.error?.localizedDescription ?? "Audio could not be encoded.")
+                    }
+                } else {
+                    audioInput.markAsFinished()
+                    audioFinished = true
+                }
+                advanced = true
+            }
+            if !advanced {
+                try await Task.sleep(for: .milliseconds(2))
+            }
+        }
+
+        guard reader.status == .completed else {
+            writer.cancelWriting()
+            throw CompressionError.exportFailed(reader.error?.localizedDescription ?? "Video reading did not finish.")
+        }
+        await writer.finishWriting()
+        guard writer.status == .completed else {
+            throw CompressionError.exportFailed(writer.error?.localizedDescription ?? "Video encoding did not finish.")
+        }
+        didFinishWriting = true
+        let outputByteCount = try fileSize(at: destination)
+        guard outputByteCount > 0 else { throw CompressionError.emptyOutput }
+        guard outputByteCount < originalByteCount else {
+            return MediaCompressionResult(
+                url: sourceURL,
+                originalByteCount: originalByteCount,
+                outputByteCount: originalByteCount,
+                usesCompressedFile: false,
+                isTemporaryFile: false,
+                retentionReason: .outputNotSmaller
+            )
+        }
+        onProgress?(1)
+        return MediaCompressionResult(
+            url: destination,
+            originalByteCount: originalByteCount,
+            outputByteCount: outputByteCount,
+            usesCompressedFile: true,
+            isTemporaryFile: true,
+            retentionReason: nil
+        )
+    }
+
+    static func adaptive720VideoBitRate(
+        originalByteCount: Int64,
+        durationSeconds: Double,
+        audioBitRate: Int
+    ) -> Int {
+        guard originalByteCount > 0, durationSeconds.isFinite, durationSeconds > 0 else {
+            return 2_500_000
+        }
+        let sourceBitRate = Double(originalByteCount) * 8 / durationSeconds
+        let targetTotalBitRate = min(3_128_000, sourceBitRate * 0.7)
+        return max(100_000, Int(targetTotalBitRate) - audioBitRate)
+    }
+
+    static func scaled720Dimensions(for naturalSize: CGSize) -> (width: Int, height: Int) {
+        let width = max(2, abs(naturalSize.width))
+        let height = max(2, abs(naturalSize.height))
+        let longEdge = max(width, height)
+        let shortEdge = min(width, height)
+        let scale = min(1, 1_280 / longEdge, 720 / shortEdge)
+        let scaledWidth = max(2, Int((width * scale).rounded(.down)) / 2 * 2)
+        let scaledHeight = max(2, Int((height * scale).rounded(.down)) / 2 * 2)
+        return (scaledWidth, scaledHeight)
+    }
+
+    private static func audioSettings(
+        for track: AVAssetTrack
+    ) async throws -> (reader: [String: Any], writer: [String: Any]) {
+        let descriptions = try await track.load(.formatDescriptions)
+        guard
+            let description = descriptions.first,
+            let stream = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee
+        else {
+            throw CompressionError.unsupported
+        }
+        let channels = max(1, min(2, Int(stream.mChannelsPerFrame)))
+        let sampleRate = max(32_000, min(48_000, Int(stream.mSampleRate.rounded())))
+        return (
+            reader: [
+                AVFormatIDKey: kAudioFormatLinearPCM,
+                AVSampleRateKey: sampleRate,
+                AVNumberOfChannelsKey: channels,
+                AVLinearPCMBitDepthKey: 16,
+                AVLinearPCMIsFloatKey: false,
+                AVLinearPCMIsBigEndianKey: false,
+                AVLinearPCMIsNonInterleaved: false
+            ],
+            writer: [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVEncoderBitRateKey: 128_000,
+                AVSampleRateKey: sampleRate,
+                AVNumberOfChannelsKey: channels
+            ]
+        )
     }
 
     private static func fileExtension(
@@ -581,22 +943,22 @@ enum LargeMediaCompressionService {
         var errorDescription: String? {
             switch self {
             case .unsupported:
-                "This video can't be exported at the selected resolution."
+                "This media item can't be compressed at the selected quality."
 
             case .emptyInput:
-                "The selected video is empty."
+                "The selected media item is empty."
 
             case .emptyOutput:
-                "The video exporter produced an empty file."
+                "The media compressor produced an empty file."
 
             case .missingOutput:
-                "The video exporter completed without creating a file."
+                "The media compressor completed without creating a file."
 
             case let .sourceAccessFailed(message):
-                "The selected video couldn't be accessed: \(message)"
+                "The selected media item couldn't be accessed: \(message)"
 
             case let .exportFailed(message):
-                "Video compression failed: \(message)"
+                "Media compression failed: \(message)"
             }
         }
     }

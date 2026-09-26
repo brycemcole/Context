@@ -27,7 +27,8 @@ struct ContentView: View {
                         isImportingDocuments: $isImportingDocuments,
                         isImportingMangaFolder: $isImportingMangaFolder
                     )
-                } else if VaultLaunchVisibility.keepsSetupHidden(
+                } else {
+                    if VaultLaunchVisibility.keepsSetupHidden(
                     hasVault: model.hasVault,
                     isUnlocked: model.isUnlocked,
                     isWaitingForAutomaticUnlock: model.isWaitingForAutomaticUnlock
@@ -38,11 +39,12 @@ struct ContentView: View {
                     Color(.systemBackground)
                         .ignoresSafeArea()
                         .accessibilityHidden(true)
-                } else {
-                    VaultSetupView(
-                        model: model,
-                        isChoosingFolder: $isChoosingFolder
-                    )
+                    } else {
+                        VaultSetupView(
+                            model: model,
+                            isChoosingFolder: $isChoosingFolder
+                        )
+                    }
                 }
             }
         }
@@ -82,7 +84,7 @@ struct ContentView: View {
                         await importReviewedMedia(lease, choices: defaults, destinationFolderID: destinationFolderID)
                     }
                 } catch {
-                    model.errorMessage = error.localizedDescription
+                    model.recordImportFailure(error)
                 }
             }
         }
@@ -96,7 +98,7 @@ struct ContentView: View {
                     guard let folder = try result.get().first else { return }
                     await model.importMangaFolder(folder)
                 } catch {
-                    model.errorMessage = error.localizedDescription
+                    model.recordImportFailure(error, label: "Manga import failed")
                 }
             }
         }
@@ -133,9 +135,28 @@ struct ContentView: View {
         // Resets the idle-lock countdown. Attached once at the root so it
         // observes activity without any individual control opting in.
         .simultaneousGesture(
-            DragGesture(minimumDistance: 0).onChanged { _ in model.noteUserInteraction() },
+            TapGesture().onEnded { model.noteUserInteraction() }
+                .simultaneously(with: DragGesture(minimumDistance: 10).onChanged { _ in model.noteUserInteraction() }),
             including: .all
         )
+        // Idle lock and Shortcuts "lock" both set this; without the overlay the
+        // vault stayed on screen after it was supposed to re-lock.
+        .overlay {
+            if model.requiresSessionAuthentication {
+                SessionReauthenticationView(model: model) {
+                    model.completeSessionAuthentication()
+                }
+                .transition(.opacity)
+                .zIndex(10_000)
+            }
+        }
+        .animation(.easeOut(duration: 0.2), value: model.requiresSessionAuthentication)
+        .sheet(isPresented: Binding(
+            get: { model.isRecoveryCodeCheckPresented && model.isUnlocked && !model.requiresSessionAuthentication },
+            set: { if !$0 { model.postponeRecoveryCodeCheck() } }
+        )) {
+            RecoveryCodeCheckView(model: model) { model.isRecoveryCodeCheckPresented = false }
+        }
     }
 
     private func importReviewedMedia(
@@ -144,68 +165,33 @@ struct ContentView: View {
         destinationFolderID: UUID?
     ) async {
         let urls = lease.urls
-        let backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Context media import")
+        // Without an expiration handler UIKit kills the process outright when
+        // the background seconds run out — with a multi-GB file the import
+        // always outlives them if the user leaves the app, so the expiration
+        // has to cancel the work instead of letting the app be terminated.
+        let runningImport = ImportTaskReference()
+        let backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Context media import") {
+            runningImport.task?.cancel()
+        }
         let idleTimerWasDisabled = UIApplication.shared.isIdleTimerDisabled
         UIApplication.shared.isIdleTimerDisabled = true
         defer {
             lease.close()
+            runningImport.task = nil
             UIApplication.shared.isIdleTimerDisabled = idleTimerWasDisabled
             if backgroundTask != .invalid { UIApplication.shared.endBackgroundTask(backgroundTask) }
         }
-        var importedCount = 0
-        var bytesSaved: Int64 = 0
-        let ts = model.entryTransferState
-        for (index, url) in urls.enumerated() {
-            let name = url.lastPathComponent
-            var importURL = url
-            var temporaryURL: URL?
-            guard let candidate = LargeMediaCompressionService.compressionCandidate(for: url) else {
-                let operationID = ts.log("Preparing \(index + 1)/\(urls.count): \(name)", detail: "Importing as-is")
-                let didImport = await model.importDocumentURLs([url], destinationFolderID: destinationFolderID)
-                if didImport { importedCount += 1 }
-                ts.complete(operationID, label: "Prepared \(name)")
-                continue
-            }
-            let choice = choices[url] ?? .storageDefault
-            guard choice != .original else {
-                let operationID = ts.log("Preparing \(index + 1)/\(urls.count): \(name)", detail: "Keeping original")
-                let didImport = await model.importDocumentURLs([url], destinationFolderID: destinationFolderID)
-                if didImport { importedCount += 1 }
-                ts.complete(operationID, label: "Prepared \(name)")
-                continue
-            }
-            let operationID = ts.log(
-                "Compressing \(index + 1)/\(urls.count): \(name)",
-                detail: "\(choice.title) — \(ByteCountFormatter.string(fromByteCount: candidate.byteCount, countStyle: .file))"
+        model.beginMediaImportBatch()
+        defer { model.endMediaImportBatch() }
+        let task = Task {
+            _ = await model.importDocumentURLs(
+                urls,
+                destinationFolderID: destinationFolderID,
+                compressionChoices: choices
             )
-            do {
-                let result = try await LargeMediaCompressionService.compressedURL(for: candidate, choice: choice)
-                importURL = result.url
-                if result.usesCompressedFile {
-                    temporaryURL = result.url
-                    bytesSaved += result.bytesSaved
-                    ts.complete(operationID, label: "Compressed \(name)", detail: "Saved \(ByteCountFormatter.string(fromByteCount: result.bytesSaved, countStyle: .file))")
-                } else {
-                    ts.complete(operationID, label: "Kept \(name)", detail: "Compressed version wasn't smaller — using original")
-                }
-            } catch {
-                ts.fail(operationID, error: error)
-                model.errorMessage = "Couldn’t compress \(url.lastPathComponent): \(error.localizedDescription)"
-            }
-
-            let didImport = await model.importDocumentURLs([importURL], destinationFolderID: destinationFolderID)
-            if didImport { importedCount += 1 }
-            if let temporaryURL {
-                try? FileManager.default.removeItem(at: temporaryURL.deletingLastPathComponent())
-            }
         }
-        if importedCount > 0 {
-            if bytesSaved > 0 {
-                model.statusMessage = "Imported \(importedCount) item\(importedCount == 1 ? "" : "s") sequentially • Saved \(ByteCountFormatter.string(fromByteCount: bytesSaved, countStyle: .file)) with compression."
-            } else {
-                model.statusMessage = "Imported \(importedCount) item\(importedCount == 1 ? "" : "s") sequentially."
-            }
-        }
+        runningImport.task = task
+        await task.value
     }
 }
 
@@ -214,6 +200,13 @@ private struct MediaImportSession: Identifiable {
     let lease: MediaImportLease
     let candidates: [LargeMediaCandidate]
     let destinationFolderID: UUID?
+}
+
+/// Lets the background-task expiration handler reach the in-flight import.
+/// UIKit invokes the handler on the main queue after the task has been
+/// stored, so the unsynchronized read/write is ordered in practice.
+private final class ImportTaskReference: @unchecked Sendable {
+    var task: Task<Void, Never>?
 }
 
 private struct LargeMediaImportReview: View {
@@ -238,7 +231,7 @@ private struct LargeMediaImportReview: View {
                     choiceButton("Use 720p for All", choice: .HD)
                     choiceButton("Keep All Originals", choice: .original)
                 } footer: {
-                    Text("1080p HEVC is selected by default. These buttons choose a setting; compression begins when you tap Compress & Import.")
+                    Text("Originals import first. Videos then compress in the background while you browse. Unfinished compression resumes when Context is open.")
                 }
                 Section("Videos") {
                     ForEach(candidates) { candidate in
@@ -260,7 +253,7 @@ private struct LargeMediaImportReview: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { cancel(); dismiss() } }
-                ToolbarItem(placement: .confirmationAction) { Button("Compress & Import") { importFiles(choices); dismiss() } }
+                ToolbarItem(placement: .confirmationAction) { Button("Import All") { importFiles(choices); dismiss() } }
             }
         }
         .presentationDetents([.medium, .large])
@@ -287,9 +280,10 @@ private struct LargeMediaImportReview: View {
 struct SessionReauthenticationView: View {
     @ObservedObject var model: VaultViewModel
     let authenticated: () -> Void
-    @State private var pin = ""
+    @State private var code = ""
     @State private var isChecking = false
-    @State private var invalidPIN = false
+    @State private var invalidCode = false
+    @State private var isEnteringCode = false
 
     private var isUITesting: Bool {
         ProcessInfo.processInfo.arguments.contains("-ui-testing") || ProcessInfo.processInfo.arguments.contains("-ui-testing-content")
@@ -304,14 +298,25 @@ struct SessionReauthenticationView: View {
                 Text("Unlock Context").font(.largeTitle.bold())
                 Text("Authenticate to resume exactly where you left off.")
                     .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                HStack(spacing: 14) {
-                    ForEach(0..<6, id: \.self) { index in
-                        Circle().fill(index < pin.count ? Color.primary : Color.clear)
-                            .overlay(Circle().stroke(.secondary, lineWidth: 1.5)).frame(width: 14, height: 14)
-                    }
+                Button { Task { await authenticateWithFaceID() } } label: {
+                    Label("Unlock with Face ID", systemImage: "faceid").frame(maxWidth: 320)
                 }
-                if invalidPIN { Text("Incorrect PIN").font(.footnote).foregroundStyle(.red) }
-                keypad
+                .buttonStyle(.glassProminent)
+                if isEnteringCode {
+                    TextField("Recovery code", text: $code)
+                        .font(.system(.body, design: .monospaced))
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+                        .privacySensitive()
+                        .submitLabel(.go)
+                        .onSubmit { Task { await authenticateWithRecoveryCode() } }
+                        .padding(12)
+                        .background(Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 12))
+                        .frame(maxWidth: 320)
+                    if invalidCode { Text("Incorrect recovery code").font(.footnote).foregroundStyle(.red) }
+                } else {
+                    Button("Use Recovery Code") { isEnteringCode = true }
+                }
                 if isUITesting {
                     Button("Unlock Session") { authenticated() }
                         .accessibilityLabel("Unlock Session")
@@ -325,72 +330,19 @@ struct SessionReauthenticationView: View {
         .task { await authenticateWithFaceID() }
     }
 
-    private var keypad: some View {
-        Grid(horizontalSpacing: 28, verticalSpacing: 14) {
-            ForEach(0..<3) { row in
-                GridRow { ForEach(1...3, id: \.self) { column in digitButton(row * 3 + column) } }
-            }
-            GridRow {
-                Button { Task { await authenticateWithFaceID() } } label: { Image(systemName: "faceid").font(.system(size: 27)) }
-                    .buttonStyle(SessionPasscodeKeyStyle(isUtility: true)).accessibilityLabel("Unlock with Face ID")
-                digitButton(0)
-                Button { if !pin.isEmpty { pin.removeLast() } } label: { Image(systemName: "delete.backward.fill").font(.title2) }
-                    .buttonStyle(SessionPasscodeKeyStyle(isUtility: true)).accessibilityLabel("Delete digit")
-            }
-        }
-    }
-
-    private func digitButton(_ digit: Int) -> some View {
-        Button {
-            guard pin.count < 6 else { return }
-            pin.append(String(digit)); invalidPIN = false
-            if pin.count == 6 { Task { await authenticateWithPIN() } }
-        } label: { Text(String(digit)).font(.system(size: 30, weight: .medium, design: .rounded)) }
-            .buttonStyle(SessionPasscodeKeyStyle())
-    }
-
     private func authenticateWithFaceID() async {
-        guard !isUITesting, VaultBiometrics.isAvailable, !isChecking else { return }
+        guard !isUITesting, !isChecking else { return }
         isChecking = true
         let success = await model.authenticatePreservedSessionWithBiometrics()
         isChecking = false
         if success { authenticated() }
     }
-    private func authenticateWithPIN() async {
-        guard !isChecking else { return }
+    private func authenticateWithRecoveryCode() async {
+        guard !isChecking, !code.isEmpty else { return }
         isChecking = true
-        let success = await model.validateSessionPIN(pin)
+        let success = await model.validateSessionRecoveryCode(code)
         isChecking = false
-        if success { authenticated() } else { pin = ""; invalidPIN = true }
-    }
-}
-
-private struct SessionPasscodeKeyStyle: ButtonStyle {
-    var isUtility = false
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label.frame(width: 74, height: 74)
-            .background(isUtility ? Color.clear : Color(.secondarySystemFill), in: Circle())
-            .scaleEffect(configuration.isPressed ? 0.9 : 1)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
-    }
-}
-
-private struct SessionAuthenticationGate: ViewModifier {
-    @ObservedObject var model: VaultViewModel
-    func body(content: Content) -> some View {
-        content.overlay {
-            if model.requiresSessionAuthentication {
-                SessionReauthenticationView(model: model) { model.completeSessionAuthentication() }
-                    .transition(.opacity)
-                    .zIndex(10_000)
-            }
-        }
-    }
-}
-
-extension View {
-    func sessionAuthenticationGate(model: VaultViewModel) -> some View {
-        modifier(SessionAuthenticationGate(model: model))
+        if success { authenticated() } else { code = ""; invalidCode = true }
     }
 }
 

@@ -5,6 +5,8 @@ import LinkPresentation
 final class ShareViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
+        VaultPrivacyLog.installCrashHandlers()
+        VaultPrivacyLog.event("share extension opened", category: "lifecycle")
         view.backgroundColor = .clear
         view.isUserInteractionEnabled = false
         preferredContentSize = CGSize(width: 1, height: 1)
@@ -23,12 +25,18 @@ final class ShareViewController: UIViewController {
         // canonical post URL. Keep the URL as the single source of truth so the
         // main app can archive the author, full text, and every media item together.
         if let sharedWebURL, ShareAttachmentPolicy.isArchivablePostURL(sharedWebURL) {
-            try? VaultShareInbox.save(
-                data: Data(sharedWebURL.absoluteString.utf8),
-                originalName: sharedWebURL.host ?? "X Post",
-                contentTypeIdentifier: UTType.url.identifier,
-                sourceURL: sharedWebURL.absoluteString
-            )
+            do {
+                try await persist {
+                    try VaultShareInbox.save(
+                        data: Data(sharedWebURL.absoluteString.utf8),
+                        originalName: sharedWebURL.host ?? "X Post",
+                        contentTypeIdentifier: UTType.url.identifier,
+                        sourceURL: sharedWebURL.absoluteString
+                    )
+                }
+            } catch {
+                VaultPrivacyLog.failure("share post URL intake failed", error: error, category: "share-extension")
+            }
             return
         }
 
@@ -49,24 +57,41 @@ final class ShareViewController: UIViewController {
                 guard let typeIdentifier = ShareAttachmentPolicy.preferredMediaTypeIdentifier(
                     in: provider.registeredTypeIdentifiers
                 ) else { continue }
-                let saved = (try? await saveFileBacked(
-                    provider,
-                    typeIdentifier: typeIdentifier,
-                    provenanceURL: provenanceURL
-                )) == true
-                if !saved { try? await save(provider, provenanceURL: provenanceURL) }
+                var saved = false
+                do {
+                    saved = try await saveFileBacked(
+                        provider,
+                        typeIdentifier: typeIdentifier,
+                        provenanceURL: provenanceURL
+                    )
+                } catch {
+                    VaultPrivacyLog.failure("share file-backed intake failed", error: error, category: "share-extension")
+                }
+                if !saved {
+                    do {
+                        try await save(provider, provenanceURL: provenanceURL)
+                    } catch {
+                        VaultPrivacyLog.failure("share attachment intake failed", error: error, category: "share-extension")
+                    }
+                }
             }
             return
         }
 
         // A single web share should remain a link even when it advertises a preview image.
         if let url = sharedWebURL {
-            try? VaultShareInbox.save(
-                data: Data(url.absoluteString.utf8),
-                originalName: url.host ?? "Saved Link",
-                contentTypeIdentifier: UTType.url.identifier,
-                sourceURL: url.absoluteString
-            )
+            do {
+                try await persist {
+                    try VaultShareInbox.save(
+                        data: Data(url.absoluteString.utf8),
+                        originalName: url.host ?? "Saved Link",
+                        contentTypeIdentifier: UTType.url.identifier,
+                        sourceURL: url.absoluteString
+                    )
+                }
+            } catch {
+                VaultPrivacyLog.failure("share link intake failed", error: error, category: "share-extension")
+            }
             return
         }
 
@@ -74,6 +99,7 @@ final class ShareViewController: UIViewController {
             do {
                 try await save(provider)
             } catch {
+                VaultPrivacyLog.failure("share attachment intake failed", error: error, category: "share-extension")
                 // A single unsupported attachment should not strand the extension UI.
                 continue
             }
@@ -105,23 +131,30 @@ final class ShareViewController: UIViewController {
             if URL(fileURLWithPath: name).pathExtension.isEmpty {
                 name += ".\(type.preferredFilenameExtension ?? "jpg")"
             }
-            try VaultShareInbox.save(
-                data: data,
-                originalName: name,
-                contentTypeIdentifier: type.identifier,
-                sourceURL: provenanceURL?.absoluteString
-            )
+            let savedName = name
+            let savedTypeIdentifier = type.identifier
+            let savedSourceURL = provenanceURL?.absoluteString
+            try await persist {
+                try VaultShareInbox.save(
+                    data: data,
+                    originalName: savedName,
+                    contentTypeIdentifier: savedTypeIdentifier,
+                    sourceURL: savedSourceURL
+                )
+            }
             return
         }
 
         if typeIdentifier == UTType.url.identifier,
            let url = try await loadURL(from: provider, typeIdentifier: typeIdentifier) {
-            try VaultShareInbox.save(
-                data: Data(url.absoluteString.utf8),
-                originalName: url.host.map { "Queued-\($0).url" } ?? "Queued-Link.url",
-                contentTypeIdentifier: UTType.url.identifier,
-                sourceURL: url.absoluteString
-            )
+            try await persist {
+                try VaultShareInbox.save(
+                    data: Data(url.absoluteString.utf8),
+                    originalName: url.host.map { "Queued-\($0).url" } ?? "Queued-Link.url",
+                    contentTypeIdentifier: UTType.url.identifier,
+                    sourceURL: url.absoluteString
+                )
+            }
             return
         }
 
@@ -139,24 +172,32 @@ final class ShareViewController: UIViewController {
             finalData = imageData
         }
         if type.conforms(to: .url), let url = SharedContentSniffer.textURL(in: finalData) {
-            try VaultShareInbox.save(
-                data: Data(url.absoluteString.utf8),
-                originalName: url.host.map { "Queued-\($0).url" } ?? "Queued-Link.url",
-                contentTypeIdentifier: UTType.url.identifier,
-                sourceURL: url.absoluteString
-            )
+            try await persist {
+                try VaultShareInbox.save(
+                    data: Data(url.absoluteString.utf8),
+                    originalName: url.host.map { "Queued-\($0).url" } ?? "Queued-Link.url",
+                    contentTypeIdentifier: UTType.url.identifier,
+                    sourceURL: url.absoluteString
+                )
+            }
             return
         }
         let ext = type.preferredFilenameExtension ?? "data"
         let suggested = provider.suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines)
         var name = (suggested?.isEmpty == false ? suggested! : "Shared-\(UUID().uuidString.prefix(8))")
         if URL(fileURLWithPath: name).pathExtension.isEmpty { name += ".\(ext)" }
-        try VaultShareInbox.save(
-            data: finalData,
-            originalName: name,
-            contentTypeIdentifier: type.identifier,
-            sourceURL: provenanceURL?.absoluteString
-        )
+        let savedData = finalData
+        let savedName = name
+        let savedTypeIdentifier = type.identifier
+        let savedSourceURL = provenanceURL?.absoluteString
+        try await persist {
+            try VaultShareInbox.save(
+                data: savedData,
+                originalName: savedName,
+                contentTypeIdentifier: savedTypeIdentifier,
+                sourceURL: savedSourceURL
+            )
+        }
     }
 
     private func saveFileBacked(
@@ -182,19 +223,25 @@ final class ShareViewController: UIViewController {
                     continuation.resume(returning: false)
                     return
                 }
-                do {
-                    try VaultShareInbox.save(
-                        fileAt: url,
-                        originalName: finalName,
-                        contentTypeIdentifier: declaredType.identifier,
-                        provenanceURL: provenanceURL?.absoluteString
-                    )
-                    continuation.resume(returning: true)
-                } catch {
-                    continuation.resume(throwing: error)
+                Task.detached(priority: .utility) {
+                    do {
+                        try VaultShareInbox.save(
+                            fileAt: url,
+                            originalName: finalName,
+                            contentTypeIdentifier: declaredType.identifier,
+                            provenanceURL: provenanceURL?.absoluteString
+                        )
+                        continuation.resume(returning: true)
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
                 }
             }
         }
+    }
+
+    private func persist(_ operation: @escaping @Sendable () throws -> Void) async throws {
+        try await Task.detached(priority: .utility, operation: operation).value
     }
 
     private func loadImage(from provider: NSItemProvider) async throws -> UIImage? {

@@ -40,16 +40,15 @@ enum VaultStore {
         )
     }
 
-    static func createVault(in folderURL: URL, passphrase: String) throws -> VaultManifest {
-        try validatePassphrase(passphrase)
+    /// New vaults never store a PIN-derived copy of the key. The only wrapped
+    /// copy on disk is the recovery code's, whose 100 random bits cannot be
+    /// brute-forced offline; daily access comes from the Face ID Keychain item.
+    static func createVault(in folderURL: URL) throws -> (VaultConfig, SymmetricKey, VaultManifest, String) {
         var config = try VaultCrypto.makeConfig()
-        let wrappingKey = try VaultCrypto.deriveKey(passphrase: passphrase, config: config)
+        config.version = 4
         let key = try VaultCrypto.makeMasterKey()
-        config.wrappedMasterKeyBase64 = try VaultCrypto.wrapMasterKey(
-            key,
-            using: wrappingKey,
-            purpose: "master-key:\(config.vaultId.uuidString)"
-        )
+        let recoveryCode = try VaultCrypto.makeRecoveryCode()
+        try wrapRecoveryKey(key, recoveryCode: recoveryCode, into: &config)
         let manifest = VaultManifest.empty
 
         try VaultFileAccess.withAccess(to: folderURL) { root in
@@ -58,9 +57,11 @@ enum VaultStore {
             try writeManifest(manifest, in: root, key: key)
         }
 
-        return manifest
+        return (config, key, manifest, recoveryCode)
     }
 
+    /// Opens a vault whose config still holds a PIN-wrapped key. Kept only so
+    /// such vaults can be opened once and then have the PIN retired.
     static func unlockVault(in folderURL: URL, passphrase: String) throws -> (VaultConfig, SymmetricKey, VaultManifest) {
         try VaultFileAccess.withAccess(to: folderURL) { root in
             let configURL = root.appendingPathComponent(VaultConfig.fileName)
@@ -69,16 +70,17 @@ enum VaultStore {
             }
 
             let config = try decoder.decode(VaultConfig.self, from: Data(contentsOf: configURL))
-            let wrappingKey = try VaultCrypto.deriveKey(passphrase: passphrase, config: config)
             let key: SymmetricKey
             if let wrapped = config.wrappedMasterKeyBase64 {
                 key = try VaultCrypto.unwrapMasterKey(
                     wrapped,
-                    using: wrappingKey,
+                    using: try VaultCrypto.deriveKey(passphrase: passphrase, config: config),
                     purpose: "master-key:\(config.vaultId.uuidString)"
                 )
+            } else if config.version <= 1 {
+                key = try VaultCrypto.deriveKey(passphrase: passphrase, config: config) // Version-1 compatibility.
             } else {
-                key = wrappingKey // Version-1 compatibility.
+                throw VaultError.pinRetired
             }
             VaultCrypto.removeAbandonedPartialFiles(in: objectsURL(in: root))
             let manifest = try readManifest(in: root, key: key)
@@ -107,58 +109,60 @@ enum VaultStore {
         }
     }
 
-    static func changePassphrase(in folderURL: URL, currentPassphrase: String, newPassphrase: String) throws -> (VaultConfig, SymmetricKey, VaultManifest) {
-        try validatePassphrase(currentPassphrase)
-        try validatePassphrase(newPassphrase)
-        return try VaultFileAccess.withAccess(to: folderURL) { root in
-            let unlocked = try unlockVault(in: root, passphrase: currentPassphrase)
-            var config = unlocked.0
-            config.version = max(config.version, 3)
-            config.kdf = try VaultCrypto.makeKDFConfig()
-            config.keyWrappingVersion = 2
-            let newWrappingKey = try VaultCrypto.deriveKey(passphrase: newPassphrase, config: config)
-            config.wrappedMasterKeyBase64 = try VaultCrypto.wrapMasterKey(
-                unlocked.1,
-                using: newWrappingKey,
-                purpose: "master-key:\(config.vaultId.uuidString)"
-            )
-            try writeConfig(config, in: root)
-            return (config, unlocked.1, unlocked.2)
-        }
-    }
-
+    /// Replaces the recovery-code copy of the key. The key must open this
+    /// vault's manifest first, so a wrong key can never be sealed in.
     static func createRecoveryCode(in folderURL: URL, key: SymmetricKey) throws -> (VaultConfig, String) {
         try VaultFileAccess.withAccess(to: folderURL) { root in
             var config = try readConfig(in: root)
+            _ = try readManifest(in: root, key: key)
             let recoveryCode = try VaultCrypto.makeRecoveryCode()
-            let recoveryKDF = try VaultCrypto.makeKDFConfig()
-            let recoveryKey = try VaultCrypto.deriveKey(passphrase: recoveryCode, kdf: recoveryKDF)
-            config.recoveryKDF = recoveryKDF
-            config.recoveryWrappedMasterKeyBase64 = try VaultCrypto.wrapMasterKey(
-                key,
-                using: recoveryKey,
-                purpose: "recovery-master-key:\(config.vaultId.uuidString)"
-            )
+            try wrapRecoveryKey(key, recoveryCode: recoveryCode, into: &config)
             try writeConfig(config, in: root)
             return (config, recoveryCode)
+        }
+    }
+
+    /// Proves the recovery code opens this exact key, then deletes any
+    /// PIN-wrapped copy — the one an attacker holding the vault files could
+    /// brute-force offline. The check comes first because afterwards the code
+    /// and each device's Face ID Keychain item are the only ways in.
+    static func retirePIN(in folderURL: URL, key: SymmetricKey, recoveryCode: String) throws -> VaultConfig {
+        try VaultFileAccess.withAccess(to: folderURL) { root in
+            var config = try readConfig(in: root)
+            let recovered: SymmetricKey
+            do {
+                recovered = try VaultCrypto.recoverMasterKey(recoveryCode: recoveryCode, config: config)
+            } catch {
+                throw VaultError.recoveryCodeMismatch
+            }
+            guard recovered.withUnsafeBytes({ Data($0) }) == key.withUnsafeBytes({ Data($0) }) else {
+                throw VaultError.recoveryCodeMismatch
+            }
+            guard config.wrappedMasterKeyBase64 != nil else { return config }
+            config.wrappedMasterKeyBase64 = nil
+            config.version = max(config.version, 4)
+            try writeConfig(config, in: root)
+            return config
         }
     }
 
     static func unlockVault(in folderURL: URL, recoveryCode: String) throws -> (VaultConfig, SymmetricKey, VaultManifest) {
         try VaultFileAccess.withAccess(to: folderURL) { root in
             let config = try readConfig(in: root)
-            guard let kdf = config.recoveryKDF,
-                  let wrapped = config.recoveryWrappedMasterKeyBase64 else {
-                throw VaultError.invalidPassphrase
-            }
-            let recoveryKey = try VaultCrypto.deriveKey(passphrase: recoveryCode.uppercased(), kdf: kdf)
-            let key = try VaultCrypto.unwrapMasterKey(
-                wrapped,
-                using: recoveryKey,
-                purpose: "recovery-master-key:\(config.vaultId.uuidString)"
-            )
+            let key = try VaultCrypto.recoverMasterKey(recoveryCode: recoveryCode, config: config)
             return (config, key, try readManifest(in: root, key: key))
         }
+    }
+
+    private static func wrapRecoveryKey(_ key: SymmetricKey, recoveryCode: String, into config: inout VaultConfig) throws {
+        let recoveryKDF = try VaultCrypto.makeKDFConfig()
+        let recoveryKey = try VaultCrypto.deriveKey(passphrase: recoveryCode, kdf: recoveryKDF)
+        config.recoveryKDF = recoveryKDF
+        config.recoveryWrappedMasterKeyBase64 = try VaultCrypto.wrapMasterKey(
+            key,
+            using: recoveryKey,
+            purpose: "recovery-master-key:\(config.vaultId.uuidString)"
+        )
     }
 
     static func healthReport(in folderURL: URL, manifest: VaultManifest) throws -> VaultHealthReport {
@@ -171,9 +175,20 @@ enum VaultStore {
             )) ?? []
             let storedNames = Set(storedURLs.map(\.lastPathComponent))
             let cloudEntries = manifest.entries.filter { $0.deletedAt == nil && !$0.ephemeralDuplicate }
-            let expectedNames = Set(cloudEntries.flatMap(associatedBlobNames(for:)))
+            // An offloaded entry is expected to be missing its body: a verified
+            // cloud copy is the copy of record, and the thumbnail stays local
+            // so the library still browses without a download.
+            let expectedNames = Set(cloudEntries.flatMap { entry -> [String] in
+                guard entry.offloadedToCloud else { return associatedBlobNames(for: entry) }
+                return entry.thumbnailBlobName.map { [$0] } ?? []
+            })
+            let offloaded = cloudEntries.filter(\.offloadedToCloud)
             let missing = expectedNames.subtracting(storedNames).sorted()
-            let orphaned = storedNames.subtracting(expectedNames).filter { $0.hasSuffix(".vaultblob") }.sorted()
+            // Unreferenced is judged against every name the manifest mentions,
+            // so a body that is present despite carrying an offload flag is
+            // never reported as garbage. This matches what removal deletes.
+            let referencedNames = Set(manifest.entries.flatMap(associatedBlobNames(for:)))
+            let orphaned = storedNames.subtracting(referencedNames).filter { $0.hasSuffix(".vaultblob") }.sorted()
             let encryptedBytes = storedURLs.reduce(Int64(0)) { result, url in
                 let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
                 return result + Int64(size)
@@ -185,7 +200,8 @@ enum VaultStore {
                 encryptedFileCount: storedURLs.count,
                 encryptedByteCount: encryptedBytes,
                 missingFileNames: missing,
-                orphanedFileNames: orphaned
+                orphanedFileNames: orphaned,
+                cloudOnlyFileCount: offloaded.count
             )
         }
     }
@@ -204,7 +220,12 @@ enum VaultStore {
         isCancelled: (@Sendable () -> Bool)? = nil
     ) throws -> VaultIntegrityReport {
         try VaultFileAccess.withAccess(to: folderURL) { root in
-            let candidates = manifest.entries.filter { $0.deletedAt == nil && !$0.ephemeralDuplicate }
+            let allCandidates = manifest.entries.filter { $0.deletedAt == nil && !$0.ephemeralDuplicate }
+            // Bodies that live only in the cloud cannot be decrypted here
+            // without downloading the library back, so they are reported as
+            // skipped instead of failed.
+            let cloudOnlyCount = allCandidates.filter(\.offloadedToCloud).count
+            let candidates = allCandidates.filter { !$0.offloadedToCloud }
             // Prefer the least recently verified content when sampling: newest
             // imports and largest files are where corruption hurts most.
             let ordered = candidates.sorted { $0.importedAt > $1.importedAt }
@@ -267,7 +288,8 @@ enum VaultStore {
                 failedNames: failedNames,
                 checkedByteCount: checkedBytes,
                 wasSampled: sampleLimit != nil && selected.count < candidates.count,
-                wasCancelled: cancelled
+                wasCancelled: cancelled,
+                skippedCloudOnlyCount: cloudOnlyCount
             )
         }
     }
@@ -295,6 +317,7 @@ enum VaultStore {
             var trashed: Int64 = 0
             var duplicates: Int64 = 0
             var thumbnails: Int64 = 0
+            var cloudOnly: Int64 = 0
             var byKind: [VaultItemKind: Int64] = [:]
             var referenced = Set<String>()
 
@@ -312,6 +335,7 @@ enum VaultStore {
                 } else {
                     active += bodySize
                     byKind[entry.kind, default: 0] += bodySize
+                    if entry.offloadedToCloud { cloudOnly += entry.encryptedByteCount }
                 }
             }
 
@@ -326,7 +350,8 @@ enum VaultStore {
                 duplicateByteCount: duplicates,
                 thumbnailByteCount: thumbnails,
                 orphanedByteCount: orphaned,
-                byKind: byKind
+                byKind: byKind,
+                cloudOnlyByteCount: cloudOnly
             )
         }
     }
@@ -364,7 +389,9 @@ enum VaultStore {
         key: SymmetricKey,
         currentManifest: VaultManifest,
         destinationFolderID: UUID? = nil,
-        restorationFolders: [VaultFolder] = []
+        restorationFolders: [VaultFolder] = [],
+        compressionChoice: MediaCompressionChoice? = nil,
+        persistManifest: Bool = true
     ) throws -> VaultManifest {
         try VaultFileAccess.withAccess(to: folderURL) { root in
             try ensureVaultDirectories(in: root)
@@ -456,6 +483,9 @@ enum VaultStore {
                     if let restored = payload.restorationMetadata {
                         entry = applyingRestorationMetadata(restored, to: entry)
                     }
+                    if !isDuplicate, payload.kind == .video, compressionChoice != .original {
+                        entry.pendingCompressionChoice = compressionChoice
+                    }
                     manifest.entries.insert(entry, at: 0)
                     if !isDuplicate, let originalEntryID = payload.restorationMetadata?.id {
                         let coverFolderIDs = restorationFolders.compactMap { folder in
@@ -474,7 +504,7 @@ enum VaultStore {
                 }
 
                 manifest.updatedAt = Date()
-                try writeManifest(manifest, in: root, key: key)
+                if persistManifest { try writeManifest(manifest, in: root, key: key) }
                 return manifest
             } catch {
                 for url in createdBlobURLs { try? FileManager.default.removeItem(at: url) }
@@ -541,19 +571,21 @@ enum VaultStore {
         persistManifest: Bool = true,
         originalName: String? = nil,
         sourceApplication: String? = nil,
-        capturedSourceURL: String? = nil
+        capturedSourceURL: String? = nil,
+        contentType: UTType? = nil,
+        capturedAt: Date? = nil,
+        compressionChoice: MediaCompressionChoice? = nil
     ) throws -> VaultManifest {
         let didAccess = sourceURL.startAccessingSecurityScopedResource()
         defer { if didAccess { sourceURL.stopAccessingSecurityScopedResource() } }
         guard !sourceURL.hasDirectoryPath else { throw VaultError.unreadableFile(sourceURL) }
         let values = try sourceURL.resourceValues(forKeys: [.contentTypeKey, .fileSizeKey])
         let importedName = sanitizedFileName(originalName ?? sourceURL.lastPathComponent)
-        let type = UTType(filenameExtension: URL(fileURLWithPath: importedName).pathExtension)
+        let type = contentType ?? UTType(filenameExtension: URL(fileURLWithPath: importedName).pathExtension)
             ?? values.contentType
             ?? UTType(filenameExtension: sourceURL.pathExtension)
             ?? .data
         let plainSize = Int64(values.fileSize ?? 0)
-        let contentHash = try VaultCrypto.sha256File(at: sourceURL)
         return try VaultFileAccess.withAccess(to: folderURL) { root in
             try ensureVaultDirectories(in: root)
             let id = UUID()
@@ -564,10 +596,28 @@ enum VaultStore {
             let fingerprint = type.conforms(to: .image)
                 ? thumbnail.flatMap(VaultImageSimilarity.fingerprint(for:))
                 : nil
-            let duplicateMatch = duplicateMatch(
+            // Encrypt in one read pass — the plaintext hash needed for the
+            // contentHash falls out of the encryption stream — and only then
+            // classify duplicates. Hash-pass + encrypt-pass made every import
+            // read the source twice.
+            let provisionalURL = objectsURL(in: root).appendingPathComponent(blobName)
+            let encryptedSize: Int64
+            let contentHash: String
+            do {
+                (encryptedSize, contentHash) = try VaultCrypto.encryptFileReturningPlaintextHash(
+                    at: sourceURL,
+                    to: provisionalURL,
+                    key: key,
+                    purpose: "blob:\(id.uuidString)"
+                )
+            } catch {
+                try? FileManager.default.removeItem(at: provisionalURL)
+                throw error
+            }
+            let duplicateIndex = DuplicateIndex(entries: manifest.entries)
+            let duplicateMatch = duplicateIndex.match(
                 contentHash: contentHash,
-                imageFingerprint: fingerprint,
-                entries: manifest.entries
+                imageFingerprint: fingerprint
             )
             let isDuplicate = duplicateMatch != nil || isDuplicateImport(
                 contentHash: contentHash,
@@ -578,9 +628,11 @@ enum VaultStore {
             let destination = isDuplicate ? ensureDuplicatesFolder(in: &manifest) : destinationFolderID
             if isDuplicate { try ensureEphemeralDuplicatesDirectory() }
             let blobURL = (isDuplicate ? ephemeralDuplicatesDirectory() : objectsURL(in: root)).appendingPathComponent(blobName)
+            if isDuplicate, blobURL != provisionalURL {
+                try FileManager.default.moveItem(at: provisionalURL, to: blobURL)
+            }
             var thumbnailURL: URL?
             do {
-                let encryptedSize = try VaultCrypto.encryptFile(at: sourceURL, to: blobURL, key: key, purpose: "blob:\(id.uuidString)")
                 var thumbnailBlobName: String?
                 if let thumbnail {
                     let name = "\(id.uuidString).thumb.vaultblob"
@@ -615,8 +667,10 @@ enum VaultStore {
                     imageFingerprint: fingerprint,
                     duplicateOfEntryID: duplicateMatch?.entryID,
                     duplicateSimilarity: duplicateMatch?.similarity,
+                    capturedAt: capturedAt,
                     sourceURL: capturedSourceURL,
-                    sourceApplication: sourceApplication
+                    sourceApplication: sourceApplication,
+                    pendingCompressionChoice: !isDuplicate && kind(for: type, fileName: importedName) == .video && compressionChoice != .original ? compressionChoice : nil
                 ), at: 0)
                 manifest.updatedAt = Date()
                 if persistManifest { try writeManifest(manifest, in: root, key: key) }
@@ -627,6 +681,135 @@ enum VaultStore {
                 throw error
             }
         }
+    }
+
+    @concurrent
+    static func prepareImport(
+        _ operation: @Sendable () throws -> VaultManifest
+    ) async throws -> VaultManifest {
+        try Task.checkCancellation()
+        return try operation()
+    }
+
+    static func reconcilePreparedImport(
+        _ prepared: VaultManifest,
+        baseline: VaultManifest,
+        current: VaultManifest,
+        folderURL: URL
+    ) throws -> VaultManifest {
+        try VaultFileAccess.withAccess(to: folderURL) { root in
+            var prepared = prepared
+            let baselineIDs = Set(baseline.entries.map(\.id))
+            let baselineFolderIDs = Set((baseline.folders ?? []).map(\.id))
+            var duplicateIndex = DuplicateIndex(entries: current.entries)
+            var destinations = current
+            for index in prepared.entries.indices where !baselineIDs.contains(prepared.entries[index].id) {
+                let entry = prepared.entries[index]
+                let match = entry.contentHash.flatMap { duplicateIndex.match(contentHash: $0, imageFingerprint: entry.imageFingerprint) }
+                guard entry.ephemeralDuplicate || match != nil else {
+                    duplicateIndex.insert(entry)
+                    continue
+                }
+                let destination = ensureDuplicatesFolder(in: &destinations)
+                if !entry.ephemeralDuplicate {
+                    try ensureEphemeralDuplicatesDirectory()
+                    for name in associatedBlobNames(for: entry) {
+                        let source = objectsURL(in: root).appendingPathComponent(name)
+                        let staging = ephemeralDuplicatesDirectory().appendingPathComponent(name)
+                        // A blob already in the staging directory under this
+                        // name is a leftover of the same import attempt. Keep
+                        // it and drop the source copy instead of failing the
+                        // whole import with a "same name already exists" alert.
+                        if FileManager.default.fileExists(atPath: staging.path) {
+                            try? FileManager.default.removeItem(at: source)
+                            continue
+                        }
+                        do {
+                            try FileManager.default.moveItem(at: source, to: staging)
+                        } catch let error as CocoaError where error.code == .fileWriteFileExists {
+                            try? FileManager.default.removeItem(at: source)
+                        }
+                    }
+                }
+                prepared.entries[index].folderID = destination
+                prepared.entries[index].isEphemeralDuplicate = true
+                prepared.entries[index].pendingCompressionChoice = nil
+                if let match {
+                    prepared.entries[index].duplicateOfEntryID = match.entryID
+                    prepared.entries[index].duplicateSimilarity = match.similarity
+                }
+            }
+            let duplicateIDs = Set(prepared.entries.filter(\.ephemeralDuplicate).map(\.id))
+            if var folders = prepared.folders {
+                for index in folders.indices {
+                    if let coverID = folders[index].coverEntryID, duplicateIDs.contains(coverID) {
+                        folders[index].coverEntryID = nil
+                    }
+                }
+                prepared.folders = folders
+            }
+            let usedFolderIDs = Set(prepared.entries.compactMap(\.folderID))
+            prepared.folders?.removeAll {
+                !baselineFolderIDs.contains($0.id) && $0.parentID == nil
+                    && $0.name.caseInsensitiveCompare("Duplicates") == .orderedSame && !usedFolderIDs.contains($0.id)
+            }
+            let preparedFolderIDs = Set((prepared.folders ?? []).map(\.id))
+            for folder in destinations.folders ?? [] where usedFolderIDs.contains(folder.id) && !preparedFolderIDs.contains(folder.id) {
+                prepared.folders = (prepared.folders ?? []) + [folder]
+            }
+            return prepared
+        }
+    }
+
+    static func mergingPreparedImport(
+        _ prepared: VaultManifest,
+        baseline: VaultManifest,
+        into current: VaultManifest
+    ) -> VaultManifest {
+        var merged = current
+        let baselineEntryIDs = Set(baseline.entries.map(\.id))
+        let existingEntryIDs = Set(current.entries.map(\.id)).union(current.purgedEntryIDs ?? [])
+        let baselineFolders = Dictionary(uniqueKeysWithValues: (baseline.folders ?? []).map { ($0.id, $0) })
+        let deletedFolderIDs = Set(current.deletedFolderIDs ?? [])
+        var folders = current.folders ?? []
+        var folderIDs = Set(folders.map(\.id))
+        for folder in prepared.folders ?? [] where !deletedFolderIDs.contains(folder.id) {
+            if let baselineFolder = baselineFolders[folder.id] {
+                guard let index = folders.firstIndex(where: { $0.id == folder.id }) else { continue }
+                if folders[index].name == baselineFolder.name { folders[index].name = folder.name }
+                if folders[index].parentID == baselineFolder.parentID { folders[index].parentID = folder.parentID }
+                if folders[index].coverEntryID == baselineFolder.coverEntryID { folders[index].coverEntryID = folder.coverEntryID }
+            } else if folderIDs.insert(folder.id).inserted {
+                folders.append(folder)
+            } else if let index = folders.firstIndex(where: { $0.id == folder.id }), folders[index].coverEntryID == nil {
+                folders[index].coverEntryID = folder.coverEntryID
+            }
+        }
+        for index in folders.indices {
+            if let parentID = folders[index].parentID, !folderIDs.contains(parentID) {
+                folders[index].parentID = nil
+            }
+        }
+        merged.folders = folders
+        let imported = prepared.entries.filter {
+            !baselineEntryIDs.contains($0.id) && !existingEntryIDs.contains($0.id)
+        }.map { entry in
+            var entry = entry
+            if let folderID = entry.folderID, !folderIDs.contains(folderID) { entry.folderID = nil }
+            return entry
+        }
+        let preparedFingerprints = Dictionary(uniqueKeysWithValues: prepared.entries.filter {
+            baselineEntryIDs.contains($0.id) && $0.imageFingerprint != nil
+        }.map { ($0.id, $0) })
+        for index in merged.entries.indices where merged.entries[index].imageFingerprint == nil {
+            if let preparedEntry = preparedFingerprints[merged.entries[index].id],
+               preparedEntry.contentHash == merged.entries[index].contentHash {
+                merged.entries[index].imageFingerprint = preparedEntry.imageFingerprint
+            }
+        }
+        merged.entries.insert(contentsOf: imported, at: 0)
+        merged.updatedAt = Date()
+        return merged
     }
 
     static func discardUncommittedEntries(_ entries: [VaultEntry], folderURL: URL) {
@@ -670,13 +853,28 @@ enum VaultStore {
                         guard values.isRegularFile != false else { throw VaultError.unreadableFile(sourceURL) }
                         let type = values.contentType ?? UTType(filenameExtension: sourceURL.pathExtension) ?? .data
                         let plainSize = Int64(values.fileSize ?? 0)
-                        let contentHash = try VaultCrypto.sha256File(at: sourceURL)
                         let id = UUID()
                         let blobName = "\(id.uuidString).vaultblob"
                         let thumbnail = thumbnailData(forFile: sourceURL, type: type)
                         let fingerprint = type.conforms(to: .image)
                             ? thumbnail.flatMap(VaultImageSimilarity.fingerprint(for:))
                             : nil
+                        // Single read pass: the encrypt stream yields the
+                        // plaintext hash used for duplicate classification.
+                        let provisionalURL = objectsURL(in: root).appendingPathComponent(blobName)
+                        let encryptedSize: Int64
+                        let contentHash: String
+                        do {
+                            (encryptedSize, contentHash) = try VaultCrypto.encryptFileReturningPlaintextHash(
+                                at: sourceURL,
+                                to: provisionalURL,
+                                key: key,
+                                purpose: "blob:\(id.uuidString)"
+                            )
+                        } catch {
+                            try? FileManager.default.removeItem(at: provisionalURL)
+                            throw error
+                        }
                         let duplicateMatch = duplicateIndex.match(
                             contentHash: contentHash,
                             imageFingerprint: fingerprint
@@ -686,12 +884,9 @@ enum VaultStore {
                         if isDuplicate { try ensureEphemeralDuplicatesDirectory() }
                         let storageDirectory = isDuplicate ? ephemeralDuplicatesDirectory() : objectsURL(in: root)
                         let blobURL = storageDirectory.appendingPathComponent(blobName)
-                        let encryptedSize = try VaultCrypto.encryptFile(
-                            at: sourceURL,
-                            to: blobURL,
-                            key: key,
-                            purpose: "blob:\(id.uuidString)"
-                        )
+                        if isDuplicate, blobURL != provisionalURL {
+                            try FileManager.default.moveItem(at: provisionalURL, to: blobURL)
+                        }
                         itemURLs.append(blobURL)
 
                         var thumbnailBlobName: String?
@@ -784,11 +979,11 @@ enum VaultStore {
         }
     }
 
-    static func decryptedPreviewURL(for entry: VaultEntry, folderURL: URL, key: SymmetricKey) throws -> URL {
+    static func decryptedPreviewURL(for entry: VaultEntry, folderURL: URL, key: SymmetricKey, workingDirectory: URL? = nil) throws -> URL {
         try VaultFileAccess.withAccess(to: folderURL) { root in
             let blobURL = storedBlobURL(for: entry, name: entry.blobName, root: root)
             if VaultCrypto.isStreamingBlob(at: blobURL) {
-                let directory = FileManager.default.temporaryDirectory.appendingPathComponent("VaultPreviews", isDirectory: true)
+                let directory = workingDirectory ?? FileManager.default.temporaryDirectory.appendingPathComponent("VaultPreviews", isDirectory: true)
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
                 let ext = URL(fileURLWithPath: entry.originalName).pathExtension
                 let destination = directory.appendingPathComponent("\(entry.id.uuidString).\(ext.isEmpty ? "bin" : ext)")
@@ -798,11 +993,62 @@ enum VaultStore {
             }
             let encrypted = try Data(contentsOf: blobURL)
             let data = try VaultCrypto.decryptBlob(encrypted, key: key, purpose: "blob:\(entry.id.uuidString)")
+            if let workingDirectory {
+                try FileManager.default.createDirectory(at: workingDirectory, withIntermediateDirectories: true)
+                let destination = workingDirectory.appendingPathComponent(sanitizedFileName(entry.originalName))
+                try data.write(to: destination, options: [.atomic, .completeFileProtection])
+                return destination
+            }
             return try previewURL(for: entry, data: data)
         }
     }
 
-    static func decryptedThumbnailURL(for entry: VaultEntry, folderURL: URL, key: SymmetricKey) throws -> URL? {
+    /// Resolves an entry's blob file URL under `folderURL` without starting
+    /// or stopping security-scoped access. Most callers should go through
+    /// `withAccess`; this exists for callers that need scoped access to
+    /// outlive a single call (e.g. `VaultVideoResourceLoaderDelegate`, which
+    /// holds the blob open for an entire streaming playback session).
+    static func blobFileURL(for entry: VaultEntry, folderURL: URL) -> URL {
+        storedBlobURL(for: entry, name: entry.blobName, root: folderURL)
+    }
+
+    static func isThumbnailAvailableLocally(for entry: VaultEntry, folderURL: URL) -> Bool {
+        guard let name = entry.thumbnailBlobName else { return false }
+        return (try? VaultFileAccess.withAccess(to: folderURL) { root in
+            let url = storedBlobURL(for: entry, name: name, root: root)
+            guard FileManager.default.fileExists(atPath: url.path) else { return false }
+            let values = try? url.resourceValues(forKeys: [
+                .isUbiquitousItemKey,
+                .ubiquitousItemDownloadingStatusKey,
+                .fileSizeKey
+            ])
+            if values?.isUbiquitousItem == true,
+               values?.ubiquitousItemDownloadingStatus == .notDownloaded {
+                return false
+            }
+            return (values?.fileSize ?? 0) > 0
+        }) ?? false
+    }
+
+    /// A blob's location in the iCloud mirror. The mirror holds
+    /// byte-identical encrypted copies under the same `objects/` names as
+    /// local storage, so a streaming reader can play the mirror copy in
+    /// place — including as an undownloaded placeholder — without hydrating
+    /// local storage first.
+    static func mirrorBlobURL(for entry: VaultEntry, cloudRoot: URL) -> URL {
+        objectsURL(in: cloudRoot).appendingPathComponent(entry.blobName)
+    }
+
+    /// Fire-and-forget warm-up for a blob that may still be an iCloud Drive
+    /// placeholder: asks the system to start fetching it so streaming reads
+    /// don't cold-start the download themselves. No-op for plain local files.
+    static func requestDownloadIfNeeded(at url: URL) {
+        if (try? url.resourceValues(forKeys: [.isUbiquitousItemKey]).isUbiquitousItem) == true {
+            try? FileManager.default.startDownloadingUbiquitousItem(at: url)
+        }
+    }
+
+    static func decryptedThumbnailURL(for entry: VaultEntry, folderURL: URL, key: SymmetricKey, allowsCloudDownload: Bool = true) throws -> URL? {
         guard let name = entry.thumbnailBlobName else { return nil }
         return try VaultFileAccess.withAccess(to: folderURL) { root in
             func materialize(_ data: Data) throws -> URL {
@@ -829,7 +1075,7 @@ enum VaultStore {
             let source = storedBlobURL(for: entry, name: name, root: root)
             guard FileManager.default.fileExists(atPath: source.path) else { return nil }
             if (try? source.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]).ubiquitousItemDownloadingStatus) == .notDownloaded {
-                try FileManager.default.startDownloadingUbiquitousItem(at: source)
+                if allowsCloudDownload { try FileManager.default.startDownloadingUbiquitousItem(at: source) }
                 return nil
             }
             let encrypted = try Data(contentsOf: source)
@@ -850,6 +1096,7 @@ enum VaultStore {
         guard entry.kind == .photo
                 || entry.kind == .video
                 || entry.kind == .comic
+                || entry.isSocialPostArchive
                 || entry.contentType.conforms(to: .pdf) else { return nil }
         let preview = try decryptedPreviewURL(for: entry, folderURL: folderURL, key: key)
         defer { try? FileManager.default.removeItem(at: preview) }
@@ -896,30 +1143,31 @@ enum VaultStore {
     static func isEntryAvailableLocally(_ entry: VaultEntry, folderURL: URL) -> Bool {
         (try? VaultFileAccess.withAccess(to: folderURL) { root in
             if entry.ephemeralDuplicate {
-                return FileManager.default.fileExists(atPath: ephemeralDuplicatesDirectory().appendingPathComponent(entry.blobName).path)
+                let reviewURL = ephemeralDuplicatesDirectory().appendingPathComponent(entry.blobName)
+                let trashURL = localTrashDirectory().appendingPathComponent(entry.blobName)
+                return FileManager.default.fileExists(atPath: reviewURL.path)
+                    || FileManager.default.fileExists(atPath: trashURL.path)
             }
             let cloudURL = objectsURL(in: root).appendingPathComponent(entry.blobName)
             if !FileManager.default.fileExists(atPath: cloudURL.path) {
                 return FileManager.default.fileExists(atPath: localTrashBlobURL(for: entry).path)
             }
-            let keys: Set<URLResourceKey> = [.isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey]
+            let keys: Set<URLResourceKey> = [.isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey, .fileSizeKey]
             let values = try cloudURL.resourceValues(forKeys: keys)
-            guard values.isUbiquitousItem == true else { return true }
-            // A nil status is common for a fully materialized file in the app's
-            // ubiquity container. Only an explicit not-downloaded state should
-            // suppress thumbnail work and avoid triggering a bulk cloud fetch.
-            return values.ubiquitousItemDownloadingStatus != .notDownloaded
-        }) ?? false
-    }
-
-    static func isEntryUploaded(_ entry: VaultEntry, folderURL: URL) -> Bool {
-        if entry.ephemeralDuplicate { return true }
-        return (try? VaultFileAccess.withAccess(to: folderURL) { root in
-            let url = objectsURL(in: root).appendingPathComponent(entry.blobName)
-            guard FileManager.default.fileExists(atPath: url.path) else { return false }
-            let values = try url.resourceValues(forKeys: [.isUbiquitousItemKey, .ubiquitousItemIsUploadedKey])
-            guard values.isUbiquitousItem == true else { return true }
-            return values.ubiquitousItemIsUploaded == true
+            if values.isUbiquitousItem == true {
+                // A nil status is common for a fully materialized file in the app's
+                // ubiquity container. Only an explicit not-downloaded state should
+                // suppress thumbnail work and avoid triggering a bulk cloud fetch.
+                return values.ubiquitousItemDownloadingStatus != .notDownloaded
+            }
+            // An interrupted cloud copy leaves an empty or truncated mirror file.
+            // Treating it as available is what let compression run against an
+            // empty body and made thumbnails undecryptable, so report it missing
+            // and let the next hydrate pass repair it.
+            if entry.encryptedByteCount > 0 {
+                return Int64(values.fileSize ?? 0) == entry.encryptedByteCount
+            }
+            return true
         }) ?? false
     }
 
@@ -945,16 +1193,22 @@ enum VaultStore {
                 if entry.ephemeralDuplicate { continue }
                 for name in associatedBlobNames(for: entry) {
                     let url = objectsURL(in: root).appendingPathComponent(name)
-                    guard FileManager.default.fileExists(atPath: url.path) else { continue }
-                    if (try? url.resourceValues(forKeys: [.isUbiquitousItemKey]).isUbiquitousItem) == true {
-                        try? FileManager.default.startDownloadingUbiquitousItem(at: url)
+                    if name != entry.blobName,
+                       !FileManager.default.fileExists(atPath: url.path),
+                       !VaultSyncService.hasCloudPlaceholder(at: url) { continue }
+                    if try VaultSyncService.cloudDownloadIsPending(at: url) {
+                        try FileManager.default.startDownloadingUbiquitousItem(at: url)
                     }
                 }
             }
         }
     }
 
-    static func moveToLocalTrash(
+    /// The only move-to-trash operation in the app. Every entry — including
+    /// ephemeral duplicates staged in the review folder — keeps its manifest
+    /// entry with `deletedAt` set; only the encrypted blobs move, from their
+    /// storage location into the local encrypted trash.
+    static func moveToTrash(
         ids: Set<UUID>,
         folderURL: URL,
         key: SymmetricKey,
@@ -963,20 +1217,23 @@ enum VaultStore {
         try VaultFileAccess.withAccess(to: folderURL) { root in
             try ensureLocalTrashDirectory()
             var manifest = currentManifest
-            let ephemeralEntries = manifest.entries.filter { ids.contains($0.id) && $0.ephemeralDuplicate }
-            for entry in ephemeralEntries {
+            for entry in manifest.entries where ids.contains(entry.id) && entry.ephemeralDuplicate {
                 for name in associatedBlobNames(for: entry) {
-                    try? FileManager.default.removeItem(at: ephemeralDuplicatesDirectory().appendingPathComponent(name))
+                    let reviewURL = ephemeralDuplicatesDirectory().appendingPathComponent(name)
+                    let trashURL = localTrashDirectory().appendingPathComponent(name)
+                    if FileManager.default.fileExists(atPath: reviewURL.path) {
+                        try replaceCopy(from: reviewURL, to: trashURL)
+                    }
                 }
             }
-            manifest.entries.removeAll { ids.contains($0.id) && $0.ephemeralDuplicate }
-            manifest.purgedEntryIDs = Array(Set(manifest.purgedEntryIDs ?? []).union(ephemeralEntries.map(\.id)))
             for index in manifest.entries.indices where ids.contains(manifest.entries[index].id) {
                 let entry = manifest.entries[index]
-                for name in associatedBlobNames(for: entry) {
-                    let cloudURL = objectsURL(in: root).appendingPathComponent(name)
-                    let localURL = localTrashDirectory().appendingPathComponent(name)
-                    if FileManager.default.fileExists(atPath: cloudURL.path) { try replaceCopy(from: cloudURL, to: localURL) }
+                if !entry.ephemeralDuplicate {
+                    for name in associatedBlobNames(for: entry) {
+                        let cloudURL = objectsURL(in: root).appendingPathComponent(name)
+                        let localURL = localTrashDirectory().appendingPathComponent(name)
+                        if FileManager.default.fileExists(atPath: cloudURL.path) { try replaceCopy(from: cloudURL, to: localURL) }
+                    }
                 }
                 manifest.entries[index].deletedAt = Date()
             }
@@ -985,6 +1242,10 @@ enum VaultStore {
             try writeManifest(manifest, in: root, key: key)
             for entry in manifest.entries where ids.contains(entry.id) {
                 for name in associatedBlobNames(for: entry) {
+                    if entry.ephemeralDuplicate {
+                        try? FileManager.default.removeItem(at: ephemeralDuplicatesDirectory().appendingPathComponent(name))
+                        continue
+                    }
                     let cloudURL = objectsURL(in: root).appendingPathComponent(name)
                     if FileManager.default.fileExists(atPath: cloudURL.path) { try FileManager.default.removeItem(at: cloudURL) }
                 }
@@ -993,8 +1254,9 @@ enum VaultStore {
         }
     }
 
-    static func restoreFromLocalTrash(
+    static func restoreFromTrash(
         ids: Set<UUID>,
+        folderIDs: Set<UUID> = [],
         folderURL: URL,
         key: SymmetricKey,
         currentManifest: VaultManifest
@@ -1002,16 +1264,27 @@ enum VaultStore {
         try VaultFileAccess.withAccess(to: folderURL) { root in
             try ensureVaultDirectories(in: root)
             var manifest = currentManifest
+            if manifest.entries.contains(where: { ids.contains($0.id) && $0.ephemeralDuplicate }) {
+                try ensureEphemeralDuplicatesDirectory()
+            }
             for index in manifest.entries.indices where ids.contains(manifest.entries[index].id) {
                 let entry = manifest.entries[index]
                 for name in associatedBlobNames(for: entry) {
                     let localURL = localTrashDirectory().appendingPathComponent(name)
-                    let cloudURL = objectsURL(in: root).appendingPathComponent(name)
-                    if !FileManager.default.fileExists(atPath: cloudURL.path), FileManager.default.fileExists(atPath: localURL.path) {
-                        try replaceCopy(from: localURL, to: cloudURL)
+                    // Ephemeral duplicates return to review storage so a
+                    // restore puts them back exactly where discarding found
+                    // them; everything else returns to cloud objects.
+                    let destinationURL = entry.ephemeralDuplicate
+                        ? ephemeralDuplicatesDirectory().appendingPathComponent(name)
+                        : objectsURL(in: root).appendingPathComponent(name)
+                    if !FileManager.default.fileExists(atPath: destinationURL.path), FileManager.default.fileExists(atPath: localURL.path) {
+                        try replaceCopy(from: localURL, to: destinationURL)
                     }
                 }
                 manifest.entries[index].deletedAt = nil
+            }
+            for index in (manifest.folders ?? []).indices where folderIDs.contains(manifest.folders![index].id) {
+                manifest.folders![index].deletedAt = nil
             }
             manifest.updatedAt = Date()
             try writeManifest(manifest, in: root, key: key)
@@ -1039,24 +1312,13 @@ enum VaultStore {
         }
     }
 
-    static func deleteEntry(
-        _ entry: VaultEntry,
-        folderURL: URL,
-        key: SymmetricKey,
-        currentManifest: VaultManifest
-    ) throws -> VaultManifest {
-        try VaultFileAccess.withAccess(to: folderURL) { root in
-            var manifest = currentManifest
-            manifest.entries.removeAll { $0.id == entry.id }
-            removeDuplicatesFolderIfEmpty(from: &manifest)
-            manifest.updatedAt = Date()
-            try writeManifest(manifest, in: root, key: key)
-            removeStoredFiles(for: entry, root: root)
-            return manifest
-        }
-    }
-
-    static func deleteEntries(
+    /// The only permanent-delete operation in the app. Removes entries from
+    /// the manifest, tombstones their IDs so sync merges cannot resurrect
+    /// them, and deletes their encrypted blobs everywhere they are stored.
+    /// View-model callers must route through the trash (deletedAt) before
+    /// invoking this; direct store callers are limited to internal
+    /// bookkeeping such as replaced covers.
+    static func permanentlyDelete(
         ids: Set<UUID>,
         folderURL: URL,
         key: SymmetricKey,
@@ -1093,24 +1355,27 @@ enum VaultStore {
             let duplicateFolderIDs = Set((manifest.folders ?? []).filter {
                 $0.parentID == nil && $0.name.caseInsensitiveCompare("Duplicates") == .orderedSame
             }.map(\.id))
+            // Entries already in Trash (deletedAt set) are not cleanup's to
+            // discard — they rest there until restored or permanently deleted.
             let discarded = manifest.entries.filter {
-                $0.ephemeralDuplicate || ($0.folderID.map(duplicateFolderIDs.contains) == true)
+                $0.deletedAt == nil
+                    && ($0.ephemeralDuplicate || ($0.folderID.map(duplicateFolderIDs.contains) == true))
             }
 
             guard !discarded.isEmpty || !duplicateFolderIDs.isEmpty else { return currentManifest }
             let discardedIDs = Set(discarded.map(\.id))
             manifest.entries.removeAll { discardedIDs.contains($0.id) }
-            manifest.folders?.removeAll { duplicateFolderIDs.contains($0.id) }
+            let remainingFolderIDs = Set(manifest.entries.compactMap(\.folderID))
+            let removedFolderIDs = duplicateFolderIDs.subtracting(remainingFolderIDs)
+            manifest.folders?.removeAll { removedFolderIDs.contains($0.id) }
+            manifest.purgedEntryIDs = Array(Set(manifest.purgedEntryIDs ?? []).union(discardedIDs))
+            manifest.deletedFolderIDs = Array(Set(manifest.deletedFolderIDs ?? []).union(removedFolderIDs))
             manifest.updatedAt = Date()
             try writeManifest(manifest, in: root, key: key)
             for entry in discarded { removeStoredFiles(for: entry, root: root) }
             try? FileManager.default.removeItem(at: ephemeralDuplicatesDirectory())
             return manifest
         }
-    }
-
-    static func purgeEphemeralDuplicateFiles() {
-        try? FileManager.default.removeItem(at: ephemeralDuplicatesDirectory())
     }
 
     static func promoteEphemeralDuplicates(
@@ -1220,7 +1485,8 @@ enum VaultStore {
         contentType: UTType,
         folderURL: URL,
         key: SymmetricKey,
-        currentManifest: VaultManifest
+        currentManifest: VaultManifest,
+        preserveOriginalName: Bool = false
     ) throws -> VaultManifest {
         try VaultFileAccess.withAccess(to: folderURL) { root in
             guard let index = currentManifest.entries.firstIndex(where: { $0.id == entry.id }) else {
@@ -1235,10 +1501,17 @@ enum VaultStore {
             )
             var manifest = currentManifest
             var repaired = manifest.entries[index]
-            let ext = contentType.preferredFilenameExtension ?? "bin"
-            var baseName = URL(fileURLWithPath: repaired.originalName).deletingPathExtension().lastPathComponent
-            if baseName.isEmpty { baseName = "Recovered-Media" }
-            repaired.originalName = "\(baseName).\(ext)"
+            if preserveOriginalName {
+                // Self-authored documents (notes) keep the name they were
+                // imported with; a runtime-declared UTType carries no filename
+                // extension, so the usual rename below would produce ".bin".
+                repaired.originalName = entry.originalName
+            } else {
+                let ext = contentType.preferredFilenameExtension ?? "bin"
+                var baseName = URL(fileURLWithPath: repaired.originalName).deletingPathExtension().lastPathComponent
+                if baseName.isEmpty { baseName = "Recovered-Media" }
+                repaired.originalName = "\(baseName).\(ext)"
+            }
             repaired.contentTypeIdentifier = contentType.identifier
             repaired.kind = kind(for: contentType)
             repaired.plainByteCount = Int64(data.count)
@@ -1289,7 +1562,15 @@ enum VaultStore {
             do {
                 try encrypted.write(to: replacementBlobURL, options: [.atomic, .completeFileProtection])
 
-                if let thumbnail = payload.thumbnailData {
+                var replacementThumbnailData = payload.thumbnailData
+                if replacementThumbnailData == nil, payload.contentType == .contextSocialPost {
+                    let tempFile = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).\(SocialPostArchiveService.fileExtension)")
+                    if (try? payload.data.write(to: tempFile)) != nil {
+                        replacementThumbnailData = SocialPostArchiveService.thumbnailData(forArchiveAt: tempFile)
+                        try? FileManager.default.removeItem(at: tempFile)
+                    }
+                }
+                if let thumbnail = replacementThumbnailData {
                     let name = "\(UUID().uuidString).thumb.vaultblob"
                     let url = objectsURL(in: root).appendingPathComponent(name)
                     let encryptedThumbnail = try VaultCrypto.encryptBlob(
@@ -1355,7 +1636,8 @@ enum VaultStore {
         with sourceURL: URL,
         folderURL: URL,
         key: SymmetricKey,
-        currentManifest: VaultManifest
+        currentManifest: VaultManifest,
+        persistManifest: Bool = true
     ) throws -> VaultManifest {
         let didAccess = sourceURL.startAccessingSecurityScopedResource()
         defer { if didAccess { sourceURL.stopAccessingSecurityScopedResource() } }
@@ -1410,12 +1692,14 @@ enum VaultStore {
                 replacement.thumbnailBlobName = replacementThumbnailName
                 manifest.entries[index] = replacement
                 manifest.updatedAt = Date()
-                try writeManifest(manifest, in: root, key: key)
+                if persistManifest {
+                    try writeManifest(manifest, in: root, key: key)
 
-                try? FileManager.default.removeItem(at: objectsURL(in: root).appendingPathComponent(entry.blobName))
-                if let oldThumbnail = entry.thumbnailBlobName {
-                    try? FileManager.default.removeItem(at: objectsURL(in: root).appendingPathComponent(oldThumbnail))
-                    VaultThumbnailCache.remove(entryID: entry.id, thumbnailBlobName: oldThumbnail)
+                    try? FileManager.default.removeItem(at: objectsURL(in: root).appendingPathComponent(entry.blobName))
+                    if let oldThumbnail = entry.thumbnailBlobName {
+                        try? FileManager.default.removeItem(at: objectsURL(in: root).appendingPathComponent(oldThumbnail))
+                        VaultThumbnailCache.remove(entryID: entry.id, thumbnailBlobName: oldThumbnail)
+                    }
                 }
                 return manifest
             } catch {
@@ -1423,6 +1707,30 @@ enum VaultStore {
                 if let replacementThumbnailURL { try? FileManager.default.removeItem(at: replacementThumbnailURL) }
                 throw error
             }
+        }
+    }
+
+    static func applyingCompressedFile(_ prepared: VaultEntry, to current: VaultEntry) -> VaultEntry {
+        var updated = current
+        let stem = URL(fileURLWithPath: current.originalName).deletingPathExtension().lastPathComponent
+        let ext = URL(fileURLWithPath: prepared.originalName).pathExtension
+        updated.originalName = ext.isEmpty ? stem : "\(stem).\(ext)"
+        updated.contentTypeIdentifier = prepared.contentTypeIdentifier
+        updated.plainByteCount = prepared.plainByteCount
+        updated.encryptedByteCount = prepared.encryptedByteCount
+        updated.blobName = prepared.blobName
+        updated.kind = prepared.kind
+        updated.contentHash = prepared.contentHash
+        updated.thumbnailBlobName = prepared.thumbnailBlobName
+        updated.pendingCompressionChoice = nil
+        return updated
+    }
+
+    static func discardUnreferencedReplacement(_ entry: VaultEntry, folderURL: URL, manifest: VaultManifest) {
+        let referenced = Set(manifest.entries.flatMap { associatedBlobNames(for: $0) })
+        guard associatedBlobNames(for: entry).allSatisfy({ !referenced.contains($0) }) else { return }
+        try? VaultFileAccess.withAccess(to: folderURL) { root in
+            removeStoredFiles(for: entry, root: root)
         }
     }
 
@@ -1465,6 +1773,15 @@ enum VaultStore {
         if contentType.conforms(to: .url) {
             return .link
         }
+        if contentType.identifier == UTType.contextBitcoinWallet.identifier {
+            return .wallet
+        }
+        if contentType.identifier == UTType.contextNote.identifier {
+            return .note
+        }
+        if contentType.identifier == UTType.contextPage.identifier {
+            return .document
+        }
         if contentType.conforms(to: .image) {
             return .photo
         }
@@ -1484,6 +1801,8 @@ enum VaultStore {
         switch URL(fileURLWithPath: fileName).pathExtension.lowercased() {
         case "cbz": return .comic
         case "epub": return .ebook
+        case BitcoinWalletService.fileExtension: return .wallet
+        case VaultNoteService.fileExtension: return .note
         default: return kind(for: contentType)
         }
     }
@@ -1495,10 +1814,6 @@ enum VaultStore {
         let components = name.components(separatedBy: invalid).filter { !$0.isEmpty }
         let cleanName = components.joined(separator: "-").trimmingCharacters(in: .whitespacesAndNewlines)
         return cleanName.isEmpty ? "Imported File" : cleanName
-    }
-
-    private static func validatePassphrase(_ passphrase: String) throws {
-        guard passphrase.count == 6, passphrase.allSatisfy(\.isNumber) else { throw VaultError.invalidPIN }
     }
 
     private static func ensureVaultDirectories(in folderURL: URL) throws {
@@ -1610,32 +1925,6 @@ enum VaultStore {
         }
     }
 
-    private static func duplicateMatch(
-        contentHash: String,
-        imageFingerprint: VaultImageFingerprint?,
-        entries: [VaultEntry]
-    ) -> DuplicateMatch? {
-        let originals = entries.filter { $0.deletedAt == nil && !$0.ephemeralDuplicate }
-        if let exact = originals.first(where: { $0.contentHash == contentHash }) {
-            return DuplicateMatch(entryID: exact.id, similarity: 1)
-        }
-        guard let imageFingerprint else { return nil }
-
-        let closest = originals.lazy
-            .filter { $0.kind == .photo }
-            .compactMap { entry -> DuplicateMatch? in
-                guard let existing = entry.imageFingerprint else { return nil }
-                return DuplicateMatch(
-                    entryID: entry.id,
-                    similarity: VaultImageSimilarity.similarity(imageFingerprint, existing)
-                )
-            }
-            .max { $0.similarity < $1.similarity }
-        guard let closest,
-              closest.similarity >= VaultImageSimilarity.duplicateThreshold else { return nil }
-        return closest
-    }
-
     /// Older manifests predate perceptual fingerprints. Decrypt only their
     /// small encrypted thumbnails during import so existing photos can
     /// participate without loading full-resolution originals into memory.
@@ -1644,7 +1933,12 @@ enum VaultStore {
         root: URL,
         key: SymmetricKey
     ) {
+        // Runs once per imported file. Without a budget a large library made
+        // every file in a bulk import decrypt thousands of thumbnails, which
+        // is what pushed big multi-file imports over the memory limit.
+        var budget = 64
         for index in manifest.entries.indices {
+            guard budget > 0 else { break }
             let entry = manifest.entries[index]
             guard entry.deletedAt == nil,
                   !entry.ephemeralDuplicate,
@@ -1659,6 +1953,7 @@ enum VaultStore {
                     purpose: "thumb:\(entry.id.uuidString)"
                   ),
                   let fingerprint = VaultImageSimilarity.fingerprint(for: thumbnail) else { continue }
+            budget -= 1
             manifest.entries[index].imageFingerprint = fingerprint
         }
     }
@@ -1712,7 +2007,10 @@ enum VaultStore {
 
     private static func storedBlobURL(for entry: VaultEntry, name: String, root: URL) -> URL {
         if entry.ephemeralDuplicate {
-            return ephemeralDuplicatesDirectory().appendingPathComponent(name)
+            let reviewURL = ephemeralDuplicatesDirectory().appendingPathComponent(name)
+            if FileManager.default.fileExists(atPath: reviewURL.path) { return reviewURL }
+            // A trashed ephemeral duplicate's blobs live in the encrypted trash.
+            return localTrashDirectory().appendingPathComponent(name)
         }
         let cloudURL = objectsURL(in: root).appendingPathComponent(name)
         return FileManager.default.fileExists(atPath: cloudURL.path)
@@ -1726,12 +2024,9 @@ enum VaultStore {
         contentType: UTType? = nil
     ) -> (thumbnail: Data?, fingerprint: VaultImageFingerprint?) {
         if kind == .photo,
-           let image = VaultImageLoader.downsampledImage(from: data, maxPixelSize: 512) {
+           let image = VaultImageLoader.downsampledImage(from: data, maxPixelSize: VaultThumbnailFormat.maxPixelSize) {
             return (
-                image.preparingThumbnail(of: CGSize(
-                    width: VaultThumbnailFormat.maxPixelSize,
-                    height: VaultThumbnailFormat.maxPixelSize
-                ))?.jpegData(compressionQuality: VaultThumbnailFormat.jpegQuality),
+                image.jpegData(compressionQuality: VaultThumbnailFormat.jpegQuality),
                 VaultImageSimilarity.fingerprint(for: image)
             )
         }
@@ -1760,47 +2055,52 @@ enum VaultStore {
             return VaultImageLoader.thumbnailJPEGData(at: url)
         }
         if type.conforms(to: .movie) || type.conforms(to: .video) {
-            let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
-            generator.appliesPreferredTrackTransform = true
-            generator.maximumSize = CGSize(
-                width: VaultThumbnailFormat.maxPixelSize,
-                height: VaultThumbnailFormat.maxPixelSize
-            )
-            let requestedTimes = [0.0, 0.1, 0.5].map {
-                NSValue(time: CMTime(seconds: $0, preferredTimescale: 600))
-            }
-            let semaphore = DispatchSemaphore(value: 0)
-            let stateLock = NSLock()
-            nonisolated(unsafe) var generatedImage: CGImage?
-            nonisolated(unsafe) var remaining = requestedTimes.count
-            nonisolated(unsafe) var didSignal = false
-            generator.generateCGImagesAsynchronously(forTimes: requestedTimes) { _, image, _, result, _ in
-                stateLock.lock()
-                if generatedImage == nil, result == .succeeded, let image {
-                    generatedImage = image
-                }
-                remaining -= 1
-                let shouldSignal = !didSignal && (generatedImage != nil || remaining == 0)
-                if shouldSignal { didSignal = true }
-                stateLock.unlock()
-                if shouldSignal { semaphore.signal() }
-            }
-            guard semaphore.wait(timeout: .now() + 10) == .success,
-                  let cgImage = generatedImage else { return nil }
-            generator.cancelAllCGImageGeneration()
-            return UIImage(cgImage: cgImage).jpegData(compressionQuality: VaultThumbnailFormat.jpegQuality)
+            return videoThumbnailData(at: url)
+        }
+        if type == .contextSocialPost
+            || url.pathExtension.caseInsensitiveCompare(SocialPostArchiveService.fileExtension) == .orderedSame {
+            return SocialPostArchiveService.thumbnailData(forArchiveAt: url)
         }
         if url.pathExtension.lowercased() == "cbz",
            let paths = try? BookArchiveService.comicPagePaths(at: url),
            let path = paths.first,
            let data = try? BookArchiveService.extractComicPage(at: path, from: url),
-           let image = VaultImageLoader.downsampledImage(from: data, maxPixelSize: 512) {
-            return image.preparingThumbnail(of: CGSize(
-                width: VaultThumbnailFormat.maxPixelSize,
-                height: VaultThumbnailFormat.maxPixelSize
-            ))?.jpegData(compressionQuality: VaultThumbnailFormat.jpegQuality)
+           let image = VaultImageLoader.downsampledImage(from: data, maxPixelSize: VaultThumbnailFormat.maxPixelSize) {
+            return image.jpegData(compressionQuality: VaultThumbnailFormat.jpegQuality)
         }
         return nil
+    }
+
+    static func videoThumbnailData(at url: URL) -> Data? {
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(
+            width: VaultThumbnailFormat.maxPixelSize,
+            height: VaultThumbnailFormat.maxPixelSize
+        )
+        let requestedTimes = [0.0, 0.1, 0.5].map {
+            NSValue(time: CMTime(seconds: $0, preferredTimescale: 600))
+        }
+        let semaphore = DispatchSemaphore(value: 0)
+        let stateLock = NSLock()
+        nonisolated(unsafe) var generatedImage: CGImage?
+        nonisolated(unsafe) var remaining = requestedTimes.count
+        nonisolated(unsafe) var didSignal = false
+        generator.generateCGImagesAsynchronously(forTimes: requestedTimes) { _, image, _, result, _ in
+            stateLock.lock()
+            if generatedImage == nil, result == .succeeded, let image {
+                generatedImage = image
+            }
+            remaining -= 1
+            let shouldSignal = !didSignal && (generatedImage != nil || remaining == 0)
+            if shouldSignal { didSignal = true }
+            stateLock.unlock()
+            if shouldSignal { semaphore.signal() }
+        }
+        guard semaphore.wait(timeout: .now() + 10) == .success,
+              let cgImage = generatedImage else { return nil }
+        generator.cancelAllCGImageGeneration()
+        return UIImage(cgImage: cgImage).jpegData(compressionQuality: VaultThumbnailFormat.jpegQuality)
     }
 
     private static func pdfThumbnailData(document: PDFDocument?) -> Data? {

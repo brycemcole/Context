@@ -15,24 +15,10 @@
             buildForAnalyzing = "YES">
             <BuildableReference
                BuildableIdentifier = "primary"
-               BlueprintIdentifier = "EDB5D8A51636F08361D4F2D1"
-               BuildableName = "VaultApp.app"
-               BlueprintName = "VaultApp"
-               ReferencedContainer = "container:VaultApp.xcodeproj">
-            </BuildableReference>
-         </BuildActionEntry>
-         <BuildActionEntry
-            buildForTesting = "YES"
-            buildForRunning = "NO"
-            buildForProfiling = "NO"
-            buildForArchiving = "NO"
-            buildForAnalyzing = "NO">
-            <BuildableReference
-               BuildableIdentifier = "primary"
-               BlueprintIdentifier = "4C32022F90B0D912843796E7"
-               BuildableName = "VaultAppTests.xctest"
-               BlueprintName = "VaultAppTests"
-               ReferencedContainer = "container:VaultApp.xcodeproj">
+               BlueprintIdentifier = "AE338B36A1BF7DC4EEF6CC35"
+               BuildableName = "ContextMacOS.app"
+               BlueprintName = "ContextMacOS"
+               ReferencedContainer = "container:ContextMacOS.xcodeproj">
             </BuildableReference>
          </BuildActionEntry>
       </BuildActionEntries>
@@ -46,27 +32,14 @@
       <MacroExpansion>
          <BuildableReference
             BuildableIdentifier = "primary"
-            BlueprintIdentifier = "EDB5D8A51636F08361D4F2D1"
-            BuildableName = "VaultApp.app"
-            BlueprintName = "VaultApp"
-            ReferencedContainer = "container:VaultApp.xcodeproj">
+            BlueprintIdentifier = "AE338B36A1BF7DC4EEF6CC35"
+            BuildableName = "ContextMacOS.app"
+            BlueprintName = "ContextMacOS"
+            ReferencedContainer = "container:ContextMacOS.xcodeproj">
          </BuildableReference>
       </MacroExpansion>
       <Testables>
-         <TestableReference
-            skipped = "NO"
-            parallelizable = "NO">
-            <BuildableReference
-               BuildableIdentifier = "primary"
-               BlueprintIdentifier = "4C32022F90B0D912843796E7"
-               BuildableName = "VaultAppTests.xctest"
-               BlueprintName = "VaultAppTests"
-               ReferencedContainer = "container:VaultApp.xcodeproj">
-            </BuildableReference>
-         </TestableReference>
       </Testables>
-      <CommandLineArguments>
-      </CommandLineArguments>
    </TestAction>
    <LaunchAction
       buildConfiguration = "Debug"
@@ -82,12 +55,14 @@
          runnableDebuggingMode = "0">
          <BuildableReference
             BuildableIdentifier = "primary"
-            BlueprintIdentifier = "EDB5D8A51636F08361D4F2D1"
-            BuildableName = "VaultApp.app"
-            BlueprintName = "VaultApp"
-            ReferencedContainer = "container:VaultApp.xcodeproj">
+            BlueprintIdentifier = "AE338B36A1BF7DC4EEF6CC35"
+            BuildableName = "ContextMacOS.app"
+            BlueprintName = "ContextMacOS"
+            ReferencedContainer = "container:ContextMacOS.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
+      <CommandLineArguments>
+      </CommandLineArguments>
    </LaunchAction>
    <ProfileAction
       buildConfiguration = "Release"
@@ -99,10 +74,10 @@
          runnableDebuggingMode = "0">
          <BuildableReference
             BuildableIdentifier = "primary"
-            BlueprintIdentifier = "EDB5D8A51636F08361D4F2D1"
-            BuildableName = "VaultApp.app"
-            BlueprintName = "VaultApp"
-            ReferencedContainer = "container:VaultApp.xcodeproj">
+            BlueprintIdentifier = "AE338B36A1BF7DC4EEF6CC35"
+            BuildableName = "ContextMacOS.app"
+            BlueprintName = "ContextMacOS"
+            ReferencedContainer = "container:ContextMacOS.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
    </ProfileAction>

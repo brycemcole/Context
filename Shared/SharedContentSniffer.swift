@@ -2,6 +2,21 @@ import Foundation
 import UniformTypeIdentifiers
 
 enum SharedContentSniffer {
+    static func prepareInboxFile(at url: URL, declaredType: UTType, suggestedName: String) throws -> (data: Data?, type: UTType) {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let limit = 8 * 1024 * 1024
+        let data = try handle.read(upToCount: limit + 1) ?? Data()
+        guard data.count <= limit else {
+            let type = infer(data: Data(data.prefix(64_000)), declaredType: declaredType, suggestedName: suggestedName)
+            return (nil, type)
+        }
+        if let unwrapped = unwrapArchivedMedia(data) {
+            return (unwrapped.data, unwrapped.type)
+        }
+        return (data, infer(data: data, declaredType: declaredType, suggestedName: suggestedName))
+    }
+
     static func unwrapArchivedMedia(_ data: Data) -> (data: Data, type: UTType)? {
         guard data.starts(with: Data("bplist00".utf8)),
               let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),

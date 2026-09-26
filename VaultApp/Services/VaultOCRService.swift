@@ -11,7 +11,14 @@ enum VaultOCRService {
     static let maximumStoredCharacters = 500_000
 
     static func supports(_ type: UTType) -> Bool {
-        type.conforms(to: .image)
+        guard type.identifier != UTType.contextBitcoinWallet.identifier else { return false }
+        // Note bodies are already digital text copied into the entry's
+        // searchable text at save time; running OCR on them is pointless.
+        guard type.identifier != UTType.contextNote.identifier else { return false }
+        // Page archives carry their article text into the searchable index at
+        // capture time; the ZIP itself holds nothing OCR could read.
+        guard type.identifier != UTType.contextPage.identifier else { return false }
+        return type.conforms(to: .image)
             || type.conforms(to: .pdf)
             || type.conforms(to: .plainText)
             || type.conforms(to: .text)
@@ -57,9 +64,14 @@ enum VaultOCRService {
             if !embedded.isEmpty {
                 pageText = embedded
             } else {
-                let image = page.thumbnail(of: CGSize(width: 1800, height: 1800), for: .mediaBox)
-                guard let data = image.jpegData(compressionQuality: 0.88) else { continue }
-                pageText = await recognizeText(in: data)
+                // Each page render's bitmaps must be drained before the next
+                // page starts; only the CGImage survives the pool. Vision
+                // consumes it directly, so no JPEG round-trip is needed.
+                let cgImage: CGImage? = autoreleasepool {
+                    page.thumbnail(of: CGSize(width: 1800, height: 1800), for: .mediaBox).cgImage
+                }
+                guard let cgImage else { continue }
+                pageText = await recognizeText(in: cgImage)
             }
             guard let clean = normalized(pageText) else { continue }
             extracted.append(clean)
@@ -70,16 +82,30 @@ enum VaultOCRService {
 
     private static func recognizeText(in data: Data) async -> String {
         do {
-            var request = RecognizeTextRequest()
-            request.recognitionLevel = .accurate
-            request.automaticallyDetectsLanguage = true
-            request.usesLanguageCorrection = true
-            return try await request.perform(on: data)
+            return try await makeTextRequest().perform(on: data)
                 .map(\.transcript)
                 .joined(separator: "\n")
         } catch {
             return ""
         }
+    }
+
+    private static func recognizeText(in image: CGImage) async -> String {
+        do {
+            return try await makeTextRequest().perform(on: image)
+                .map(\.transcript)
+                .joined(separator: "\n")
+        } catch {
+            return ""
+        }
+    }
+
+    private static func makeTextRequest() -> RecognizeTextRequest {
+        var request = RecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.automaticallyDetectsLanguage = true
+        request.usesLanguageCorrection = true
+        return request
     }
 
     private static func boundedData(from url: URL) throws -> Data {

@@ -14,7 +14,8 @@ enum MangaImportPipeline {
         sourceFolderName: String,
         folderURL: URL,
         key: SymmetricKey,
-        startingManifest: VaultManifest
+        startingManifest: VaultManifest,
+        persistManifest: Bool = true
     ) -> MangaImportResult {
         let baselineEntryIDs = Set(startingManifest.entries.map(\.id))
         var working = startingManifest
@@ -78,12 +79,14 @@ enum MangaImportPipeline {
                     else { imported += 1 }
                 }
             } catch {
+                VaultPrivacyLog.failure("manga archive import failed: \(VaultPrivacyLog.fileToken(archiveURL.lastPathComponent))", error: error, category: "manga-import")
                 failures.append(archiveURL.lastPathComponent)
             }
         }
         do {
-            working = try VaultStore.saveManifest(working, folderURL: folderURL, key: key)
+            if persistManifest { working = try VaultStore.saveManifest(working, folderURL: folderURL, key: key) }
         } catch {
+            VaultPrivacyLog.failure("manga manifest save failed", error: error, category: "manga-import")
             let uncommitted = working.entries.filter { !baselineEntryIDs.contains($0.id) }
             VaultStore.discardUncommittedEntries(uncommitted, folderURL: folderURL)
             failures.append("Encrypted library index")

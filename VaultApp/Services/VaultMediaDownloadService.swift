@@ -21,14 +21,15 @@ enum VaultMediaDownloadService {
         from url: URL,
         headers: [String: String] = [:],
         maxAttempts: Int = 3,
-        allowsBackgroundTransfer: Bool = true
+        allowsBackgroundTransfer: Bool = true,
+        onProgress: (@Sendable (Double) -> Void)? = nil
     ) async -> VaultDownloadedFile? {
         guard maxAttempts > 0 else { return nil }
         var retryDelay: Duration?
 
         if allowsBackgroundTransfer,
            await expectedSizeExceedsBackgroundThreshold(url: url, headers: headers) {
-            if let file = await backgroundDownload(from: url, headers: headers) {
+            if let file = await backgroundDownload(from: url, headers: headers, onProgress: onProgress) {
                 return file
             }
             // Fall through to the foreground path if the background session
@@ -49,8 +50,14 @@ enum VaultMediaDownloadService {
                 var request = URLRequest(url: url)
                 request.timeoutInterval = 30
                 headers.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
-                let (temporaryURL, response) = try await URLSession.shared.download(for: request)
-                guard let http = response as? HTTPURLResponse else { return nil }
+                let result = await VaultBackgroundDownloader.foreground.download(request, onProgress: onProgress)
+                guard !Task.isCancelled else { return nil }
+                guard case .success(let completion) = result else {
+                    guard attempt + 1 < maxAttempts else { return nil }
+                    retryDelay = .seconds(Double(1 << attempt))
+                    continue
+                }
+                guard let http = completion.response else { return nil }
                 guard (200..<300).contains(http.statusCode) else {
                     guard attempt + 1 < maxAttempts else { return nil }
                     if http.statusCode == 429 {
@@ -62,30 +69,30 @@ enum VaultMediaDownloadService {
                     retryDelay = .seconds(Double(1 << attempt))
                     continue
                 }
-                if let mimeType = response.mimeType?.lowercased(),
+                if let mimeType = completion.response?.mimeType?.lowercased(),
                    mimeType.contains("text/html") || mimeType.contains("application/json") {
                     return nil
                 }
 
+                let temporaryURL = completion.fileURL
                 let size = Int64((try? temporaryURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
                 guard size > 0 else { continue }
 
-                let directory = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("ContextDownloads", isDirectory: true)
-                    .appendingPathComponent(UUID().uuidString, isDirectory: true)
-                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-
-                let responseExtension = response.suggestedFilename
+                let directory = temporaryURL.deletingLastPathComponent()
+                let responseExtension = completion.response?.suggestedFilename
                     .map { URL(fileURLWithPath: $0).pathExtension }
                     .flatMap { $0.isEmpty ? nil : $0 }
-                let mimeExtension = response.mimeType
+                let mimeExtension = completion.response?.mimeType
                     .flatMap { UTType(mimeType: $0) }?
                     .preferredFilenameExtension
                 let sourceExtension = url.pathExtension.isEmpty ? nil : url.pathExtension
                 let fileExtension = responseExtension ?? mimeExtension ?? sourceExtension ?? "mp4"
                 let destination = directory.appendingPathComponent("download.\(fileExtension)")
                 do {
-                    try FileManager.default.moveItem(at: temporaryURL, to: destination)
+                    if destination != temporaryURL {
+                        try? FileManager.default.removeItem(at: destination)
+                        try FileManager.default.moveItem(at: temporaryURL, to: destination)
+                    }
                     try FileManager.default.setAttributes(
                         [.protectionKey: FileProtectionType.complete],
                         ofItemAtPath: destination.path
@@ -95,9 +102,10 @@ enum VaultMediaDownloadService {
                     try? FileManager.default.removeItem(at: directory)
                     throw error
                 }
-            } catch is CancellationError {
-                return nil
             } catch {
+                if attempt + 1 >= maxAttempts {
+                    VaultPrivacyLog.failure("download failed after \(attempt + 1) attempts", error: error, category: "download")
+                }
                 guard attempt + 1 < maxAttempts else { return nil }
                 retryDelay = .seconds(Double(1 << attempt))
             }
@@ -125,11 +133,12 @@ enum VaultMediaDownloadService {
 
     private static func backgroundDownload(
         from url: URL,
-        headers: [String: String]
+        headers: [String: String],
+        onProgress: (@Sendable (Double) -> Void)?
     ) async -> VaultDownloadedFile? {
         var request = URLRequest(url: url)
         headers.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
-        let result = await VaultBackgroundDownloader.shared.download(request)
+        let result = await VaultBackgroundDownloader.shared.download(request, onProgress: onProgress)
         guard case .success(let completion) = result else { return nil }
 
         guard let http = completion.response, (200..<300).contains(http.statusCode) else {

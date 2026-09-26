@@ -62,9 +62,42 @@ enum MangaReaderLogic {
         return spread ? Array(first..<min(first + 2, pageCount)) : [first]
     }
 
-    static func prefetchPageIndexes(around page: Int, pageCount: Int) -> [Int] {
-        let forward = (1...16).map { page + $0 }
-        let backward = (1...4).map { page - $0 }
+    struct PrefetchBudget: Equatable {
+        let decodedAhead: Int
+        let decodedBehind: Int
+        let extractedAhead: Int
+        let retainedBehind: Int
+    }
+
+    static func prefetchBudget(maxPixelSize: Int, decodedCostLimit: Int, constrained: Bool) -> PrefetchBudget {
+        let pageBytes = max(1, Int(Double(maxPixelSize * maxPixelSize) * 2.64))
+        let capacity = decodedCostLimit / pageBytes
+        let behind = constrained ? 1 : 2
+        let ahead = min(constrained ? 3 : 16, max(2, (capacity - behind - 1) * 3 / 4))
+        return PrefetchBudget(
+            decodedAhead: ahead,
+            decodedBehind: behind,
+            extractedAhead: constrained ? 24 : 100,
+            retainedBehind: 20
+        )
+    }
+
+    static var isResourceConstrained: Bool {
+        let info = ProcessInfo.processInfo
+        return info.isLowPowerModeEnabled || info.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
+    }
+
+    static func prefetchPageIndexes(around page: Int, pageCount: Int, ahead: Int = 6, behind: Int = 1) -> [Int] {
+        pageIndexes(around: page, pageCount: pageCount, ahead: ahead, behind: behind)
+    }
+
+    static func extractedPrefetchPageIndexes(around page: Int, pageCount: Int, ahead: Int = 40, behind: Int = 4) -> [Int] {
+        pageIndexes(around: page, pageCount: pageCount, ahead: ahead, behind: behind)
+    }
+
+    private static func pageIndexes(around page: Int, pageCount: Int, ahead: Int, behind: Int) -> [Int] {
+        let forward = (0..<max(0, ahead)).map { page + $0 + 1 }
+        let backward = (0..<max(0, behind)).map { page - $0 - 1 }
         return (forward + backward).filter { $0 >= 0 && $0 < pageCount }
     }
 
@@ -113,18 +146,22 @@ struct ComicReaderView: View {
     @AppStorage("manga.appearance") private var appearanceRaw = MangaAppearance.black.rawValue
     @AppStorage("manga.keepAwake") private var keepAwake = true
     @AppStorage("manga.brightness") private var preferredBrightness = 0.65
+    @AppStorage("manga.autoHideControls") private var autoHideControls = true
+    @AppStorage(MangaReadingActivityController.enabledDefaultsKey) private var liveActivityEnabled = true
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var selectedID: String?
     @State private var controlsVisible = true
+    @State private var zoomRequest: MangaZoomRequest?
     @State private var controlsGeneration = 0
     @State private var showChapters = false
+    @State private var showQuickJump = false
     @State private var showSettings = false
-    @State private var isScrubbing = false
     @State private var sharePage: MangaSharePage?
     @State private var sessionStarted = Date()
     @State private var timedEntryID: UUID?
-    @State private var originalBrightness: CGFloat?
     @State private var readingStateSaveTask: Task<Void, Never>?
+    @State private var unsavedProgress: (entryID: UUID, page: Int)?
     @State private var prefetchTask: Task<Void, Never>?
     @State private var bufferAnchorEntryID: UUID?
     @State private var bufferAnchorPage = -100
@@ -136,6 +173,8 @@ struct ComicReaderView: View {
     private let spreadPositions: [MangaReaderPosition]
     private let reversedPagePositions: [MangaReaderPosition]
     private let reversedSpreadPositions: [MangaReaderPosition]
+    private let pageIndexByID: [String: Int]
+    private let spreadIndexByID: [String: Int]
 
     init(model: VaultViewModel, request: ReaderRequest) {
         self.model = model
@@ -162,6 +201,11 @@ struct ComicReaderView: View {
         spreadPositions = spreads
         reversedPagePositions = Array(pages.reversed())
         reversedSpreadPositions = Array(spreads.reversed())
+        // Position ids resolve through dictionaries: the linear scans they
+        // replaced ran per body evaluation and once per slider tick while
+        // scrubbing a series with tens of thousands of pages.
+        pageIndexByID = Dictionary(pages.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
+        spreadIndexByID = Dictionary(spreads.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
         let usesSpread = UserDefaults.standard.string(forKey: "manga.fit") == MangaFitMode.spread.rawValue
         let resumePages = MangaReaderLogic.resumePageGroup(savedPage: request.entry.lastPageIndex, pageCount: request.entry.pageCount ?? 0, spread: usesSpread)
         _selectedID = State(initialValue: "\(request.entry.id.uuidString)-pages-\(resumePages.map(String.init).joined(separator: "-"))")
@@ -170,7 +214,10 @@ struct ComicReaderView: View {
     private var direction: MangaReadingDirection { MangaReadingDirection(rawValue: directionRaw) ?? .leftToRight }
     private var mode: MangaReadingMode { MangaReadingMode(rawValue: modeRaw) ?? .paged }
     private var fit: MangaFitMode { MangaFitMode(rawValue: fitRaw) ?? .page }
-    private var appearance: MangaAppearance { MangaAppearance(rawValue: appearanceRaw) ?? .black }
+    private var appearance: MangaAppearance {
+        let chosen = MangaAppearance(rawValue: appearanceRaw) ?? .black
+        return chosen == .black && activeScreen?.traitCollection.userInterfaceStyle == .light ? .white : chosen
+    }
     private var activeScreen: UIScreen? {
         UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.screen }.first
     }
@@ -180,21 +227,28 @@ struct ComicReaderView: View {
         guard direction == .rightToLeft && mode == .paged else { return logicalPositions }
         return fit == .spread ? reversedSpreadPositions : reversedPagePositions
     }
-    private var current: MangaReaderPosition? { selectedID.flatMap { id in logicalPositions.first { $0.id == id } } }
-    private var currentEntry: VaultEntry? { current.flatMap { model.entry(withID: $0.entry.id) ?? $0.entry } }
-    private var logicalIndex: Int { selectedID.flatMap { id in logicalPositions.firstIndex { $0.id == id } } ?? 0 }
-    private var pagePixelSize: Int { VaultImageLoader.recommendedMangaPagePixelSize(for: activeScreen, vertical: mode == .vertical) }
-    private var librarySize: String {
-        ByteCountFormatter.string(fromByteCount: chapters.reduce(0) { $0 + $1.plainByteCount }, countStyle: .file)
+    private var currentIndexByID: [String: Int] { fit == .spread ? spreadIndexByID : pageIndexByID }
+    private var current: MangaReaderPosition? {
+        guard let id = selectedID, let index = currentIndexByID[id], logicalPositions.indices.contains(index) else { return nil }
+        return logicalPositions[index]
     }
+    private var currentEntry: VaultEntry? { current.flatMap { model.entry(withID: $0.entry.id) ?? $0.entry } }
+    private var logicalIndex: Int {
+        guard let id = selectedID else { return 0 }
+        return currentIndexByID[id] ?? 0
+    }
+    private var pagePixelSize: Int { VaultImageLoader.recommendedMangaPagePixelSize(for: activeScreen, vertical: mode == .vertical) }
+    private var bufferStatus: String { isBuffering ? "Preparing nearby pages…" : "\(bufferedPageCount)-page runway ready" }
 
     var body: some View {
         NavigationStack {
             ZStack {
                 appearance.color.ignoresSafeArea()
                 readerContent
+                    .environment(\.mangaZoomRequest, zoomRequest)
                     .contentShape(Rectangle())
-                    .onTapGesture { setControlsVisible(!controlsVisible) }
+                    .gesture(SpatialTapGesture(count: 2, coordinateSpace: .global).onEnded { zoomRequest = MangaZoomRequest(location: $0.location) }, including: mode == .vertical ? .subviews : .all)
+                    .onTapGesture { setControlsVisible(!autoHideControls || !controlsVisible) }
                 if controlsVisible { floatingChrome.transition(.opacity) }
             }
             .toolbarVisibility(.hidden, for: .navigationBar)
@@ -202,31 +256,43 @@ struct ComicReaderView: View {
         }
         .preferredColorScheme(appearance == .white ? .light : .dark)
         .sheet(isPresented: $showChapters) { MangaChapterNavigator(model: model, chapters: chapters, select: selectChapter) }
+        .sheet(isPresented: $showQuickJump) {
+            MangaQuickJumpSheet(
+                model: model,
+                chapters: chapters,
+                currentEntryID: current?.entry.id,
+                currentPage: current?.lastPage,
+                rightToLeft: direction == .rightToLeft,
+                select: selectChapter,
+                showAllChapters: { showQuickJump = false; showChapters = true }
+            )
+            .presentationDetents([.height(340), .large])
+            .presentationDragIndicator(.visible)
+        }
         .sheet(isPresented: $showSettings) { settingsSheet }
         .sheet(item: $sharePage) { MangaPageActivitySheet(url: $0.url) }
         .onChange(of: selectedID) { _, _ in positionChanged() }
+        .onChange(of: scenePhase) { _, phase in if phase != .active { saveUnsavedProgress() } }
+        .onChange(of: autoHideControls) { _, enabled in if enabled { scheduleAutoHide() } }
         .onChange(of: controlsGeneration) { _, generation in
             Task {
                 try? await Task.sleep(for: .seconds(3.5))
-                if controlsGeneration == generation, !isScrubbing { withAnimation(.easeOut(duration: 0.22)) { controlsVisible = false } }
+                if autoHideControls, controlsGeneration == generation { withAnimation(.easeOut(duration: 0.22)) { controlsVisible = false } }
             }
         }
         .onAppear {
             timedEntryID = current?.entry.id
             sessionStarted = Date()
-            originalBrightness = activeScreen?.brightness
-            activeScreen?.brightness = CGFloat(preferredBrightness)
             UIApplication.shared.isIdleTimerDisabled = keepAwake
             scheduleAutoHide()
             prefetchCurrentPosition()
+            publishLiveActivity()
         }
         .onDisappear {
             readingStateSaveTask?.cancel()
             prefetchTask?.cancel()
-            if let current, let page = current.lastPage {
-                Task { await model.saveReadingState(entryID: current.entry.id, page: page) }
-            }
-            if let originalBrightness { activeScreen?.brightness = originalBrightness }
+            saveUnsavedProgress()
+            MangaReadingActivityController.shared.end()
             UIApplication.shared.isIdleTimerDisabled = false
             recordElapsedReadingTime()
         }
@@ -274,13 +340,6 @@ struct ComicReaderView: View {
                 VStack(spacing: 2) {
                     Text(currentEntry?.bookSeries ?? request.entry.bookSeries ?? "Manga").font(.headline)
                     Text(currentEntry?.originalName ?? request.entry.originalName).font(.caption).foregroundStyle(.secondary)
-                    Text("\(chapters.count) chapter\(chapters.count == 1 ? "" : "s") • \(librarySize)")
-                        .font(.caption2).foregroundStyle(.secondary)
-                        .accessibilityIdentifier("MangaLibrarySummary")
-                    Text(isBuffering ? "Warming 20-page buffer…" : "\(bufferedPageCount)-page buffer ready")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .accessibilityIdentifier("MangaBufferStatus")
                 }
                 .shadow(color: appearance == .white ? .white : .black, radius: 8)
                 Spacer()
@@ -288,18 +347,6 @@ struct ComicReaderView: View {
             }
             .padding(.horizontal, 16).padding(.top, 8)
             Spacer()
-            if isScrubbing, let current, let page = current.lastPage {
-                MangaPageThumbnail(model: model, entry: current.entry, page: page).frame(width: 72, height: 96).glassEffect(.regular, in: .rect(cornerRadius: 12)).padding(.bottom, 8)
-            }
-            if logicalPositions.count > 1 {
-                Slider(value: scrubBinding, in: 0...Double(max(1, logicalPositions.count - 1)), step: 1) { editing in
-                    isScrubbing = editing
-                    setControlsVisible(true)
-                }
-                .padding(.horizontal, 18).padding(.vertical, 8)
-                .glassEffect(.regular, in: .capsule)
-                .padding(.horizontal, 16).padding(.bottom, 10)
-            }
             HStack(alignment: .bottom) {
                 GlassEffectContainer(spacing: 12) {
                     HStack(spacing: 12) {
@@ -312,12 +359,18 @@ struct ComicReaderView: View {
                     }
                 }
                 Spacer()
-                Text(progressText)
-                    .font(.caption.monospacedDigit())
-                    .padding(.horizontal, 13)
-                    .frame(height: 48)
-                    .glassEffect(.regular, in: .capsule)
-                    .accessibilityIdentifier("MangaChapterStatus")
+                Button { showQuickJump = true } label: {
+                    Text(progressText)
+                        .font(.caption.monospacedDigit())
+                        .lineLimit(1)
+                        .padding(.horizontal, 13)
+                        .frame(height: 48)
+                        .contentShape(Capsule())
+                        .glassEffect(.regular.interactive(), in: .capsule)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("MangaChapterStatus")
+                .accessibilityHint("Shows chapters and pages")
                 Spacer()
                 readerMenu
             }
@@ -334,6 +387,8 @@ struct ComicReaderView: View {
             Button { copyCurrentPage() } label: { Label("Copy Image", systemImage: "doc.on.doc") }
             Button { reportCurrentPage() } label: { Label(currentIsReported ? "Clear Page Report" : "Report Damaged Page", systemImage: "exclamationmark.triangle") }
             Button { showSettings = true } label: { Label("Reader Settings", systemImage: "textformat.size") }
+            Toggle(isOn: $autoHideControls) { Label("Auto-Hide Controls", systemImage: "eye.slash") }
+            Section { Label(bufferStatus, systemImage: "square.stack.3d.down.right").accessibilityIdentifier("MangaBufferStatus") }
         } label: { readerControlLabel("ellipsis") }
         .mangaReaderGlassControl()
         .accessibilityLabel("Reader Options")
@@ -359,6 +414,10 @@ struct ComicReaderView: View {
                         .onChange(of: preferredBrightness) { _, value in activeScreen?.brightness = CGFloat(value) }
                     Toggle("Keep Screen Awake", isOn: $keepAwake)
                         .onChange(of: keepAwake) { _, value in UIApplication.shared.isIdleTimerDisabled = value }
+                    Toggle("Live Activity", isOn: $liveActivityEnabled)
+                        .onChange(of: liveActivityEnabled) { _, value in
+                            if value { publishLiveActivity() } else { MangaReadingActivityController.shared.disable() }
+                        }
                 }
             }
             .navigationTitle("Reader Settings").navigationBarTitleDisplayMode(.inline)
@@ -371,67 +430,116 @@ struct ComicReaderView: View {
         if let page = current.lastPage { return "\(current.entry.originalName) • \(page + 1) of \(current.entry.pageCount ?? 0)" }
         return current.entry.originalName
     }
-    private var scrubBinding: Binding<Double> { Binding(get: { Double(logicalIndex) }, set: { selectedID = logicalPositions[min(max(0, Int($0.rounded())), logicalPositions.count - 1)].id }) }
     private var isCurrentBookmarked: Bool { guard let current, let page = current.lastPage else { return false }; return currentEntry?.bookmarkedPages?.contains(page) == true }
     private var currentIsReported: Bool { guard let current, let page = current.lastPage else { return false }; return currentEntry?.reportedPages?.contains(page) == true }
 
     private func setControlsVisible(_ visible: Bool) { withAnimation(.easeInOut(duration: 0.2)) { controlsVisible = visible }; if visible { scheduleAutoHide() } }
     private func scheduleAutoHide() { controlsGeneration += 1 }
     private func step(_ delta: Int) { let index = MangaReaderLogic.steppedIndex(current: logicalIndex, delta: delta, count: logicalPositions.count); withAnimation(.snappy) { selectedID = logicalPositions[index].id }; setControlsVisible(true) }
+    /// Resolves the position id that displays `page` of `entry` in the current
+    /// fit mode, using the same grouping the position arrays were built from.
+    private func positionID(for entry: VaultEntry, page: Int) -> String? {
+        let groups = MangaReaderLogic.pageGroups(pageCount: entry.pageCount ?? 0, spread: fit == .spread)
+        guard let group = groups.first(where: { $0.contains(page) }) else { return nil }
+        return "\(entry.id.uuidString)-pages-\(group.map(String.init).joined(separator: "-"))"
+    }
+
     private func continueFromCover(_ position: MangaReaderPosition) {
-        guard let chapterIndex = logicalPositions.firstIndex(of: position) else { return }
         let saved = position.entry.lastPageIndex ?? 0
-        selectedID = logicalPositions.dropFirst(chapterIndex + 1).first(where: { $0.entry.id == position.entry.id && $0.pages?.contains(saved) == true })?.id
-            ?? logicalPositions.dropFirst(chapterIndex + 1).first?.id
+        if let target = positionID(for: position.entry, page: saved) {
+            selectedID = target
+        } else if let index = currentIndexByID[position.id], logicalPositions.indices.contains(index + 1) {
+            selectedID = logicalPositions[index + 1].id
+        }
     }
     private func selectChapter(_ entry: VaultEntry, page: Int?) {
         let target = page ?? entry.lastPageIndex ?? 0
-        selectedID = logicalPositions.first(where: { $0.entry.id == entry.id && $0.pages?.contains(target) == true })?.id
-        showChapters = false; setControlsVisible(true)
+        selectedID = positionID(for: entry, page: target)
+        showChapters = false; showQuickJump = false; setControlsVisible(true)
     }
     private func positionChanged() {
         guard let current, let page = current.lastPage else { return }
         if timedEntryID != current.entry.id {
+            saveUnsavedProgress()
             recordElapsedReadingTime()
             timedEntryID = current.entry.id
             sessionStarted = Date()
         }
+        // Publishing the manifest invalidates the reader and every library
+        // observer, so progress is held here and saved on chapter change,
+        // backgrounding, or close rather than on every page turn.
+        unsavedProgress = (current.entry.id, page)
         readingStateSaveTask?.cancel()
         readingStateSaveTask = Task {
-            // Updating the published manifest while a fling is still active can
-            // invalidate the entire reader. Save once scrolling has settled.
             try? await Task.sleep(for: .milliseconds(1_250))
             guard !Task.isCancelled else { return }
-            await model.saveReadingState(entryID: current.entry.id, page: page)
+            publishLiveActivity()
         }
         prefetchCurrentPosition()
         scheduleAutoHide()
     }
+    private func saveUnsavedProgress() {
+        guard let progress = unsavedProgress else { return }
+        unsavedProgress = nil
+        Task { await model.saveReadingState(entryID: progress.entryID, page: progress.page) }
+    }
     private func prefetchCurrentPosition() {
         guard let current, let page = current.lastPage else { return }
-        // A 20-page burst spans 16 pages ahead and four behind. Refill after the
-        // reader advances eight pages instead of canceling/restarting on every
-        // scroll target change.
+        let maxPixelSize = pagePixelSize
+        let budget = MangaReaderLogic.prefetchBudget(
+            maxPixelSize: maxPixelSize,
+            decodedCostLimit: VaultImageLoader.mangaDecodedCostLimit,
+            constrained: MangaReaderLogic.isResourceConstrained
+        )
         if bufferAnchorEntryID == current.entry.id,
-           abs(page - bufferAnchorPage) < 8 {
+           page >= bufferAnchorPage - budget.decodedBehind,
+           page - bufferAnchorPage < max(2, budget.decodedAhead / 2) {
             return
         }
-        let maxPixelSize = pagePixelSize
+        let nextChapter = chapters.drop(while: { $0.id != current.entry.id }).dropFirst().first
+        let shouldStageNextChapter = page >= max(0, (current.entry.pageCount ?? 0) - 10)
         prefetchTask?.cancel()
         bufferAnchorEntryID = current.entry.id
         bufferAnchorPage = page
         bufferedPageCount = 0
         isBuffering = true
         prefetchTask = Task(priority: .utility) {
-            let ready = await model.prefetchComicPages(for: current.entry, around: page, maxPixelSize: maxPixelSize)
+            model.trimComicPages(for: current.entry, before: page - budget.retainedBehind)
+            let ready = await model.prefetchComicPages(
+                for: current.entry,
+                around: page,
+                maxPixelSize: maxPixelSize,
+                ahead: budget.decodedAhead,
+                behind: budget.decodedBehind
+            )
             guard !Task.isCancelled,
                   bufferAnchorEntryID == current.entry.id,
                   bufferAnchorPage == page else { return }
             bufferedPageCount = ready
             isBuffering = false
+            await model.prefetchComicPageFiles(for: current.entry, around: page, ahead: budget.extractedAhead)
+            guard !Task.isCancelled else { return }
+            if shouldStageNextChapter, let nextChapter {
+                await model.prefetchComicPageFiles(for: nextChapter, around: -1)
+            }
         }
     }
     private func closeReader() { dismiss() }
+    private func publishLiveActivity() {
+        guard liveActivityEnabled, let current, let page = current.lastPage else { return }
+        let entry = current.entry
+        let series = entry.bookSeries ?? request.entry.bookSeries ?? "Manga"
+        let state = MangaReadingActivityAttributes.ContentState(
+            entryID: entry.id,
+            chapterTitle: entry.bookChapter.map { "Chapter \($0.formatted())" } ?? entry.bookTitle ?? entry.originalName,
+            page: page,
+            pageCount: entry.pageCount ?? 0
+        )
+        Task {
+            let pageURL = await model.comicPageURL(for: entry, pageIndex: page)
+            await MangaReadingActivityController.shared.show(series: series, state: state, pageURL: pageURL)
+        }
+    }
     private func recordElapsedReadingTime() {
         guard let entryID = timedEntryID else { return }
         let seconds = Date().timeIntervalSince(sessionStarted)
@@ -450,9 +558,19 @@ struct ComicReaderView: View {
             let status = await withCheckedContinuation { continuation in PHPhotoLibrary.requestAuthorization(for: .addOnly) { continuation.resume(returning: $0) } }
             guard status == .authorized || status == .limited else { model.statusMessage = "Photos access was not granted."; return }
             do {
-                try await PHPhotoLibrary.shared().performChanges { PHAssetChangeRequest.creationRequestForAsset(from: image) }
+                try await Self.addToPhotoLibrary(image)
                 model.statusMessage = "Page saved to Photos."
             } catch { model.errorMessage = error.localizedDescription }
+        }
+    }
+
+    /// Photos runs the change block on its own transaction queue. Written
+    /// inline in this `@MainActor` view the block would inherit main-actor
+    /// isolation, and Swift 6 traps the moment Photos calls it off the main
+    /// queue. Building it from a nonisolated context keeps it unisolated.
+    private nonisolated static func addToPhotoLibrary(_ image: UIImage) async throws {
+        try await PHPhotoLibrary.shared().performChanges {
+            PHAssetChangeRequest.creationRequestForAsset(from: image)
         }
     }
 }
@@ -487,16 +605,17 @@ private struct MangaNativePage: View {
     @State private var image: UIImage?
     @State private var pageAspectRatio: CGFloat = 0.70
     var body: some View {
+        let shown = image ?? cachedImage
         Group {
             if vertical {
-                ZStack { pageContent }
+                ZStack { pageContent(shown) }
                     .frame(maxWidth: .infinity)
-                    .aspectRatio(pageAspectRatio, contentMode: .fit)
+                    .aspectRatio(shown.map { $0.size.width / max(1, $0.size.height) } ?? pageAspectRatio, contentMode: .fit)
             } else {
-                pageContent.frame(maxWidth: .infinity, maxHeight: .infinity)
+                pageContent(shown).frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .task(id: "\(entry.id)-\(page)-\(loadPriority.rawValue)", priority: loadPriority.taskPriority) {
+        .task(id: "\(entry.id)-\(page)", priority: loadPriority.taskPriority) {
             guard let url = await model.comicPageURL(for: entry, pageIndex: page, priority: loadPriority) else { return }
             guard !Task.isCancelled else { return }
             guard let loaded = await VaultImageLoader.mangaPageImage(at: url, maxPixelSize: maxPixelSize, priority: loadPriority.taskPriority),
@@ -512,7 +631,12 @@ private struct MangaNativePage: View {
         .onDisappear { image = nil }
     }
 
-    @ViewBuilder private var pageContent: some View {
+    private var cachedImage: UIImage? {
+        model.cachedComicPageURL(for: entry, pageIndex: page)
+            .flatMap { VaultImageLoader.cachedMangaPageImage(at: $0, maxPixelSize: maxPixelSize) }
+    }
+
+    @ViewBuilder private func pageContent(_ image: UIImage?) -> some View {
         if let image {
             if vertical { Image(uiImage: image).resizable().scaledToFit() }
             else { MangaZoomImage(image: image, fit: fit) }
@@ -554,10 +678,157 @@ private struct MangaPageThumbnail: View {
     @State private var image: UIImage?
     var body: some View {
         Group { if let image { Image(uiImage: image).resizable().scaledToFit() } else { ProgressView() } }
-            .task {
-                guard let url = await model.comicPageURL(for: entry, pageIndex: page) else { return }
-                image = await VaultImageLoader.mangaPageImage(at: url, maxPixelSize: 512)
+            .task(id: "\(entry.id)-\(page)") {
+                try? await Task.sleep(for: .milliseconds(60))
+                guard !Task.isCancelled,
+                      let url = await model.comicPageURL(for: entry, pageIndex: page, priority: .visible),
+                      !Task.isCancelled,
+                      let loaded = await VaultImageLoader.mangaPageImage(at: url, maxPixelSize: 512, priority: .userInitiated),
+                      !Task.isCancelled else { return }
+                image = loaded
             }
+    }
+}
+
+private struct MangaQuickJumpSheet: View {
+    @ObservedObject var model: VaultViewModel
+    let chapters: [VaultEntry]
+    let currentEntryID: UUID?
+    let currentPage: Int?
+    let rightToLeft: Bool
+    let select: (VaultEntry, Int?) -> Void
+    let showAllChapters: () -> Void
+    @State private var browsedID: UUID?
+
+    private var browsed: VaultEntry? {
+        let id = browsedID ?? currentEntryID
+        return chapters.first { $0.id == id }
+    }
+    private var browsedIndex: Int? { browsed.flatMap { entry in chapters.firstIndex { $0.id == entry.id } } }
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 16) {
+                chapterStrip
+                pageStrip
+                Spacer(minLength: 0)
+            }
+            .padding(.top, 8)
+            .navigationTitle(browsed.map(chapterTitle) ?? "Chapters")
+            .navigationSubtitle(subtitle)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItemGroup(placement: .topBarLeading) {
+                    Button { moveChapter(-1) } label: { Label("Previous Chapter", systemImage: "chevron.left") }
+                        .disabled((browsedIndex ?? 0) == 0)
+                    Button { moveChapter(1) } label: { Label("Next Chapter", systemImage: "chevron.right") }
+                        .disabled((browsedIndex ?? chapters.count) + 1 >= chapters.count)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { showAllChapters() } label: { Label("All Chapters", systemImage: "list.bullet") }
+                }
+            }
+        }
+        .sensoryFeedback(.selection, trigger: browsedID)
+    }
+
+    private var subtitle: String {
+        guard let browsed else { return "" }
+        let total = browsed.pageCount ?? 0
+        if browsed.id == currentEntryID, let currentPage { return "Page \(currentPage + 1) of \(total)" }
+        let read = browsed.lastPageIndex.map { $0 + 1 } ?? 0
+        return read > 0 ? "\(read) of \(total) read" : "\(total) pages"
+    }
+
+    private var chapterStrip: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal) {
+                LazyHStack(spacing: 8) {
+                    ForEach(chapters) { chapter in
+                        let isBrowsed = chapter.id == browsed?.id
+                        Button { withAnimation(.snappy) { browsedID = chapter.id } } label: {
+                            HStack(spacing: 5) {
+                                if chapter.id == currentEntryID { Image(systemName: "book.fill").font(.caption2) }
+                                Text(chapterChipTitle(chapter)).font(.subheadline.weight(.medium).monospacedDigit())
+                            }
+                            .padding(.horizontal, 14).frame(height: 36)
+                            .foregroundStyle(isBrowsed ? Color.white : Color.primary)
+                            .background(isBrowsed ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.fill.tertiary), in: .capsule)
+                            .overlay(alignment: .bottom) {
+                                if isRead(chapter), !isBrowsed { Capsule().fill(.green).frame(width: 14, height: 3).offset(y: -3) }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .id(chapter.id)
+                    }
+                }
+                .scrollTargetLayout()
+                .padding(.horizontal, 16)
+            }
+            .scrollIndicators(.hidden)
+            .frame(height: 40)
+            .onAppear { if let currentEntryID { proxy.scrollTo(currentEntryID, anchor: .center) } }
+            .onChange(of: browsedID) { _, id in if let id { withAnimation(.snappy) { proxy.scrollTo(id, anchor: .center) } } }
+        }
+    }
+
+    @ViewBuilder private var pageStrip: some View {
+        if let browsed {
+            let pageCount = browsed.pageCount ?? 0
+            let highlighted = browsed.id == currentEntryID ? currentPage : browsed.lastPageIndex
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal) {
+                    LazyHStack(spacing: 10) {
+                        ForEach(0..<pageCount, id: \.self) { page in
+                            Button { select(browsed, page) } label: {
+                                VStack(spacing: 6) {
+                                    MangaPageThumbnail(model: model, entry: browsed, page: page)
+                                        .frame(width: 96, height: 138)
+                                        .background(.fill.quaternary)
+                                        .clipShape(.rect(cornerRadius: 10))
+                                        .overlay {
+                                            RoundedRectangle(cornerRadius: 10)
+                                                .strokeBorder(page == highlighted ? Color.accentColor : .clear, lineWidth: 3)
+                                        }
+                                    Text("\(page + 1)")
+                                        .font(.caption.monospacedDigit().weight(page == highlighted ? .bold : .regular))
+                                        .foregroundStyle(page == highlighted ? Color.accentColor : .secondary)
+                                }
+                                .environment(\.layoutDirection, .leftToRight)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Page \(page + 1)")
+                            .id(page)
+                        }
+                    }
+                    .scrollTargetLayout()
+                    .padding(.horizontal, 16)
+                }
+                .scrollIndicators(.hidden)
+                .scrollTargetBehavior(.viewAligned)
+                .environment(\.layoutDirection, rightToLeft ? .rightToLeft : .leftToRight)
+                .frame(height: 170)
+                .onAppear { if let highlighted { proxy.scrollTo(highlighted, anchor: .center) } }
+                .onChange(of: browsed.id) { _, _ in proxy.scrollTo(highlighted ?? 0, anchor: .center) }
+            }
+        }
+    }
+
+    private func moveChapter(_ delta: Int) {
+        guard let index = browsedIndex, chapters.indices.contains(index + delta) else { return }
+        withAnimation(.snappy) { browsedID = chapters[index + delta].id }
+    }
+    private func isRead(_ chapter: VaultEntry) -> Bool {
+        guard let last = chapter.lastPageIndex, let total = chapter.pageCount, total > 0 else { return false }
+        return last + 1 >= total
+    }
+    private func chapterChipTitle(_ chapter: VaultEntry) -> String {
+        if let number = chapter.bookChapter { return "Ch. \(number.formatted())" }
+        if let volume = chapter.bookVolume { return "Vol. \(volume.formatted())" }
+        return chapter.bookTitle ?? chapter.originalName
+    }
+    private func chapterTitle(_ chapter: VaultEntry) -> String {
+        chapter.bookChapter.map { "Chapter \($0.formatted())" } ?? chapter.bookTitle ?? chapter.originalName
     }
 }
 
@@ -693,6 +964,7 @@ private extension View {
         buttonStyle(.plain)
             .frame(width: 48, height: 48)
             .contentShape(Circle())
+            .vaultPressFeedback()
     }
 }
 
@@ -703,11 +975,22 @@ private struct MangaChapterCoverThumbnail: View {
     var body: some View { Group { if let image { Image(uiImage: image).resizable().scaledToFill() } else { Color.secondary.opacity(0.2) } }.task { guard let url = await model.thumbnailURL(for: entry) else { return }; image = UIImage(contentsOfFile: url.path) } }
 }
 
+private struct MangaZoomRequest: Equatable {
+    let id = UUID()
+    let location: CGPoint
+}
+
+extension EnvironmentValues {
+    @Entry fileprivate var mangaZoomRequest: MangaZoomRequest?
+}
+
 private struct MangaZoomImage: UIViewRepresentable {
     let image: UIImage
     let fit: MangaFitMode
+    @Environment(\.mangaZoomRequest) private var zoomRequest
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeUIView(context: Context) -> UIScrollView {
+        context.coordinator.handledZoomRequestID = zoomRequest?.id
         let scroll = UIScrollView(); scroll.delegate = context.coordinator; scroll.minimumZoomScale = 1; scroll.maximumZoomScale = 6; scroll.bouncesZoom = true
         // At 1x the outer paging scroll view must own horizontal pans. The page
         // only starts panning after a pinch zoom, avoiding nested-scroll gesture
@@ -724,9 +1007,25 @@ private struct MangaZoomImage: UIViewRepresentable {
             context.coordinator.imageView.image = image
         }
         context.coordinator.imageView.contentMode = fit == .width ? .scaleAspectFill : (fit == .original ? .center : .scaleAspectFit)
+        if let zoomRequest, zoomRequest.id != context.coordinator.handledZoomRequestID {
+            context.coordinator.handledZoomRequestID = zoomRequest.id
+            context.coordinator.toggleZoom(in: scroll, at: zoomRequest.location)
+        }
     }
     final class Coordinator: NSObject, UIScrollViewDelegate {
         let imageView = UIImageView()
+        var handledZoomRequestID: UUID?
+        func toggleZoom(in scroll: UIScrollView, at windowLocation: CGPoint) {
+            guard scroll.window != nil, scroll.bounds.contains(scroll.convert(windowLocation, from: nil)) else { return }
+            if scroll.zoomScale > scroll.minimumZoomScale + 0.01 {
+                scroll.setZoomScale(scroll.minimumZoomScale, animated: true)
+                return
+            }
+            let point = imageView.convert(windowLocation, from: nil)
+            let scale = min(scroll.maximumZoomScale, 2.5)
+            let size = CGSize(width: scroll.bounds.width / scale, height: scroll.bounds.height / scale)
+            scroll.zoom(to: CGRect(x: point.x - size.width / 2, y: point.y - size.height / 2, width: size.width, height: size.height), animated: true)
+        }
         func viewForZooming(in scrollView: UIScrollView) -> UIView? { imageView }
         func scrollViewDidZoom(_ scrollView: UIScrollView) {
             scrollView.panGestureRecognizer.isEnabled = scrollView.zoomScale > scrollView.minimumZoomScale + 0.01

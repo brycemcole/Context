@@ -12,6 +12,9 @@ enum VaultLinkHealthService {
     static let recheckInterval: TimeInterval = 14 * 24 * 60 * 60
     /// Upper bound per activation so this never becomes a crawl.
     static let batchLimit = 12
+    /// Batch checks run concurrently with a small cap: one slow host must not
+    /// serialize a 20-second timeout onto every link behind it.
+    static let checkConcurrency = 3
 
     struct Result: Sendable {
         let entryID: UUID

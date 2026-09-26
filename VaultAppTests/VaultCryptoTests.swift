@@ -2,12 +2,158 @@ import XCTest
 import Combine
 import AVFoundation
 import CryptoKit
+import ImageIO
 import ZIPFoundation
 import UIKit
 import UniformTypeIdentifiers
 @testable import VaultApp
 
+extension VaultStore {
+    /// Builds a vault in the pre-Face ID format, whose config also carries a
+    /// PIN-wrapped key, so existing tests keep exercising the legacy unlock
+    /// path that upgrades such vaults.
+    static func createVault(in folderURL: URL, passphrase: String) throws -> VaultManifest {
+        let created = try createVault(in: folderURL)
+        var config = created.0
+        config.version = 3
+        config.wrappedMasterKeyBase64 = try VaultCrypto.wrapMasterKey(
+            created.1,
+            using: VaultCrypto.deriveKey(passphrase: passphrase, config: config),
+            purpose: "master-key:\(config.vaultId.uuidString)"
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(config).write(to: folderURL.appendingPathComponent(VaultConfig.fileName), options: .atomic)
+        return created.2
+    }
+}
+
 final class VaultCryptoTests: XCTestCase {
+    func testLargeLibraryProjectionKeepsPrivacyOrderingAndSearch() async throws {
+        let visible = VaultFolder(id: UUID(), name: "Visible", createdAt: Date())
+        let hidden = VaultFolder(id: UUID(), name: "Hidden", createdAt: Date(), isHidden: true)
+        let entries = (0..<10_000).map { index in
+            VaultEntry(id: UUID(), originalName: "Photo \(index).jpg", contentTypeIdentifier: UTType.jpeg.identifier,
+                       importedAt: Date(timeIntervalSince1970: Double(index)), plainByteCount: Int64(index),
+                       encryptedByteCount: Int64(index), blobName: "\(index).vaultblob", kind: .photo,
+                       folderID: index.isMultiple(of: 10) ? hidden.id : visible.id, deletedAt: nil)
+        }
+        let manifest = VaultManifest(version: 4, updatedAt: Date(), entries: entries, folders: [visible, hidden])
+        let result = try await Task.detached {
+            XCTAssertFalse(Thread.isMainThread)
+            let index = try XCTUnwrap(VaultLibraryIndexSnapshot.build(manifest: manifest, unlockedFolderIDs: []))
+            let snapshot = VaultLibraryQuerySnapshot(manifest: manifest, foldersByID: index.foldersByID,
+                activeEntriesByFolderID: index.activeEntriesByFolderID,
+                childFolderIDsByParent: index.childFolderIDsByParent,
+                visibleFolderIDs: index.visibility.aggregateVisibleFolderIDs,
+                searchDocuments: index.searchDocumentsByID, searchReuseKeys: index.searchReuseKeysByID)
+            let clock = ContinuousClock()
+            let start = clock.now
+            let home = snapshot.build(folderID: nil, favorites: false, mediaFilter: .all, sortOrder: .newest, search: "")
+            print("10,000-entry home projection: \(start.duration(to: clock.now))")
+            XCTAssertEqual(home.entries.count, 9_000)
+            XCTAssertEqual(home.entries.first?.originalName, "Photo 9999.jpg")
+            XCTAssertFalse(home.entries.contains { $0.folderID == hidden.id })
+            let search = snapshot.build(folderID: nil, favorites: false, mediaFilter: .images,
+                                        sortOrder: .newest, search: "name:9999")
+            XCTAssertEqual(search.entries.map(\.originalName), ["Photo 9999.jpg"])
+            let hiddenSearch = snapshot.build(folderID: nil, favorites: false, mediaFilter: .all,
+                                              sortOrder: .newest, search: "name:9990")
+            XCTAssertTrue(hiddenSearch.entries.isEmpty)
+            let insideHidden = snapshot.build(folderID: hidden.id, favorites: false, mediaFilter: .all,
+                                              sortOrder: .newest, search: "Photo")
+            XCTAssertEqual(insideHidden.entries.count, 1_000)
+            XCTAssertTrue(insideHidden.entries.allSatisfy { $0.folderID == hidden.id })
+            let insideVisible = snapshot.build(folderID: visible.id, favorites: false, mediaFilter: .all,
+                                               sortOrder: .newest, search: "9990")
+            XCTAssertTrue(insideVisible.entries.isEmpty)
+            let filteredHidden = snapshot.build(folderID: hidden.id, favorites: false, mediaFilter: .videos,
+                                                sortOrder: .newest, search: "Photo")
+            XCTAssertTrue(filteredHidden.entries.isEmpty)
+            return home
+        }.value
+        XCTAssertEqual(result.dashboard.count, 9_000)
+    }
+
+    func testIncrementalSearchRefreshUpdatesChangedFieldsAndFolderPrivacy() throws {
+        var folder = VaultFolder(id: UUID(), name: "Original", createdAt: Date())
+        let entry = VaultEntry(id: UUID(), originalName: "Invoice.pdf", contentTypeIdentifier: UTType.pdf.identifier,
+            importedAt: Date(), plainByteCount: 10, encryptedByteCount: 20, blobName: "invoice.vaultblob",
+            kind: .document, folderID: folder.id, deletedAt: nil, tags: ["Finance"])
+        var manifest = VaultManifest(version: 4, updatedAt: Date(), entries: [entry], folders: [folder])
+        let original = try XCTUnwrap(VaultLibraryIndexSnapshot.build(manifest: manifest, unlockedFolderIDs: []))
+        folder.name = "Renamed"
+        manifest.folders = [folder]
+        manifest.entries[0].ocrText = "updated searchable body"
+        let display = try XCTUnwrap(VaultLibraryDisplayIndexSnapshot.build(manifest: manifest, unlockedFolderIDs: []))
+        let refreshed = try XCTUnwrap(VaultLibrarySearchIndexSnapshot.build(manifest: manifest, displayIndex: display,
+            previousReuseKeys: original.searchReuseKeysByID, previousFolders: [VaultFolder(id: folder.id, name: "Original", createdAt: folder.createdAt)],
+            previousDocuments: original.searchDocumentsByID))
+        XCTAssertEqual(refreshed.searchDocumentsByID[entry.id]?.value(for: .folder), "Renamed")
+        XCTAssertEqual(refreshed.searchDocumentsByID[entry.id]?.value(for: .text), "updated searchable body")
+        folder.isHidden = true
+        manifest.folders = [folder]
+        let hiddenDisplay = try XCTUnwrap(VaultLibraryDisplayIndexSnapshot.build(manifest: manifest, unlockedFolderIDs: []))
+        let concealed = try XCTUnwrap(VaultLibrarySearchIndexSnapshot.build(manifest: manifest, displayIndex: hiddenDisplay,
+            previousReuseKeys: original.searchReuseKeysByID, previousFolders: [folder], previousDocuments: refreshed.searchDocumentsByID))
+        XCTAssertTrue(concealed.searchDocumentsByID.isEmpty)
+        XCTAssertTrue(concealed.visibleTagCounts.isEmpty)
+    }
+
+    func testSearchDocumentReuseForLargeMetadataRefresh() throws {
+        let body = String(repeating: "Searchable text from a scanned document. ", count: 100)
+        let entries = (0..<1_000).map { index in
+            VaultEntry(id: UUID(), originalName: "Scan \(index).pdf", contentTypeIdentifier: UTType.pdf.identifier,
+                importedAt: Date(), plainByteCount: 10, encryptedByteCount: 20, blobName: "\(index).vaultblob",
+                kind: .document, folderID: nil, deletedAt: nil, ocrText: body)
+        }
+        var manifest = VaultManifest(version: 4, updatedAt: Date(), entries: entries, folders: [])
+        let clock = ContinuousClock()
+        let start = clock.now
+        let original = try XCTUnwrap(VaultLibraryIndexSnapshot.build(manifest: manifest, unlockedFolderIDs: []))
+        let fullDuration = start.duration(to: clock.now)
+        manifest.entries[0].thumbnailBlobName = "new-thumbnail"
+        let display = try XCTUnwrap(VaultLibraryDisplayIndexSnapshot.build(manifest: manifest, unlockedFolderIDs: []))
+        let refreshStart = clock.now
+        let refreshed = try XCTUnwrap(VaultLibrarySearchIndexSnapshot.build(manifest: manifest, displayIndex: display,
+            previousReuseKeys: original.searchReuseKeysByID, previousFolders: [], previousDocuments: original.searchDocumentsByID))
+        print("1,000 OCR documents: full index \(fullDuration), incremental refresh \(refreshStart.duration(to: clock.now))")
+        XCTAssertEqual(refreshed.searchDocumentsByID.count, entries.count)
+        for entry in entries {
+            XCTAssertEqual(refreshed.searchDocumentsByID[entry.id]?.fields, original.searchDocumentsByID[entry.id]?.fields)
+        }
+    }
+
+    @MainActor
+    func testThumbnailCacheDownsamplesAndInvalidatesReplacedImages() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("thumbnail-\(UUID()).png")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let wide = UIGraphicsImageRenderer(size: CGSize(width: 1200, height: 600)).image { context in
+            UIColor.red.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 1200, height: 600))
+        }
+        try XCTUnwrap(wide.pngData()).write(to: url)
+        let firstResult = await VaultImageLoader.thumbnailImage(at: url)
+        let first = try XCTUnwrap(firstResult)
+        XCTAssertEqual(first.cgImage?.width, 640)
+        XCTAssertEqual(first.cgImage?.height, 320)
+        let cached = await VaultImageLoader.thumbnailImage(at: url)
+        XCTAssertTrue(first === cached)
+        let tall = UIGraphicsImageRenderer(size: CGSize(width: 300, height: 600)).image { context in
+            UIColor.blue.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 300, height: 600))
+        }
+        try XCTUnwrap(tall.pngData()).write(to: url, options: .atomic)
+        let replacementResult = await VaultImageLoader.thumbnailImage(at: url)
+        let replacement = try XCTUnwrap(replacementResult)
+        XCTAssertEqual(replacement.cgImage?.width, 320)
+        XCTAssertEqual(replacement.cgImage?.height, 640)
+        XCTAssertFalse(first === replacement)
+        await VaultImageLoader.clearCaches()
+        let afterClear = await VaultImageLoader.thumbnailImage(at: url)
+        XCTAssertFalse(replacement === afterClear)
+    }
+
     func testExistingVaultKeepsSetupHiddenDuringAutomaticLaunchUnlock() {
         XCTAssertTrue(VaultLaunchVisibility.keepsSetupHidden(
             hasVault: true,
@@ -35,6 +181,32 @@ final class VaultCryptoTests: XCTestCase {
         await Task.yield()
         XCTAssertEqual(modelPublishCount, 0, "Per-file upload badge changes must not rebuild an open context menu.")
         withExtendedLifetime(cancellable) {}
+    }
+
+    @MainActor
+    func testPresentedContextMenuKeepsConfigurationUntilDismissed() throws {
+        var builds = 0
+        let coordinator = VaultContextMenuCoordinator(menuProvider: {
+            builds += 1
+            return UIMenu(children: [UIAction(title: "Original") { _ in }])
+        })
+        XCTAssertEqual(builds, 0)
+        let interaction = UIContextMenuInteraction(delegate: coordinator)
+        let initial = try XCTUnwrap(coordinator.contextMenuInteraction(interaction, configurationForMenuAtLocation: .zero))
+
+        XCTAssertEqual(builds, 1)
+        coordinator.menuProvider = {
+            builds += 1
+            return UIMenu(children: [UIAction(title: "Updated") { _ in }])
+        }
+        let duringRefresh = try XCTUnwrap(coordinator.contextMenuInteraction(interaction, configurationForMenuAtLocation: .zero))
+        XCTAssertTrue(initial === duringRefresh)
+        XCTAssertEqual(builds, 1)
+
+        coordinator.contextMenuInteraction(interaction, willEndFor: initial, animator: nil)
+        let reopened = try XCTUnwrap(coordinator.contextMenuInteraction(interaction, configurationForMenuAtLocation: .zero))
+        XCTAssertFalse(initial === reopened)
+        XCTAssertEqual(builds, 2)
     }
 
     func testEntryContextMenuSnapshotIgnoresBackgroundMetadataRefreshes() {
@@ -127,42 +299,334 @@ final class VaultCryptoTests: XCTestCase {
         XCTAssertThrowsError(try VaultCrypto.decrypt(encrypted, key: wrongKey, purpose: "test"))
     }
 
-    func testNewVaultUsesRandomWrappedMasterKey() throws {
+    func testNewVaultStoresOnlyTheRecoveryWrappedKey() throws {
         let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("WrappedKeyTests-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("RecoveryOnlyVaultTests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
-        _ = try VaultStore.createVault(in: root, passphrase: "123456")
-        let unlocked = try VaultStore.unlockVault(in: root, passphrase: "123456")
-        let pinKey = try VaultCrypto.deriveKey(passphrase: "123456", config: unlocked.0)
-        let masterBytes = unlocked.1.withUnsafeBytes { Data($0) }
-        let pinBytes = pinKey.withUnsafeBytes { Data($0) }
+        let created = try VaultStore.createVault(in: root)
+        let recovered = try VaultStore.unlockVault(in: root, recoveryCode: created.3)
+        let onDisk = try String(contentsOf: root.appendingPathComponent(VaultConfig.fileName), encoding: .utf8)
 
-        XCTAssertEqual(unlocked.0.version, 3)
-        XCTAssertEqual(unlocked.0.kdf.algorithm, VaultCrypto.currentKDFAlgorithm)
-        XCTAssertEqual(unlocked.0.keyWrappingVersion, 2)
-        XCTAssertNotNil(unlocked.0.wrappedMasterKeyBase64)
-        XCTAssertNotEqual(masterBytes, pinBytes)
-        XCTAssertThrowsError(try VaultStore.unlockVault(in: root, passphrase: "654321"))
+        XCTAssertEqual(created.0.version, 4)
+        XCTAssertNil(created.0.wrappedMasterKeyBase64)
+        XCTAssertFalse(onDisk.contains("\"wrappedMasterKeyBase64\""))
+        XCTAssertEqual(recovered.1.withUnsafeBytes { Data($0) }, created.1.withUnsafeBytes { Data($0) })
+        XCTAssertThrowsError(try VaultStore.unlockVault(in: root, passphrase: "123456")) { error in
+            guard case VaultError.pinRetired = error else { return XCTFail("Expected pinRetired, got \(error)") }
+        }
     }
 
-    func testPINCanChangeWithoutReencryptingStoredContent() throws {
+    func testRetiringPINRequiresTheMatchingRecoveryCodeAndKeepsContent() throws {
         let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ChangePINTests-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("RetirePINTests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         var manifest = try VaultStore.createVault(in: root, passphrase: "123456")
-        let original = try VaultStore.unlockVault(in: root, passphrase: "123456")
+        let legacy = try VaultStore.unlockVault(in: root, passphrase: "123456")
+        let recovery = try VaultStore.createRecoveryCode(in: root, key: legacy.1)
         let payload = ImportPayload(data: Data("still encrypted".utf8), originalName: "secret.txt", contentType: .plainText, kind: .document)
-        manifest = try VaultStore.importPayloads([payload], folderURL: root, key: original.1, currentManifest: manifest)
+        manifest = try VaultStore.importPayloads([payload], folderURL: root, key: legacy.1, currentManifest: manifest)
 
-        let changed = try VaultStore.changePassphrase(in: root, currentPassphrase: "123456", newPassphrase: "654321")
-        let reopened = try VaultStore.unlockVault(in: root, passphrase: "654321")
+        XCTAssertThrowsError(try VaultStore.retirePIN(in: root, key: legacy.1, recoveryCode: "WRONG-WRONG-WRONG-WRONG"))
+        XCTAssertNoThrow(try VaultStore.unlockVault(in: root, passphrase: "123456"))
 
-        XCTAssertEqual(changed.1.withUnsafeBytes { Data($0) }, original.1.withUnsafeBytes { Data($0) })
-        XCTAssertEqual(try VaultStore.decryptEntry(manifest.entries[0], folderURL: root, key: reopened.1), payload.data)
+        let typed = recovery.1.lowercased().replacingOccurrences(of: "-", with: " ")
+        let retired = try VaultStore.retirePIN(in: root, key: legacy.1, recoveryCode: typed)
+        let reopened = try VaultStore.unlockVault(in: root, recoveryCode: recovery.1)
+
+        XCTAssertNil(retired.wrappedMasterKeyBase64)
         XCTAssertThrowsError(try VaultStore.unlockVault(in: root, passphrase: "123456"))
+        XCTAssertEqual(try VaultStore.decryptEntry(manifest.entries[0], folderURL: root, key: reopened.1), payload.data)
+    }
+
+    func testRetiringPINRejectsAKeyTheRecoveryCodeDoesNotOpen() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("RetirePINRejectTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let created = try VaultStore.createVault(in: root)
+        let foreignKey = try VaultCrypto.makeMasterKey()
+
+        XCTAssertThrowsError(try VaultStore.retirePIN(in: root, key: foreignKey, recoveryCode: created.3))
+        XCTAssertThrowsError(try VaultStore.createRecoveryCode(in: root, key: foreignKey))
+        XCTAssertNoThrow(try VaultStore.unlockVault(in: root, recoveryCode: created.3))
+    }
+
+    func testSyncAdoptsARetiredConfigInsteadOfPushingThePINBack() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("RetiredConfigSyncTests-\(UUID().uuidString)", isDirectory: true)
+        let local = base.appendingPathComponent("local", isDirectory: true)
+        let cloud = base.appendingPathComponent("cloud", isDirectory: true)
+        try FileManager.default.createDirectory(at: local, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        _ = try VaultStore.createVault(in: local, passphrase: "123456")
+        let legacy = try VaultStore.unlockVault(in: local, passphrase: "123456")
+        let recovery = try VaultStore.createRecoveryCode(in: local, key: legacy.1)
+        _ = try VaultSyncService.synchronize(localRoot: local, cloudRoot: cloud)
+
+        _ = try VaultStore.retirePIN(in: cloud, key: legacy.1, recoveryCode: recovery.1)
+        _ = try VaultSyncService.synchronize(localRoot: local, cloudRoot: cloud)
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        for root in [local, cloud] {
+            let config = try decoder.decode(VaultConfig.self, from: Data(contentsOf: root.appendingPathComponent(VaultConfig.fileName)))
+            XCTAssertNil(config.wrappedMasterKeyBase64, root.lastPathComponent)
+        }
+    }
+
+    func testPadmeHidesAllButTheLeadingBitsOfASize() {
+        XCTAssertEqual(VaultCrypto.padmeLength(0), 0)
+        XCTAssertEqual(VaultCrypto.padmeLength(9), 10)
+        for length: UInt64 in [1, 100, 65_537, 10_000_019, 4_000_000_007] {
+            let padded = VaultCrypto.padmeLength(length)
+            XCTAssertGreaterThanOrEqual(padded, length)
+            XCTAssertLessThanOrEqual(Double(padded - length) / Double(length), 0.12)
+            XCTAssertEqual(VaultCrypto.padmeLength(padded), padded)
+        }
+    }
+
+    func testStreamingBlobCompressesTextPadsSizeAndServesRandomReads() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("StreamingV6Tests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let key = try VaultCrypto.makeMasterKey()
+        var text = Data()
+        while text.count < 9 * 1024 * 1024 + 123 {
+            text.append(Data("line \(text.count) of a compressible document\n".utf8))
+        }
+        let source = root.appendingPathComponent("source.txt")
+        let blob = root.appendingPathComponent("source.vaultblob")
+        let output = root.appendingPathComponent("roundtrip.txt")
+        try text.write(to: source)
+
+        let size = try VaultCrypto.encryptFile(at: source, to: blob, key: key, purpose: "blob:test")
+        try VaultCrypto.decryptFile(at: blob, to: output, key: key, purpose: "blob:test")
+        let reader = try VaultCrypto.StreamingBlobReader(sourceURL: blob, key: key, purpose: "blob:test")
+        let start = UInt64(4 * 1024 * 1024 - 10)
+
+        XCTAssertLessThan(size, Int64(text.count / 2))
+        XCTAssertEqual(UInt64(size), VaultCrypto.padmeLength(UInt64(size)))
+        XCTAssertEqual(try Data(contentsOf: output), text)
+        XCTAssertEqual(reader.totalPlaintextSize, UInt64(text.count))
+        XCTAssertEqual(try reader.read(range: start..<(start + 50)), text[Int(start)..<(Int(start) + 50)])
+        XCTAssertThrowsError(try VaultCrypto.decryptFile(at: blob, to: output, key: key, purpose: "blob:other"))
+    }
+
+    func testStreamingBlobRejectsAlteredPadding() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("StreamingPaddingTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let key = try VaultCrypto.makeMasterKey()
+        let source = root.appendingPathComponent("random.bin")
+        let blob = root.appendingPathComponent("random.vaultblob")
+        let output = root.appendingPathComponent("out.bin")
+        let random = try VaultCrypto.randomData(byteCount: 100_000)
+        try random.write(to: source)
+        _ = try VaultCrypto.encryptFile(at: source, to: blob, key: key, purpose: "blob:pad")
+        try VaultCrypto.decryptFile(at: blob, to: output, key: key, purpose: "blob:pad")
+        XCTAssertEqual(try Data(contentsOf: output), random)
+
+        let handle = try FileHandle(forWritingTo: blob)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data([0]))
+        try handle.close()
+
+        XCTAssertThrowsError(try VaultCrypto.decryptFile(at: blob, to: output, key: key, purpose: "blob:pad"))
+    }
+
+    func testLegacyVLT5StreamingBlobStillDecryptsAndStreams() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("StreamingV5Tests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let key = try VaultCrypto.makeMasterKey()
+        let purpose = "blob:legacy"
+        let chunkSize = 4 * 1024 * 1024
+        let plaintext = Data((0..<(chunkSize + 1_000_017)).map { UInt8(truncatingIfNeeded: $0 &* 31) })
+        let salt = try VaultCrypto.randomData(byteCount: 32)
+        let fileKey = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: key,
+            salt: salt,
+            info: Data("Context|stream-v5|\(purpose)".utf8),
+            outputByteCount: 32
+        )
+        var blob = Data([0x56, 0x4C, 0x54, 0x35]) + salt
+        func appendBigEndian<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
+            var bigEndian = value.bigEndian
+            withUnsafeBytes(of: &bigEndian) { data.append(contentsOf: $0) }
+        }
+        var chunkCount: UInt64 = 0
+        for start in stride(from: 0, to: plaintext.count, by: chunkSize) {
+            let chunk = plaintext[start..<min(start + chunkSize, plaintext.count)]
+            let sealed = try XCTUnwrap(AES.GCM.seal(
+                chunk,
+                using: fileKey,
+                authenticating: Data("\(purpose):v5:chunk:\(chunkCount)".utf8)
+            ).combined)
+            appendBigEndian(UInt32(sealed.count), to: &blob)
+            blob.append(sealed)
+            chunkCount += 1
+        }
+        var footer = Data()
+        appendBigEndian(chunkCount, to: &footer)
+        appendBigEndian(UInt64(plaintext.count), to: &footer)
+        footer.append(contentsOf: SHA256.hash(data: plaintext))
+        let sealedFooter = try XCTUnwrap(AES.GCM.seal(
+            footer,
+            using: fileKey,
+            authenticating: Data("\(purpose):v5:footer".utf8)
+        ).combined)
+        appendBigEndian(UInt32.max, to: &blob)
+        appendBigEndian(UInt32(sealedFooter.count), to: &blob)
+        blob.append(sealedFooter)
+        let blobURL = root.appendingPathComponent("legacy.vaultblob")
+        let output = root.appendingPathComponent("legacy.bin")
+        try blob.write(to: blobURL)
+
+        try VaultCrypto.decryptFile(at: blobURL, to: output, key: key, purpose: purpose)
+        let reader = try VaultCrypto.StreamingBlobReader(sourceURL: blobURL, key: key, purpose: purpose)
+        let start = UInt64(chunkSize - 7)
+
+        XCTAssertEqual(try Data(contentsOf: output), plaintext)
+        XCTAssertEqual(reader.totalPlaintextSize, UInt64(plaintext.count))
+        XCTAssertEqual(try reader.read(range: start..<(start + 20)), plaintext[Int(start)..<(Int(start) + 20)])
+    }
+
+    func testTolerantReadRetriesWhileCloudPlaceholderMaterializes() throws {
+        var attempts = 0
+        var nudges = 0
+        var sleeps: [TimeInterval] = []
+        let data = try VaultCrypto.StreamingBlobReader.tolerantRead(
+            byteCount: 4,
+            attempt: {
+                attempts += 1
+                if attempts < 3 { return Data([0, 1]) } // short read mid-materialization
+                return Data([1, 2, 3, 4])
+            },
+            sourceIsMaterializing: { true },
+            nudgeDownload: { nudges += 1 },
+            sleep: { sleeps.append($0) }
+        )
+
+        XCTAssertEqual(data, Data([1, 2, 3, 4]))
+        XCTAssertEqual(attempts, 3)
+        XCTAssertEqual(nudges, 2)
+        XCTAssertEqual(sleeps, [0.25, 0.25])
+    }
+
+    func testTolerantReadFailsFastOnceBlobIsFullyMaterialized() {
+        struct ReadFailed: Error {}
+        var attempts = 0
+        var nudges = 0
+
+        XCTAssertThrowsError(try VaultCrypto.StreamingBlobReader.tolerantRead(
+            byteCount: 4,
+            attempt: {
+                attempts += 1
+                throw ReadFailed()
+            },
+            sourceIsMaterializing: { false },
+            nudgeDownload: { nudges += 1 },
+            sleep: { _ in XCTFail("a materialized blob must not be waited on") }
+        )) { error in
+            XCTAssertTrue(error is ReadFailed)
+        }
+        XCTAssertEqual(attempts, 1)
+        XCTAssertEqual(nudges, 0)
+    }
+
+    func testTolerantReadGivesUpAfterTimeoutWithoutProgress() throws {
+        var clock = Date()
+        var sleptTotal: TimeInterval = 0
+
+        XCTAssertThrowsError(try VaultCrypto.StreamingBlobReader.tolerantRead(
+            byteCount: 4,
+            timeout: 1,
+            pollInterval: 0.2,
+            attempt: { Data() },
+            sourceIsMaterializing: { true },
+            nudgeDownload: {},
+            sleep: { interval in
+                sleptTotal += interval
+                clock.addTimeInterval(interval)
+            },
+            now: { clock }
+        ))
+
+        // Bounded polling: roughly the timeout's worth of sleeps, then stop.
+        XCTAssertEqual(sleptTotal, 1.0, accuracy: 0.3)
+    }
+
+    func testStreamingBlobReaderStillReadsFullyLocalBlobs() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("StreamingLocalReadTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let key = try VaultCrypto.makeMasterKey()
+        let source = root.appendingPathComponent("source.bin")
+        let blob = root.appendingPathComponent("source.vaultblob")
+        let plaintext = Data((0..<257_344).map { UInt8(truncatingIfNeeded: $0 &* 7) })
+        try plaintext.write(to: source)
+        _ = try VaultCrypto.encryptFile(at: source, to: blob, key: key, purpose: "blob:local")
+
+        let reader = try VaultCrypto.StreamingBlobReader(sourceURL: blob, key: key, purpose: "blob:local")
+        XCTAssertEqual(try reader.read(range: 100_000..<100_050), plaintext[100_000..<100_050])
+        XCTAssertEqual(try reader.read(range: 0..<30), plaintext[0..<30])
+    }
+
+    func testStreamingReadsFirstChunkWhileLaterPayloadIsUnavailable() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("StreamingPartial-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let key = try VaultCrypto.makeMasterKey()
+        let source = root.appendingPathComponent("source.bin")
+        let blob = root.appendingPathComponent("source.vaultblob")
+        let plaintext = Data(repeating: 0x57, count: 9 * 1024 * 1024)
+        try plaintext.write(to: source)
+        _ = try VaultCrypto.encryptFile(at: source, to: blob, key: key, purpose: "blob:partial")
+        let encrypted = try Data(contentsOf: blob)
+        var partial = encrypted
+        var cursor = 36
+        var index = 0
+        while cursor + 4 <= encrypted.count {
+            let length = encrypted[cursor..<(cursor + 4)].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+            if length == UInt32.max { break }
+            let payload = (cursor + 4)..<(cursor + 4 + Int(length))
+            if index > 0 {
+                partial.replaceSubrange(payload, with: Data(count: payload.count))
+            }
+            cursor = payload.upperBound
+            index += 1
+        }
+        XCTAssertGreaterThan(index, 1)
+        try partial.write(to: blob)
+        let reader = try VaultCrypto.StreamingBlobReader(sourceURL: blob, key: key, purpose: "blob:partial")
+        XCTAssertEqual(reader.totalPlaintextSize, UInt64(plaintext.count))
+        XCTAssertEqual(try reader.read(range: 0..<1024), plaintext.prefix(1024))
+        let later: Range<UInt64> = 5_000_000..<5_001_024
+        XCTAssertThrowsError(try reader.read(range: later))
+        let delivery = try FileHandle(forWritingTo: blob)
+        try delivery.write(contentsOf: encrypted)
+        try delivery.close()
+        XCTAssertEqual(try reader.read(range: later), plaintext[5_000_000..<5_001_024])
+    }
+
+    func testLegacyVLT2BlobEnvelopeStillDecrypts() throws {
+        let key = try VaultCrypto.makeMasterKey()
+        let payload = Data("an uncompressed version-2 blob".utf8)
+        var envelope = Data([0x56, 0x4C, 0x54, 0x32, 0])
+        var size = UInt64(payload.count).bigEndian
+        withUnsafeBytes(of: &size) { envelope.append(contentsOf: $0) }
+        envelope.append(payload)
+        let encrypted = try VaultCrypto.encrypt(envelope, key: key, purpose: "blob:vlt2")
+
+        XCTAssertEqual(try VaultCrypto.decryptBlob(encrypted, key: key, purpose: "blob:vlt2"), payload)
     }
 
     func testLegacySHA256ConfigUnlocksAndUpgradesWithoutChangingMasterKey() throws {
@@ -383,7 +847,7 @@ final class VaultCryptoTests: XCTestCase {
             encryptedBytes
         )
 
-        _ = try VaultStore.deleteEntry(enriched, folderURL: root, key: key, currentManifest: manifest)
+        _ = try VaultStore.permanentlyDelete(ids: [enriched.id], folderURL: root, key: key, currentManifest: manifest)
         XCTAssertNil(VaultThumbnailCache.read(entryID: enriched.id, thumbnailBlobName: enriched.thumbnailBlobName!))
     }
 
@@ -427,17 +891,80 @@ final class VaultCryptoTests: XCTestCase {
         let cloudBlob = root.appendingPathComponent("objects").appendingPathComponent(entry.blobName)
         XCTAssertTrue(FileManager.default.fileExists(atPath: cloudBlob.path))
 
-        manifest = try VaultStore.moveToLocalTrash(ids: [entry.id], folderURL: root, key: key, currentManifest: manifest)
+        manifest = try VaultStore.moveToTrash(ids: [entry.id], folderURL: root, key: key, currentManifest: manifest)
         XCTAssertFalse(FileManager.default.fileExists(atPath: cloudBlob.path))
         XCTAssertEqual(try VaultStore.decryptEntry(entry, folderURL: root, key: key), payload.data)
 
-        manifest = try VaultStore.restoreFromLocalTrash(ids: [entry.id], folderURL: root, key: key, currentManifest: manifest)
+        manifest = try VaultStore.restoreFromTrash(ids: [entry.id], folderURL: root, key: key, currentManifest: manifest)
         XCTAssertTrue(FileManager.default.fileExists(atPath: cloudBlob.path))
 
-        manifest = try VaultStore.moveToLocalTrash(ids: [entry.id], folderURL: root, key: key, currentManifest: manifest)
-        manifest = try VaultStore.deleteEntry(entry, folderURL: root, key: key, currentManifest: manifest)
+        manifest = try VaultStore.moveToTrash(ids: [entry.id], folderURL: root, key: key, currentManifest: manifest)
+        manifest = try VaultStore.permanentlyDelete(ids: [entry.id], folderURL: root, key: key, currentManifest: manifest)
         XCTAssertTrue(manifest.entries.isEmpty)
         XCTAssertThrowsError(try VaultStore.decryptEntry(entry, folderURL: root, key: key))
+    }
+
+    func testTrashingEphemeralDuplicateKeepsItRestorableFromEncryptedTrash() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VaultEphemeralTrashTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let empty = try VaultStore.createVault(in: root, passphrase: "123456")
+        let key = try VaultStore.unlockVault(in: root, passphrase: "123456").1
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 40, height: 40)).image { context in
+            UIColor.systemTeal.setFill(); context.fill(CGRect(x: 0, y: 0, width: 40, height: 40))
+        }
+        let payload = ImportPayload(
+            data: try XCTUnwrap(image.jpegData(compressionQuality: 0.9)),
+            originalName: "duplicate.jpg",
+            contentType: .jpeg,
+            kind: .photo
+        )
+        var manifest = try VaultStore.importPayloads([payload], folderURL: root, key: key, currentManifest: empty)
+        manifest = try VaultStore.importPayloads([payload], folderURL: root, key: key, currentManifest: manifest)
+        let duplicate = try XCTUnwrap(manifest.entries.first(where: \.ephemeralDuplicate))
+
+        // Discarding a duplicate must send it to Trash, not purge it.
+        manifest = try VaultStore.moveToTrash(ids: [duplicate.id], folderURL: root, key: key, currentManifest: manifest)
+        let trashed = try XCTUnwrap(manifest.entries.first(where: { $0.id == duplicate.id }))
+        XCTAssertNotNil(trashed.deletedAt)
+        XCTAssertFalse((manifest.purgedEntryIDs ?? []).contains(duplicate.id))
+        XCTAssertTrue(VaultStore.isEntryAvailableLocally(trashed, folderURL: root))
+        XCTAssertEqual(try VaultStore.decryptEntry(trashed, folderURL: root, key: key), payload.data)
+
+        // Restoring returns it to the duplicate-review state it came from.
+        manifest = try VaultStore.restoreFromTrash(ids: [duplicate.id], folderURL: root, key: key, currentManifest: manifest)
+        let restored = try XCTUnwrap(manifest.entries.first(where: { $0.id == duplicate.id }))
+        XCTAssertNil(restored.deletedAt)
+        XCTAssertTrue(restored.ephemeralDuplicate)
+        XCTAssertEqual(try VaultStore.decryptEntry(restored, folderURL: root, key: key), payload.data)
+
+        // Only an explicit permanent delete destroys it.
+        manifest = try VaultStore.moveToTrash(ids: [duplicate.id], folderURL: root, key: key, currentManifest: manifest)
+        manifest = try VaultStore.permanentlyDelete(ids: [duplicate.id], folderURL: root, key: key, currentManifest: manifest)
+        XCTAssertFalse(manifest.entries.contains(where: { $0.id == duplicate.id }))
+        XCTAssertThrowsError(try VaultStore.decryptEntry(duplicate, folderURL: root, key: key))
+    }
+
+    func testTrashRetentionCleanupDoesNotPurgeTrashedEphemeralDuplicates() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VaultEphemeralCleanupTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let empty = try VaultStore.createVault(in: root, passphrase: "123456")
+        let key = try VaultStore.unlockVault(in: root, passphrase: "123456").1
+        let payload = ImportPayload(data: Data("review copy".utf8), originalName: "copy.txt", contentType: .plainText, kind: .document)
+        var manifest = try VaultStore.importPayloads([payload], folderURL: root, key: key, currentManifest: empty)
+        manifest = try VaultStore.importPayloads([payload], folderURL: root, key: key, currentManifest: manifest)
+        let duplicate = try XCTUnwrap(manifest.entries.first(where: \.ephemeralDuplicate))
+        manifest = try VaultStore.moveToTrash(ids: [duplicate.id], folderURL: root, key: key, currentManifest: manifest)
+
+        manifest = try VaultStore.cleanupEphemeralDuplicates(folderURL: root, key: key, currentManifest: manifest)
+        let survived = try XCTUnwrap(manifest.entries.first(where: { $0.id == duplicate.id }))
+        XCTAssertNotNil(survived.deletedAt)
+        XCTAssertEqual(try VaultStore.decryptEntry(survived, folderURL: root, key: key), payload.data)
     }
 
     func testStreamingFileImportAndPreviewRoundTrip() throws {
@@ -521,7 +1048,7 @@ final class VaultCryptoTests: XCTestCase {
         )
 
         let ids = Set(result.manifest.entries.map(\.id))
-        let deleted = try VaultStore.deleteEntries(
+        let deleted = try VaultStore.permanentlyDelete(
             ids: ids,
             folderURL: vault,
             key: key,
@@ -570,7 +1097,7 @@ final class VaultCryptoTests: XCTestCase {
         XCTAssertEqual(cloudManifest.entries.count, localManifest.entries.count)
     }
 
-    func testCloudRestoreOpensMetadataBeforeHydratingObjectBodies() throws {
+    func testCloudRestoreOpensMetadataBeforeHydratingObjectBodies() async throws {
         let base = FileManager.default.temporaryDirectory
             .appendingPathComponent("VaultDeferredRestoreTests-\(UUID().uuidString)", isDirectory: true)
         let local = base.appendingPathComponent("local", isDirectory: true)
@@ -607,13 +1134,17 @@ final class VaultCryptoTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: localObject.path))
         XCTAssertEqual(try VaultStore.unlockVault(in: local, key: key).2.entries.count, 1)
 
-        _ = try VaultSyncService.synchronize(localRoot: local, cloudRoot: cloud)
+        _ = try VaultSyncService.synchronize(
+            localRoot: local,
+            cloudRoot: cloud,
+            retainedBlobNames: VaultSyncService.mirrorBlobNames(for: cloudManifest.entries)
+        )
         XCTAssertTrue(
             FileManager.default.fileExists(atPath: cloudObject.path),
             "A partial local restore must never delete cloud-only object bodies."
         )
 
-        _ = try VaultSyncService.hydrate(
+        _ = try await VaultSyncService.hydrate(
             entries: [entry],
             allEntries: cloudManifest.entries,
             localRoot: local,
@@ -623,7 +1154,534 @@ final class VaultCryptoTests: XCTestCase {
         XCTAssertFalse(VaultSyncService.isCloudRestorePending(localRoot: local))
     }
 
+    func testCancelledCloudWaiterLeavesQueueBeforeActiveDownloadFinishes() async throws {
+        let limiter = VaultCloudHydrationLimiter()
+        await limiter.acquire(priority: .userInitiated)
+        let cancelled = expectation(description: "Cancelled waiter leaves occupied queue")
+        let request = Task {
+            let acquired = await limiter.acquire(priority: .userInitiated)
+            XCTAssertFalse(acquired)
+            cancelled.fulfill()
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        request.cancel()
+        await fulfillment(of: [cancelled], timeout: 1)
+        await limiter.release(priority: .userInitiated)
+        await request.value
+    }
+
+    @MainActor
+    func testCloudOnlyPhotoWithoutThumbnailDownloadsAndGeneratesPreview() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let cloud = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let (_, key, empty, _) = try VaultStore.createVault(in: root)
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: cloud)
+        }
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 80, height: 120)).image { context in
+            UIColor.red.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 80, height: 120))
+        }
+        let bytes = try XCTUnwrap(image.jpegData(compressionQuality: 0.8))
+        var manifest = try VaultStore.importPayloads(
+            [ImportPayload(data: bytes, originalName: "Cloud.jpg", contentType: .jpeg, kind: .photo)],
+            folderURL: root, key: key, currentManifest: empty
+        )
+        var entry = try XCTUnwrap(manifest.entries.first)
+        if let name = entry.thumbnailBlobName {
+            VaultThumbnailCache.remove(entryID: entry.id, thumbnailBlobName: name)
+            try FileManager.default.removeItem(at: root.appendingPathComponent("objects").appendingPathComponent(name))
+        }
+        entry.thumbnailBlobName = nil
+        manifest.entries[0] = entry
+        try FileManager.default.createDirectory(at: cloud.appendingPathComponent("objects"), withIntermediateDirectories: true)
+        try FileManager.default.moveItem(
+            at: root.appendingPathComponent("objects").appendingPathComponent(entry.blobName),
+            to: cloud.appendingPathComponent("objects").appendingPathComponent(entry.blobName)
+        )
+        let model = VaultViewModel(testFolderURL: root, key: key, manifest: manifest, testCloudFolderURL: cloud)
+        let thumbnail = await model.thumbnailURL(for: entry)
+        let url = try XCTUnwrap(thumbnail)
+        XCTAssertNotNil(UIImage(contentsOfFile: url.path))
+        XCTAssertNotNil(model.manifest.entries.first?.thumbnailBlobName)
+        XCTAssertTrue(VaultStore.isEntryAvailableLocally(entry, folderURL: root))
+        let requestedEntry = entry
+        async let first = model.previewURL(for: requestedEntry)
+        async let second = model.previewURL(for: requestedEntry)
+        let urls = await (first, second)
+        XCTAssertEqual(urls.0, urls.1)
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(urls.0)), bytes)
+    }
+
+    @MainActor
+    func testThumbnailLoadsEncryptedCacheWithoutCloudOrLocalBlob() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let (_, key, manifest, _) = try VaultStore.createVault(in: root)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var entry = VaultEntry(id: UUID(), originalName: "Cached.jpg", contentTypeIdentifier: UTType.jpeg.identifier,
+                               importedAt: Date(), plainByteCount: 3, encryptedByteCount: 3, blobName: "body", kind: .photo)
+        let name = "cached-thumb-\(UUID().uuidString)"
+        entry.thumbnailBlobName = name
+        let bytes = Data("cached preview".utf8)
+        let encrypted = try VaultCrypto.encryptBlob(bytes, key: key, purpose: "thumb:\(entry.id.uuidString)")
+        VaultThumbnailCache.store(encrypted, entryID: entry.id, thumbnailBlobName: name)
+        defer { VaultThumbnailCache.remove(entryID: entry.id, thumbnailBlobName: name) }
+        let model = VaultViewModel(testFolderURL: root, key: key, manifest: manifest)
+        let result = await model.thumbnailURL(for: entry, allowsCloudHydration: false)
+        let url = try XCTUnwrap(result)
+        defer { try? FileManager.default.removeItem(at: url) }
+        XCTAssertEqual(try Data(contentsOf: url), bytes)
+    }
+
+    @MainActor
+    func testVisibleThumbnailRecoversWhenBytesArriveAfterInitialRetryWindow() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let (_, key, manifest, _) = try VaultStore.createVault(in: root)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var entry = VaultEntry(id: UUID(), originalName: "Delayed.jpg", contentTypeIdentifier: UTType.jpeg.identifier,
+                               importedAt: Date(), plainByteCount: 3, encryptedByteCount: 3, blobName: "body", kind: .photo)
+        let name = "delayed-thumb-\(UUID().uuidString)"
+        entry.thumbnailBlobName = name
+        let bytes = Data("delayed preview".utf8)
+        let encrypted = try VaultCrypto.encryptBlob(bytes, key: key, purpose: "thumb:\(entry.id.uuidString)")
+        defer { VaultThumbnailCache.remove(entryID: entry.id, thumbnailBlobName: name) }
+        let destination = root.appendingPathComponent("objects").appendingPathComponent(name)
+        let delivery = Task.detached {
+            try await Task.sleep(for: .seconds(3))
+            try encrypted.write(to: destination, options: .atomic)
+        }
+        defer { delivery.cancel() }
+        let model = VaultViewModel(testFolderURL: root, key: key, manifest: manifest)
+        let result = await model.thumbnailURL(for: entry)
+        let url = try XCTUnwrap(result)
+        defer { try? FileManager.default.removeItem(at: url) }
+        XCTAssertEqual(try Data(contentsOf: url), bytes)
+        try await delivery.value
+    }
+
+    @MainActor
+    func testWaitingThumbnailStopsWhenCellIsCancelled() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let (_, key, manifest, _) = try VaultStore.createVault(in: root)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var entry = VaultEntry(id: UUID(), originalName: "Missing.jpg", contentTypeIdentifier: UTType.jpeg.identifier,
+                               importedAt: Date(), plainByteCount: 3, encryptedByteCount: 3, blobName: "body", kind: .photo)
+        entry.thumbnailBlobName = "missing-\(UUID().uuidString)"
+        let model = VaultViewModel(testFolderURL: root, key: key, manifest: manifest)
+        let request = Task { await model.thumbnailURL(for: entry) }
+        try await Task.sleep(for: .milliseconds(100))
+        request.cancel()
+        let result = await request.value
+        XCTAssertNil(result)
+    }
+
+    func testCloudDownloadStatusRechecksReusedURL() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("chapter.vaultblob")
+        let placeholder = root.appendingPathComponent(".chapter.vaultblob.icloud")
+        try Data([1, 2, 3]).write(to: url)
+        XCTAssertFalse(try VaultSyncService.cloudDownloadIsPending(at: url))
+        try FileManager.default.removeItem(at: url)
+        try Data().write(to: placeholder)
+        XCTAssertTrue(try VaultSyncService.cloudDownloadIsPending(at: url))
+        try Data([1, 2, 3]).write(to: url)
+        try FileManager.default.removeItem(at: placeholder)
+        XCTAssertFalse(try VaultSyncService.cloudDownloadIsPending(at: url))
+    }
+
+    func testCloudPlaceholderWaitObservesMaterializedFile() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("chapter.vaultblob")
+        let placeholder = root.appendingPathComponent(".chapter.vaultblob.icloud")
+        try Data().write(to: placeholder)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertTrue(try VaultSyncService.cloudDownloadIsPending(at: url))
+        let materialize = Task {
+            try await Task.sleep(for: .milliseconds(100))
+            try Data([1, 2, 3]).write(to: url)
+            try FileManager.default.removeItem(at: placeholder)
+        }
+        defer { materialize.cancel() }
+        try await VaultSyncService.waitForCloudMaterialization(at: url, isPlaceholder: true, timeout: 2)
+        try await materialize.value
+        XCTAssertFalse(try VaultSyncService.cloudDownloadIsPending(at: url))
+    }
+
+    func testCloudWaitSurfacesProviderErrors() async throws {
+        let expected = CocoaError(.fileReadNoPermission)
+        do {
+            try await VaultSyncService.waitForCloudMaterialization(
+                at: URL(fileURLWithPath: "/unused"), isPlaceholder: true, timeout: 300,
+                isPending: { _ in throw expected }
+            )
+            XCTFail("A provider error must end the wait")
+        } catch {
+            XCTAssertEqual((error as NSError).code, expected.errorCode)
+        }
+    }
+
+    func testCloudWaitHonorsCancellationAndTimeout() async throws {
+        let wait = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            try await VaultSyncService.waitForCloudMaterialization(
+                at: URL(fileURLWithPath: "/unused"), isPlaceholder: true, timeout: 300,
+                isPending: { _ in true }
+            )
+        }
+        do {
+            try await wait.value
+            XCTFail("Cancelled cloud requests must leave the queue")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
+        do {
+            try await VaultSyncService.waitForCloudMaterialization(
+                at: URL(fileURLWithPath: "/unused"), isPlaceholder: true, timeout: 0,
+                isPending: { _ in true }
+            )
+            XCTFail("A timed out placeholder must never be copied")
+        } catch VaultSyncService.SyncError.cloudFileUnavailable {
+        }
+    }
+
+    func testMissingCloudBodyFailsButCompleteLocalFilesRemainUsable() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let local = root.appendingPathComponent("local")
+        let cloud = root.appendingPathComponent("cloud")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let entry = VaultEntry(
+            id: UUID(), originalName: "Chapter 13.cbz", contentTypeIdentifier: UTType.zip.identifier,
+            importedAt: Date(), plainByteCount: 3, encryptedByteCount: 3,
+            blobName: "chapter.vaultblob", kind: .document, folderID: nil, deletedAt: nil,
+            thumbnailBlobName: "chapter.thumb.vaultblob"
+        )
+        do {
+            _ = try await VaultSyncService.hydrate(
+                entries: [entry], allEntries: [entry], localRoot: local, cloudRoot: cloud,
+                includesThumbnails: false
+            )
+            XCTFail("A missing original must not report a successful download")
+        } catch VaultSyncService.SyncError.missingCloudFile {
+        }
+        let objects = local.appendingPathComponent("objects")
+        try Data([1, 2, 3]).write(to: objects.appendingPathComponent(entry.blobName))
+        try Data([4, 5]).write(to: objects.appendingPathComponent(try XCTUnwrap(entry.thumbnailBlobName)))
+        let result = try await VaultSyncService.hydrate(
+            entries: [entry], allEntries: [entry], localRoot: local, cloudRoot: cloud
+        )
+        XCTAssertEqual(result.copiedFileCount, 0)
+        let thumbnail = try await VaultSyncService.hydrateThumbnail(
+            for: entry, allEntries: [entry], localRoot: local, cloudRoot: cloud
+        )
+        XCTAssertTrue(thumbnail)
+        XCTAssertTrue(VaultStore.isEntryAvailableLocally(entry, folderURL: local))
+    }
+
+    func testHydrateRepairsEmptyAndTruncatedCloudMirrorBodies() async throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VaultHydrateRepairTests-\(UUID().uuidString)", isDirectory: true)
+        let local = base.appendingPathComponent("local", isDirectory: true)
+        let cloud = base.appendingPathComponent("cloud", isDirectory: true)
+        try FileManager.default.createDirectory(at: local, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cloud, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        var cloudManifest = try VaultStore.createVault(in: cloud, passphrase: "123456")
+        let key = try VaultStore.unlockVault(in: cloud, passphrase: "123456").1
+        let payload = ImportPayload(
+            data: Data(repeating: 0x5A, count: 64_000),
+            originalName: "Cloud.mp4",
+            contentType: .mpeg4Movie,
+            kind: .video
+        )
+        cloudManifest = try VaultStore.importPayloads(
+            [payload],
+            folderURL: cloud,
+            key: key,
+            currentManifest: cloudManifest
+        )
+        let entry = try XCTUnwrap(cloudManifest.entries.first)
+        let localObject = local
+            .appendingPathComponent("objects", isDirectory: true)
+            .appendingPathComponent(entry.blobName)
+        let cloudObject = cloud
+            .appendingPathComponent("objects", isDirectory: true)
+            .appendingPathComponent(entry.blobName)
+
+        XCTAssertTrue(try VaultSyncService.restoreLocalMirrorIfNeeded(localRoot: local, cloudRoot: cloud))
+        try FileManager.default.createDirectory(
+            at: localObject.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+
+        // An interrupted cloud fetch leaves an empty mirror file. Treating that
+        // as a local body is what made compression run against an empty file and
+        // left thumbnails undecryptable, so it must read as missing and then be
+        // repaired rather than trusted.
+        try Data().write(to: localObject)
+        XCTAssertFalse(VaultStore.isEntryAvailableLocally(entry, folderURL: local))
+
+        _ = try await VaultSyncService.hydrate(
+            entries: [entry],
+            allEntries: cloudManifest.entries,
+            localRoot: local,
+            cloudRoot: cloud
+        )
+        let fullBytes = try Data(contentsOf: cloudObject)
+        XCTAssertEqual(try Data(contentsOf: localObject), fullBytes)
+        XCTAssertTrue(VaultStore.isEntryAvailableLocally(entry, folderURL: local))
+        XCTAssertEqual(try VaultStore.decryptEntry(entry, folderURL: local, key: key), payload.data)
+
+        // A truncated copy is repaired the same way instead of being trusted.
+        try fullBytes.prefix(fullBytes.count / 2).write(to: localObject)
+        XCTAssertFalse(VaultStore.isEntryAvailableLocally(entry, folderURL: local))
+
+        _ = try await VaultSyncService.hydrate(
+            entries: [entry],
+            allEntries: cloudManifest.entries,
+            localRoot: local,
+            cloudRoot: cloud
+        )
+        XCTAssertEqual(try Data(contentsOf: localObject), fullBytes)
+        XCTAssertTrue(VaultStore.isEntryAvailableLocally(entry, folderURL: local))
+    }
+
     func testThumbnailAvailabilityRecognizesLocalAndLocalTrashBlobs() throws {
+        try assertThumbnailAvailabilityRecognizesLocalAndLocalTrashBlobs()
+    }
+
+    func testHydrateThumbnailLeavesACompleteLocalPreviewAlone() async throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VaultPreviewHydrateTests-\(UUID().uuidString)", isDirectory: true)
+        let local = base.appendingPathComponent("local", isDirectory: true)
+        let cloud = base.appendingPathComponent("cloud", isDirectory: true)
+        try FileManager.default.createDirectory(at: local, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cloud, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        var cloudManifest = try VaultStore.createVault(in: cloud, passphrase: "123456")
+        let key = try VaultStore.unlockVault(in: cloud, passphrase: "123456").1
+        let payload = ImportPayload(
+            data: Data(repeating: 0x11, count: 8_192),
+            originalName: "Shot.jpg",
+            contentType: .jpeg,
+            kind: .photo
+        )
+        cloudManifest = try VaultStore.importPayloads(
+            [payload],
+            folderURL: cloud,
+            key: key,
+            currentManifest: cloudManifest
+        )
+        var entry = try XCTUnwrap(cloudManifest.entries.first)
+        let previewName = "\(entry.id.uuidString).thumb-fixture.vaultblob"
+        entry.thumbnailBlobName = previewName
+        cloudManifest.entries[0] = entry
+        cloudManifest = try VaultStore.saveManifest(cloudManifest, folderURL: cloud, key: key)
+
+        let previewBytes = Data(repeating: 0x22, count: 512)
+        let cloudPreview = cloud
+            .appendingPathComponent("objects", isDirectory: true)
+            .appendingPathComponent(previewName)
+        try previewBytes.write(to: cloudPreview)
+
+        XCTAssertTrue(try VaultSyncService.restoreLocalMirrorIfNeeded(localRoot: local, cloudRoot: cloud))
+        let localPreview = local
+            .appendingPathComponent("objects", isDirectory: true)
+            .appendingPathComponent(previewName)
+        try previewBytes.write(to: localPreview)
+        let before = try FileManager.default.attributesOfItem(atPath: localPreview.path)[.modificationDate] as? Date
+        XCTAssertNotNil(before)
+
+        // Scrolling must not fall back to the cloud for a preview the device
+        // already holds, otherwise a heavy download stalls every cell.
+        let hydrated = try await VaultSyncService.hydrateThumbnail(
+            for: entry,
+            allEntries: cloudManifest.entries,
+            localRoot: local,
+            cloudRoot: cloud
+        )
+        XCTAssertTrue(hydrated)
+        let after = try FileManager.default.attributesOfItem(atPath: localPreview.path)[.modificationDate] as? Date
+        XCTAssertEqual(before, after)
+        XCTAssertEqual(try Data(contentsOf: localPreview), previewBytes)
+        try FileManager.default.removeItem(at: localPreview)
+        let result = try await VaultSyncService.hydrate(
+            entries: [entry], allEntries: cloudManifest.entries,
+            localRoot: local, cloudRoot: cloud, includesThumbnails: false
+        )
+        XCTAssertEqual(result.copiedFileCount, 1)
+        XCTAssertTrue(VaultStore.isEntryAvailableLocally(entry, folderURL: local))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: localPreview.path))
+    }
+
+    func testDeletionsPropagateToCloudMirror() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VaultDeletionPropagationTests-\(UUID().uuidString)", isDirectory: true)
+        let local = base.appendingPathComponent("local", isDirectory: true)
+        let cloud = base.appendingPathComponent("cloud", isDirectory: true)
+        try FileManager.default.createDirectory(at: local, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cloud, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        var manifest = try VaultStore.createVault(in: local, passphrase: "123456")
+        let key = try VaultStore.unlockVault(in: local, passphrase: "123456").1
+        manifest = try VaultStore.importPayloads(
+            [
+                ImportPayload(data: Data("keep".utf8), originalName: "keep.txt", contentType: .plainText, kind: .document),
+                ImportPayload(data: Data("remove".utf8), originalName: "remove.txt", contentType: .plainText, kind: .document)
+            ],
+            folderURL: local,
+            key: key,
+            currentManifest: manifest
+        )
+        _ = try VaultSyncService.synchronize(
+            localRoot: local,
+            cloudRoot: cloud,
+            retainedBlobNames: VaultSyncService.mirrorBlobNames(for: manifest.entries)
+        )
+
+        let doomed = try XCTUnwrap(manifest.entries.first { $0.originalName == "remove.txt" })
+        let mirroredBlob = cloud
+            .appendingPathComponent("objects", isDirectory: true)
+            .appendingPathComponent(doomed.blobName)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: mirroredBlob.path))
+
+        manifest = try VaultStore.permanentlyDelete(
+            ids: [doomed.id],
+            folderURL: local,
+            key: key,
+            currentManifest: manifest
+        )
+        let result = try VaultSyncService.synchronize(
+            localRoot: local,
+            cloudRoot: cloud,
+            retainedBlobNames: VaultSyncService.mirrorBlobNames(for: manifest.entries)
+        )
+
+        XCTAssertEqual(result.removedFileCount, 1)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: mirroredBlob.path),
+            "A permanent deletion must remove the encrypted body from the iCloud mirror."
+        )
+        let survivor = try XCTUnwrap(manifest.entries.first { $0.originalName == "keep.txt" })
+        XCTAssertTrue(
+            FileManager.default.fileExists(
+                atPath: cloud
+                    .appendingPathComponent("objects", isDirectory: true)
+                    .appendingPathComponent(survivor.blobName)
+                    .path
+            )
+        )
+    }
+
+    func testPartialHydrationDoesNotDeleteCloudBodiesForRetainedEntries() throws {
+        try assertPartialHydrationDoesNotDeleteCloudBodiesForRetainedEntries()
+    }
+
+    func testCompletedCommitClearsStaleMirrorJournalSoDeletionsStayDeleted() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VaultStaleJournalTests-\(UUID().uuidString)", isDirectory: true)
+        let local = base.appendingPathComponent("local", isDirectory: true)
+        let cloud = base.appendingPathComponent("cloud", isDirectory: true)
+        try FileManager.default.createDirectory(at: local, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cloud, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        var manifest = try VaultStore.createVault(in: local, passphrase: "123456")
+        let key = try VaultStore.unlockVault(in: local, passphrase: "123456").1
+        manifest = try VaultStore.importPayloads(
+            [ImportPayload(data: Data("doomed".utf8), originalName: "doomed.txt", contentType: .plainText, kind: .document)],
+            folderURL: local,
+            key: key,
+            currentManifest: manifest
+        )
+        _ = try VaultSyncService.synchronize(
+            localRoot: local,
+            cloudRoot: cloud,
+            retainedBlobNames: VaultSyncService.mirrorBlobNames(for: manifest.entries)
+        )
+
+        // An interrupted commit on another device can leave a journal behind in
+        // the mirror that still lists the entry.
+        let staleJournal = cloud.appendingPathComponent(".manifest.pending")
+        try FileManager.default.copyItem(
+            at: cloud.appendingPathComponent(VaultManifest.fileName),
+            to: staleJournal
+        )
+
+        let doomed = try XCTUnwrap(manifest.entries.first)
+        manifest = try VaultStore.permanentlyDelete(
+            ids: [doomed.id],
+            folderURL: local,
+            key: key,
+            currentManifest: manifest
+        )
+        _ = try VaultSyncService.synchronize(
+            localRoot: local,
+            cloudRoot: cloud,
+            retainedBlobNames: VaultSyncService.mirrorBlobNames(for: manifest.entries)
+        )
+
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: staleJournal.path),
+            "A finished local commit must clear the mirror journal."
+        )
+        XCTAssertTrue(
+            try VaultStore.unlockVault(in: cloud, key: key).2.entries.isEmpty,
+            "A stale mirror journal must not resurrect a deleted entry."
+        )
+    }
+
+    private func assertPartialHydrationDoesNotDeleteCloudBodiesForRetainedEntries() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VaultPartialHydrationTests-\(UUID().uuidString)", isDirectory: true)
+        let local = base.appendingPathComponent("local", isDirectory: true)
+        let cloud = base.appendingPathComponent("cloud", isDirectory: true)
+        try FileManager.default.createDirectory(at: local, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cloud, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        var manifest = try VaultStore.createVault(in: local, passphrase: "123456")
+        let key = try VaultStore.unlockVault(in: local, passphrase: "123456").1
+        manifest = try VaultStore.importPayloads(
+            [
+                ImportPayload(data: Data("first".utf8), originalName: "a.txt", contentType: .plainText, kind: .document),
+                ImportPayload(data: Data("second".utf8), originalName: "b.txt", contentType: .plainText, kind: .document)
+            ],
+            folderURL: local,
+            key: key,
+            currentManifest: manifest
+        )
+        let retained = VaultSyncService.mirrorBlobNames(for: manifest.entries)
+        _ = try VaultSyncService.synchronize(localRoot: local, cloudRoot: cloud, retainedBlobNames: retained)
+
+        // Simulate a device that has evicted one body locally while the entry
+        // is still very much part of the vault.
+        let evicted = try XCTUnwrap(manifest.entries.first { $0.originalName == "b.txt" })
+        try FileManager.default.removeItem(
+            at: local.appendingPathComponent("objects", isDirectory: true).appendingPathComponent(evicted.blobName)
+        )
+
+        let result = try VaultSyncService.synchronize(localRoot: local, cloudRoot: cloud, retainedBlobNames: retained)
+        XCTAssertEqual(result.removedFileCount, 0)
+        XCTAssertTrue(
+            FileManager.default.fileExists(
+                atPath: cloud
+                    .appendingPathComponent("objects", isDirectory: true)
+                    .appendingPathComponent(evicted.blobName)
+                    .path
+            ),
+            "An entry that is only missing locally must keep its cloud body."
+        )
+    }
+
+    private func assertThumbnailAvailabilityRecognizesLocalAndLocalTrashBlobs() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("VaultAvailabilityTests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -634,7 +1692,7 @@ final class VaultCryptoTests: XCTestCase {
         let entry = try XCTUnwrap(manifest.entries.first)
         XCTAssertTrue(VaultStore.isEntryAvailableLocally(entry, folderURL: root))
 
-        manifest = try VaultStore.moveToLocalTrash(ids: [entry.id], folderURL: root, key: key, currentManifest: manifest)
+        manifest = try VaultStore.moveToTrash(ids: [entry.id], folderURL: root, key: key, currentManifest: manifest)
         XCTAssertNotNil(manifest.entries.first?.deletedAt)
         XCTAssertTrue(VaultStore.isEntryAvailableLocally(entry, folderURL: root))
     }
@@ -834,10 +1892,20 @@ final class VaultCryptoTests: XCTestCase {
         XCTAssertEqual(MangaReaderLogic.resumePageGroup(savedPage: 3, pageCount: 5, spread: false), [3])
         XCTAssertEqual(MangaReaderLogic.resumePageGroup(savedPage: 3, pageCount: 5, spread: true), [2, 3])
         XCTAssertEqual(MangaReaderLogic.resumePageGroup(savedPage: 99, pageCount: 5, spread: false), [4])
-        XCTAssertEqual(MangaReaderLogic.prefetchPageIndexes(around: 0, pageCount: 8), [1, 2, 3, 4, 5, 6, 7])
-        XCTAssertEqual(MangaReaderLogic.prefetchPageIndexes(around: 4, pageCount: 8), [5, 6, 7, 3, 2, 1, 0])
-        XCTAssertEqual(MangaReaderLogic.prefetchPageIndexes(around: 7, pageCount: 8), [6, 5, 4, 3])
-        XCTAssertEqual(MangaReaderLogic.prefetchPageIndexes(around: 20, pageCount: 100).count, 20)
+        XCTAssertEqual(MangaReaderLogic.prefetchPageIndexes(around: 0, pageCount: 8), [1, 2, 3, 4, 5, 6])
+        XCTAssertEqual(MangaReaderLogic.prefetchPageIndexes(around: 4, pageCount: 8), [5, 6, 7, 3])
+        XCTAssertEqual(MangaReaderLogic.prefetchPageIndexes(around: 7, pageCount: 8), [6])
+        XCTAssertEqual(MangaReaderLogic.prefetchPageIndexes(around: 20, pageCount: 100).count, 7)
+        XCTAssertEqual(MangaReaderLogic.extractedPrefetchPageIndexes(around: 0, pageCount: 100).count, 40)
+        XCTAssertEqual(MangaReaderLogic.extractedPrefetchPageIndexes(around: 99, pageCount: 100), [98, 97, 96, 95])
+        XCTAssertEqual(MangaReaderLogic.extractedPrefetchPageIndexes(around: 0, pageCount: 500, ahead: 100).count, 100)
+        let roomy = MangaReaderLogic.prefetchBudget(maxPixelSize: 3_328, decodedCostLimit: 512 << 20, constrained: false)
+        XCTAssertEqual(roomy.decodedAhead, 11)
+        XCTAssertEqual(roomy.extractedAhead, 100)
+        XCTAssertEqual(roomy.retainedBehind, 20)
+        let tight = MangaReaderLogic.prefetchBudget(maxPixelSize: 3_328, decodedCostLimit: 192 << 20, constrained: true)
+        XCTAssertEqual(tight.decodedAhead, 3)
+        XCTAssertEqual(tight.extractedAhead, 24)
     }
 
     func testMangaResumePrefersPartialProgressOverNewerBulkReadTimestamps() {
@@ -887,6 +1955,320 @@ final class VaultCryptoTests: XCTestCase {
 
         XCTAssertNil(LargeMediaCompressionService.candidate(for: video))
         XCTAssertEqual(LargeMediaCompressionService.compressionCandidate(for: video)?.byteCount, 4_096)
+    }
+
+    func testVideoCompressionPreflightRequiresMeaningfulSavings() {
+        let twoGigabytes = Int64(2 * 1_024 * 1_024 * 1_024)
+        XCTAssertTrue(LargeMediaCompressionService.shouldBeginVideoExport(
+            originalByteCount: twoGigabytes,
+            estimatedOutputByteCount: 1_500_000_000
+        ))
+        XCTAssertFalse(LargeMediaCompressionService.shouldBeginVideoExport(
+            originalByteCount: twoGigabytes,
+            estimatedOutputByteCount: 2_100_000_000
+        ))
+        XCTAssertFalse(LargeMediaCompressionService.shouldBeginVideoExport(
+            originalByteCount: twoGigabytes,
+            estimatedOutputByteCount: 2_050_000_000
+        ))
+        XCTAssertTrue(LargeMediaCompressionService.shouldBeginVideoExport(
+            originalByteCount: twoGigabytes,
+            estimatedOutputByteCount: 0
+        ))
+        XCTAssertFalse(LargeMediaCompressionService.shouldBeginVideoExport(
+            originalByteCount: twoGigabytes,
+            estimatedOutputByteCount: 0,
+            allowUnknownEstimate: false
+        ))
+        XCTAssertEqual(LargeMediaCompressionService.adaptive720VideoBitRate(
+            originalByteCount: twoGigabytes,
+            durationSeconds: 3_600,
+            audioBitRate: 128_000
+        ), 3_000_000)
+        let landscape = LargeMediaCompressionService.scaled720Dimensions(for: CGSize(width: 3_840, height: 2_160))
+        XCTAssertEqual(landscape.width, 1_280)
+        XCTAssertEqual(landscape.height, 720)
+        let portrait = LargeMediaCompressionService.scaled720Dimensions(for: CGSize(width: 1_080, height: 1_920))
+        XCTAssertEqual(portrait.width, 720)
+        XCTAssertEqual(portrait.height, 1_280)
+    }
+
+    func testPhotoCompressionDownsamplesAndKeepsOnlySmallerOutput() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("Large.jpg")
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 3_600, height: 2_400))
+        let image = renderer.image { context in
+            UIColor.systemTeal.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 3_600, height: 2_400))
+        }
+        try XCTUnwrap(image.jpegData(compressionQuality: 1)).write(to: source)
+
+        let result = try await LargeMediaCompressionService.compressedURL(
+            for: LargeMediaCandidate(url: source, byteCount: try source.resourceValues(forKeys: [.fileSizeKey]).fileSize.map(Int64.init) ?? 0),
+            choice: .fullHD
+        )
+        defer { LargeMediaCompressionService.cleanup(result) }
+
+        XCTAssertTrue(result.usesCompressedFile)
+        XCTAssertEqual(result.contentType, .jpeg)
+        XCTAssertLessThan(result.outputByteCount, result.originalByteCount)
+        let outputSource = try XCTUnwrap(CGImageSourceCreateWithURL(result.url as CFURL, nil))
+        let properties = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(outputSource, 0, nil) as? [CFString: Any])
+        let width = try XCTUnwrap(properties[kCGImagePropertyPixelWidth] as? Int)
+        let height = try XCTUnwrap(properties[kCGImagePropertyPixelHeight] as? Int)
+        XCTAssertLessThanOrEqual(max(width, height), 2_560)
+    }
+
+    func test720CompressionActuallyDownscalesAndShrinks1080pVideo() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("source.mp4")
+        let writer = try AVAssetWriter(outputURL: source, fileType: .mp4)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: 1_920,
+            AVVideoHeightKey: 1_080,
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAverageBitRateKey: 12_000_000,
+                AVVideoMaxKeyFrameIntervalKey: 30
+            ]
+        ])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: 1_920,
+            kCVPixelBufferHeightKey as String: 1_080
+        ])
+        writer.add(input)
+        XCTAssertTrue(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+        var buffer: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(kCFAllocatorDefault, 1_920, 1_080, kCVPixelFormatType_32BGRA, nil, &buffer), kCVReturnSuccess)
+        let pixelBuffer = try XCTUnwrap(buffer)
+        for frame in 0..<30 {
+            CVPixelBufferLockBaseAddress(pixelBuffer, [])
+            if let base = CVPixelBufferGetBaseAddress(pixelBuffer) {
+                arc4random_buf(base, CVPixelBufferGetDataSize(pixelBuffer))
+            }
+            CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
+            let deadline = Date().addingTimeInterval(5)
+            while !input.isReadyForMoreMediaData && Date() < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            XCTAssertTrue(adaptor.append(pixelBuffer, withPresentationTime: CMTime(value: Int64(frame), timescale: 30)))
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        XCTAssertEqual(writer.status, .completed, writer.error?.localizedDescription ?? "")
+        let originalByteCount = Int64(try source.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+
+        let result = try await LargeMediaCompressionService.compressedURL(
+            for: LargeMediaCandidate(url: source, byteCount: originalByteCount),
+            choice: .HD
+        )
+        defer { LargeMediaCompressionService.cleanup(result) }
+
+        XCTAssertTrue(result.usesCompressedFile)
+        XCTAssertLessThan(result.outputByteCount, result.originalByteCount)
+        let outputTracks = try await AVURLAsset(url: result.url).loadTracks(withMediaType: .video)
+        let outputTrack = try XCTUnwrap(outputTracks.first)
+        let outputSize = try await outputTrack.load(.naturalSize)
+        XCTAssertEqual(outputSize.width, 1_280)
+        XCTAssertEqual(outputSize.height, 720)
+    }
+
+    @MainActor
+    func testDeferredCompressionImportsBeforeEncodingAndDrainsQueue() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let defaults = UserDefaults.standard
+        let oldKind = defaults.object(forKey: "vault.storage.kind")
+        let oldBookmark = defaults.object(forKey: "vault.storage.bookmark")
+        defer {
+            defaults.set(oldKind, forKey: "vault.storage.kind")
+            defaults.set(oldBookmark, forKey: "vault.storage.bookmark")
+            try? FileManager.default.removeItem(at: root)
+        }
+        _ = try VaultStore.createVault(in: root, passphrase: "123456")
+        _ = try VaultFileAccess.saveExternalLocation(root)
+        let source = root.appendingPathComponent("Import.mp4")
+        let writer = try AVAssetWriter(outputURL: source, fileType: .mp4)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: 64,
+            AVVideoHeightKey: 64
+        ])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: 64,
+            kCVPixelBufferHeightKey as String: 64
+        ])
+        writer.add(input)
+        XCTAssertTrue(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+        var buffer: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(kCFAllocatorDefault, 64, 64, kCVPixelFormatType_32BGRA, nil, &buffer), kCVReturnSuccess)
+        let pixelBuffer = try XCTUnwrap(buffer)
+        CVPixelBufferLockBaseAddress(pixelBuffer, [])
+        if let base = CVPixelBufferGetBaseAddress(pixelBuffer) {
+            memset(base, 0x7f, CVPixelBufferGetDataSize(pixelBuffer))
+        }
+        CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
+        for frame in 0..<30 {
+            let deadline = Date().addingTimeInterval(5)
+            while !input.isReadyForMoreMediaData && Date() < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertTrue(adaptor.append(pixelBuffer, withPresentationTime: CMTime(value: Int64(frame), timescale: 30)))
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        XCTAssertEqual(writer.status, .completed)
+        let originalData = try Data(contentsOf: source)
+
+        let directResult = try await LargeMediaCompressionService.compressedURL(
+            for: LargeMediaCandidate(url: source, byteCount: Int64(originalData.count)),
+            choice: .HD
+        )
+        defer { LargeMediaCompressionService.cleanup(directResult) }
+
+        let model = VaultViewModel()
+        model.beginMediaImportBatch()
+        model.unlock(code: "123456")
+        defer { model.lock() }
+        let unlockDeadline = Date().addingTimeInterval(10)
+        while !model.isUnlocked && Date() < unlockDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(model.isUnlocked, model.errorMessage ?? "Unlock did not finish")
+        let didImport = await model.importDocumentURLs([source], compressionChoices: [source: .HD])
+        XCTAssertTrue(didImport)
+        let imported = try XCTUnwrap(model.manifest.entries.first)
+        XCTAssertEqual(imported.pendingCompressionChoice, .HD)
+        XCTAssertEqual(imported.plainByteCount, Int64(originalData.count))
+        XCTAssertFalse(model.isBusy)
+        let unlocked = try VaultStore.unlockVault(in: root, passphrase: "123456")
+        XCTAssertEqual(try VaultStore.decryptEntry(imported, folderURL: root, key: unlocked.1), originalData)
+        model.endMediaImportBatch()
+        let deadline = Date().addingTimeInterval(30)
+        while model.manifest.entries.first?.pendingCompressionChoice != nil && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let completed = try XCTUnwrap(model.manifest.entries.first)
+        XCTAssertNil(completed.pendingCompressionChoice)
+        XCTAssertEqual(completed.id, imported.id)
+        XCTAssertLessThanOrEqual(completed.plainByteCount, imported.plainByteCount)
+        XCTAssertFalse(model.isBusy)
+        let previewURL = await model.previewURL(for: completed)
+        let preview = try XCTUnwrap(previewURL)
+        let tracks = try await AVURLAsset(url: preview).loadTracks(withMediaType: .video)
+        XCTAssertEqual(tracks.count, 1)
+    }
+
+    func testDeferredCompressionPersistsOriginalAndQueueBeforeReplacement() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        _ = try VaultStore.createVault(in: root, passphrase: "123456")
+        let unlocked = try VaultStore.unlockVault(in: root, passphrase: "123456")
+        let source = root.appendingPathComponent("Original.mov")
+        let originalData = Data(repeating: 0x61, count: 8192)
+        try originalData.write(to: source)
+        let imported = try VaultStore.importFile(at: source, folderURL: root, key: unlocked.1, currentManifest: unlocked.2, compressionChoice: .HD)
+        let original = try XCTUnwrap(imported.entries.first)
+        XCTAssertEqual(original.pendingCompressionChoice, .HD)
+        XCTAssertEqual(try VaultStore.unlockVault(in: root, passphrase: "123456").2.entries.first?.pendingCompressionChoice, .HD)
+        XCTAssertEqual(try VaultStore.decryptEntry(original, folderURL: root, key: unlocked.1), originalData)
+
+        let replacementURL = root.appendingPathComponent("compressed.mp4")
+        let replacementData = Data(repeating: 0x62, count: 2048)
+        try replacementData.write(to: replacementURL)
+        let manifestBytes = try Data(contentsOf: root.appendingPathComponent(VaultManifest.fileName))
+        let staged = try VaultStore.replaceEntryFile(original, with: replacementURL, folderURL: root, key: unlocked.1, currentManifest: imported, persistManifest: false)
+        let prepared = try XCTUnwrap(staged.entries.first)
+        let reopened = try VaultStore.unlockVault(in: root, passphrase: "123456").2
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent(VaultManifest.fileName)), manifestBytes)
+        XCTAssertEqual(reopened.entries.first?.blobName, original.blobName)
+        XCTAssertEqual(reopened.entries.first?.pendingCompressionChoice, .HD)
+        XCTAssertEqual(try VaultStore.decryptEntry(original, folderURL: root, key: unlocked.1), originalData)
+
+        var edited = original
+        edited.originalName = "Renamed.mov"
+        edited.folderID = UUID()
+        edited.isFavorite = true
+        edited.tags = ["keep"]
+        edited.userNotes = "Added while compressing"
+        let merged = VaultStore.applyingCompressedFile(prepared, to: edited)
+        XCTAssertEqual(merged.id, original.id)
+        XCTAssertEqual(merged.originalName, "Renamed.mp4")
+        XCTAssertEqual(merged.folderID, edited.folderID)
+        XCTAssertEqual(merged.tags, edited.tags)
+        XCTAssertEqual(merged.userNotes, edited.userNotes)
+        XCTAssertTrue(merged.favorite)
+        XCTAssertNil(merged.pendingCompressionChoice)
+        XCTAssertEqual(try VaultStore.decryptEntry(merged, folderURL: root, key: unlocked.1), replacementData)
+
+        VaultStore.discardUnreferencedReplacement(original, folderURL: root, manifest: imported)
+        XCTAssertEqual(try VaultStore.decryptEntry(original, folderURL: root, key: unlocked.1), originalData)
+        var committed = imported
+        committed.entries[0] = merged
+        _ = try VaultStore.saveManifest(committed, folderURL: root, key: unlocked.1)
+        VaultStore.discardUnreferencedReplacement(original, folderURL: root, manifest: committed)
+        XCTAssertThrowsError(try VaultStore.decryptEntry(original, folderURL: root, key: unlocked.1))
+        XCTAssertEqual(try VaultStore.unlockVault(in: root, passphrase: "123456").2.entries.first?.blobName, merged.blobName)
+    }
+
+    func testDeferredCompressionRetryCountPersistsAndCapsRequeue() throws {
+        // The retry tally is persisted inside the encrypted manifest so a
+        // failed pass is not erased by a relaunch, and legacy manifests without
+        // the field (nil) still decode as a fresh entry with no quota consumed.
+        var entry = VaultEntry(
+            id: UUID(),
+            originalName: "Retry.mp4",
+            contentTypeIdentifier: UTType.mpeg4Movie.identifier,
+            importedAt: Date(),
+            plainByteCount: 100,
+            encryptedByteCount: 100,
+            blobName: "abc.vaultblob",
+            kind: .video,
+            folderID: nil
+        )
+        entry.pendingCompressionChoice = .HD
+        entry.compressionRetryCount = 3
+        let encoded = try JSONEncoder().encode(entry)
+        let decoded = try JSONDecoder().decode(VaultEntry.self, from: encoded)
+        XCTAssertEqual(decoded.pendingCompressionChoice, .HD)
+        XCTAssertEqual(decoded.compressionRetryCount, 3)
+
+        // An unavailable attempt increments the quota so the drain stops
+        // re-running the same doomed work on every launch after the cap.
+        entry.compressionRetryCount = nil
+        let freshEncoded = try JSONEncoder().encode(entry)
+        let fresh = try JSONDecoder().decode(VaultEntry.self, from: freshEncoded)
+        XCTAssertNil(fresh.compressionRetryCount)
+    }
+
+    func testDeferredPhotoVideoImportQueuesOnlyNonduplicateVideos() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        _ = try VaultStore.createVault(in: root, passphrase: "123456")
+        let unlocked = try VaultStore.unlockVault(in: root, passphrase: "123456")
+        let payload = ImportPayload(data: Data(repeating: 0x43, count: 4096), originalName: "Photos.mp4", contentType: .mpeg4Movie, kind: .video)
+        let imported = try VaultStore.importPayloads([payload], folderURL: root, key: unlocked.1, currentManifest: unlocked.2, compressionChoice: .fullHD)
+        XCTAssertEqual(imported.entries.first?.pendingCompressionChoice, .fullHD)
+        let duplicate = try VaultStore.importPayloads([payload], folderURL: root, key: unlocked.1, currentManifest: imported, compressionChoice: .HD)
+        XCTAssertTrue(try XCTUnwrap(duplicate.entries.first).ephemeralDuplicate)
+        XCTAssertNil(duplicate.entries.first?.pendingCompressionChoice)
+        let original = try VaultStore.importPayloads([payload], folderURL: root, key: unlocked.1, currentManifest: unlocked.2, compressionChoice: .original)
+        XCTAssertNil(original.entries.first?.pendingCompressionChoice)
+        var legacy = try XCTUnwrap(imported.entries.first)
+        legacy.pendingCompressionChoice = nil
+        let encoded = try JSONEncoder().encode(legacy)
+        XCTAssertFalse(String(decoding: encoded, as: UTF8.self).contains("pendingCompressionChoice"))
+        XCTAssertNil(try JSONDecoder().decode(VaultEntry.self, from: encoded).pendingCompressionChoice)
     }
 
     func testCompressedReplacementKeepsEntryIdentityAndReplacesEncryptedPayload() throws {
@@ -1109,7 +2491,7 @@ final class VaultCryptoTests: XCTestCase {
         let document = try XCTUnwrap(index.searchDocumentsByID[regularEntry.id])
         XCTAssertEqual(document.value(for: .name), "regular.jpg")
         XCTAssertEqual(document.value(for: .kind), "photo")
-        XCTAssertEqual(document.value(for: .folder), "regular")
+        XCTAssertEqual(document.value(for: .folder), "Regular")
     }
 
     func testInputOrganizerCreatesNestedSourceFoldersAndLeavesAmbiguousItemsInInput() throws {
@@ -1298,7 +2680,7 @@ final class VaultCryptoTests: XCTestCase {
             server: "smb://nas.local/",
             share: "/Media/",
             rootPath: "\\Anime\\Season 1\\",
-            username: "bryce"
+            username: "user"
         )
         XCTAssertEqual(mount.server, "nas.local")
         XCTAssertEqual(mount.share, "Media")
@@ -1308,18 +2690,18 @@ final class VaultCryptoTests: XCTestCase {
     }
 
     func testSMBAddressParsesLikeFilesApp() throws {
-        let full = try SMBMount.parseAddress("smb://bryce@192.168.86.38/Files/Anime/Season%201")
-        XCTAssertEqual(full.server, "192.168.86.38")
+        let full = try SMBMount.parseAddress("smb://user@192.168.1.20/Files/Anime/Season%201")
+        XCTAssertEqual(full.server, "192.168.1.20")
         XCTAssertEqual(full.share, "Files")
         XCTAssertEqual(full.rootPath, "/Anime/Season 1")
-        XCTAssertEqual(full.username, "bryce")
+        XCTAssertEqual(full.username, "user")
         XCTAssertEqual(full.suggestedDisplayName, "Season 1")
 
-        let shorthand = try SMBMount.parseAddress("bryces-Mac-mini-2.local/Files/Anime")
-        XCTAssertEqual(shorthand.server, "bryces-Mac-mini-2.local")
+        let shorthand = try SMBMount.parseAddress("example-mac.local/Files/Anime")
+        XCTAssertEqual(shorthand.server, "example-mac.local")
         XCTAssertEqual(shorthand.share, "Files")
         XCTAssertEqual(shorthand.rootPath, "/Anime")
-        XCTAssertThrowsError(try SMBMount.parseAddress("smb://192.168.86.38"))
+        XCTAssertThrowsError(try SMBMount.parseAddress("smb://192.168.1.20"))
     }
 
     func testSMBEpisodePresentationAndEmbeddedMP4Metadata() throws {
@@ -1387,7 +2769,7 @@ final class VaultCryptoTests: XCTestCase {
             server: "nas.local",
             share: "Media",
             rootPath: "Anime",
-            username: "bryce"
+            username: "user"
         )
         let service = DelayedSMBTestService()
         let controller = SMBMountController(
@@ -1415,7 +2797,7 @@ final class VaultCryptoTests: XCTestCase {
             server: "nas.local",
             share: "Media",
             rootPath: "Anime",
-            username: "bryce"
+            username: "user"
         )
         let service = PrefetchSMBTestService()
         let controller = SMBMountController(

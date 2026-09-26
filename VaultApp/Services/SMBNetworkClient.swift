@@ -27,13 +27,12 @@ struct SMBNetworkClient: SMBServing {
     private static let maximumMetadataRead = 4 * 1_024 * 1_024
     private static let maximumImagePreviewRead = 12 * 1_024 * 1_024
     private static let maximumVideoPreviewRange = 16 * 1_024 * 1_024
+    private static let sessionPool = SMBSessionPool()
 
     func list(mount: SMBMount, path: String, password: String) async throws -> [SMBRemoteItem] {
-        let manager = try manager(for: mount, password: password)
         do {
-            try await manager.connectShare(name: mount.share, encrypted: mount.requiresEncryption)
+            let manager = try await Self.sessionPool.manager(for: mount, password: password)
             let attributes = try await manager.contentsOfDirectory(atPath: SMBMount.normalizedPath(path))
-            try? await manager.disconnectShare(gracefully: true)
             return attributes.compactMap { values in
                 guard let name = values[.nameKey] as? String,
                       name != ".", name != ".." else { return nil }
@@ -56,23 +55,23 @@ struct SMBNetworkClient: SMBServing {
                 return $0.name.localizedStandardCompare($1.name) == .orderedAscending
             }
         } catch {
-            try? await manager.disconnectShare()
+            VaultPrivacyLog.failure("smb list failed", error: error, category: "smb")
+            await Self.sessionPool.drop(mount: mount, password: password)
             throw Self.friendlyConnectionError(error, mount: mount)
         }
     }
 
     func download(mount: SMBMount, item: SMBRemoteItem, password: String, to destination: URL) async throws {
-        let manager = try manager(for: mount, password: password)
         do {
-            try await manager.connectShare(name: mount.share, encrypted: mount.requiresEncryption)
+            let manager = try await Self.sessionPool.manager(for: mount, password: password)
             try await manager.downloadItem(atPath: item.path, to: destination, progress: { _, _ in true })
-            try? await manager.disconnectShare(gracefully: true)
             try FileManager.default.setAttributes(
                 [.protectionKey: FileProtectionType.complete],
                 ofItemAtPath: destination.path
             )
         } catch {
-            try? await manager.disconnectShare()
+            VaultPrivacyLog.failure("smb download failed", error: error, category: "smb")
+            await Self.sessionPool.drop(mount: mount, password: password)
             try? FileManager.default.removeItem(at: destination)
             throw Self.friendlyConnectionError(error, mount: mount)
         }
@@ -80,17 +79,15 @@ struct SMBNetworkClient: SMBServing {
 
     func read(mount: SMBMount, path: String, range: Range<UInt64>, password: String) async throws -> Data {
         guard !range.isEmpty else { return Data() }
-        let manager = try manager(for: mount, password: password)
         do {
-            try await manager.connectShare(name: mount.share, encrypted: mount.requiresEncryption)
-            let data = try await manager.contents(
+            let manager = try await Self.sessionPool.manager(for: mount, password: password)
+            return try await manager.contents(
                 atPath: SMBMount.normalizedPath(path),
                 range: range
             )
-            try? await manager.disconnectShare(gracefully: true)
-            return data
         } catch {
-            try? await manager.disconnectShare()
+            VaultPrivacyLog.failure("smb read failed", error: error, category: "smb")
+            await Self.sessionPool.drop(mount: mount, password: password)
             throw Self.friendlyConnectionError(error, mount: mount)
         }
     }
@@ -123,9 +120,8 @@ struct SMBNetworkClient: SMBServing {
     func mediaMetadata(mount: SMBMount, items: [SMBRemoteItem], password: String) async throws -> [String: SMBMediaMetadata] {
         let candidates = items.filter { !$0.isDirectory && $0.supportsEmbeddedEpisodeMetadata && $0.byteCount > 0 }
         guard !candidates.isEmpty else { return [:] }
-        let manager = try manager(for: mount, password: password)
         do {
-            try await manager.connectShare(name: mount.share, encrypted: mount.requiresEncryption)
+            let manager = try await Self.sessionPool.manager(for: mount, password: password)
             var result: [String: SMBMediaMetadata] = [:]
             for item in candidates {
                 guard !Task.isCancelled else { break }
@@ -153,26 +149,12 @@ struct SMBNetworkClient: SMBServing {
                     continue
                 }
             }
-            try? await manager.disconnectShare(gracefully: true)
             return result
         } catch {
-            try? await manager.disconnectShare()
+            VaultPrivacyLog.failure("smb metadata scan failed", error: error, category: "smb")
+            await Self.sessionPool.drop(mount: mount, password: password)
             throw Self.friendlyConnectionError(error, mount: mount)
         }
-    }
-
-    private func manager(for mount: SMBMount, password: String) throws -> SMB2Manager {
-        guard let url = mount.serverURL else { throw SMBMountError.invalidServer }
-        let credential = URLCredential(
-            user: mount.username.isEmpty ? "guest" : mount.username,
-            password: password,
-            persistence: .none
-        )
-        guard let manager = SMB2Manager(url: url, domain: mount.domain, credential: credential) else {
-            throw SMBMountError.invalidServer
-        }
-        manager.timeout = 8
-        return manager
     }
 
     private static func join(_ directory: String, _ name: String) -> String {
@@ -205,6 +187,128 @@ struct SMBNetworkClient: SMBServing {
             guidance = "Check that the server is reachable and that ‘\(mount.share)’ is still exported."
         }
         return .connectionFailed("Couldn’t open \(mount.address). \(guidance) Server response: \(raw)")
+    }
+}
+
+/// Caches connected SMB sessions across operations. Every call previously
+/// paid TCP connect + SMB negotiate + session setup + tree connect, which the
+/// video range loader paid several times per thumbnail (moov probing, seeks,
+/// frame extraction). A bounded number of sessions stay warm; idle ones are
+/// evicted on the next acquire, and any operation error drops its session so
+/// the next attempt reconnects fresh.
+private actor SMBSessionPool {
+    struct Key: Hashable {
+        var serverURL: URL
+        var domain: String
+        var username: String
+        var share: String
+        var encrypted: Bool
+        var passwordFingerprint: Int
+    }
+
+    private struct Entry {
+        let manager: SMB2Manager
+        var lastUsed: ContinuousClock.Instant
+    }
+
+    static let shared = SMBSessionPool()
+
+    private static let idleEviction: Duration = .seconds(60)
+    private static let capacity = 4
+
+    private var entries: [Key: Entry] = [:]
+    private var connecting: [Key: Task<Void, Error>] = [:]
+
+    func manager(for mount: SMBMount, password: String) async throws -> SMB2Manager {
+        let key = Self.key(for: mount, password: password)
+        evictIdle()
+        if let entry = entries[key] {
+            entries[key]?.lastUsed = .now
+            return entry.manager
+        }
+        let inFlight: Task<Void, Error>
+        if let existing = connecting[key] {
+            inFlight = existing
+        } else {
+            inFlight = Task { [weak self] () throws in
+                guard let self else { throw SMBMountError.invalidServer }
+                try await self.connect(key: key, mount: mount, password: password)
+            }
+            connecting[key] = inFlight
+        }
+        do {
+            try await inFlight.value
+        } catch {
+            connecting[key] = nil
+            throw error
+        }
+        connecting[key] = nil
+        guard let entry = entries[key] else {
+            throw SMBMountError.connectionFailed("SMB session could not be established.")
+        }
+        entries[key]?.lastUsed = .now
+        return entry.manager
+    }
+
+    /// Builds and connects one session, storing it for reuse. Runs inside the
+    /// actor so concurrent leasers share a single in-flight connect instead of
+    /// stacking duplicate sessions.
+    private func connect(key: Key, mount: SMBMount, password: String) async throws {
+        guard let url = mount.serverURL else { throw SMBMountError.invalidServer }
+        let credential = URLCredential(
+            user: mount.username.isEmpty ? "guest" : mount.username,
+            password: password,
+            persistence: .none
+        )
+        guard let manager = SMB2Manager(url: url, domain: mount.domain, credential: credential) else {
+            throw SMBMountError.invalidServer
+        }
+        manager.timeout = 8
+        try await manager.connectShare(name: mount.share, encrypted: mount.requiresEncryption)
+        entries[key] = Entry(manager: manager, lastUsed: .now)
+        trimCapacity()
+    }
+
+    func drop(mount: SMBMount, password: String) {
+        let key = Self.key(for: mount, password: password)
+        guard let entry = entries.removeValue(forKey: key) else { return }
+        disconnectLater(entry.manager, gracefully: false)
+    }
+
+    private func evictIdle() {
+        let cutoff = ContinuousClock.now - Self.idleEviction
+        for (key, entry) in entries where entry.lastUsed < cutoff {
+            entries[key] = nil
+            disconnectLater(entry.manager, gracefully: true)
+        }
+    }
+
+    private func trimCapacity() {
+        while entries.count > Self.capacity,
+              let oldestKey = entries.min(by: { $0.value.lastUsed < $1.value.lastUsed })?.key,
+              let entry = entries.removeValue(forKey: oldestKey) {
+            disconnectLater(entry.manager, gracefully: true)
+        }
+    }
+
+    private nonisolated func disconnectLater(_ manager: SMB2Manager, gracefully: Bool) {
+        Task.detached(priority: .utility) {
+            try? await manager.disconnectShare(gracefully: gracefully)
+        }
+    }
+
+    private static func key(for mount: SMBMount, password: String) -> Key {
+        Key(
+            serverURL: mount.serverURL ?? URL(string: "smb://invalid")!,
+            domain: mount.domain,
+            username: mount.username.isEmpty ? "guest" : mount.username,
+            share: mount.share,
+            encrypted: mount.requiresEncryption,
+            // A cheap rolling hash keeps the password out of the key while
+            // still distinguishing credentials; the manager holds the real
+            // credential either way.
+            passwordFingerprint: password.unicodeScalars.reduce(5381) { ($0 &* 33) &+ Int($1.value) }
+        )
     }
 }
 

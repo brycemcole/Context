@@ -33,6 +33,10 @@ enum ShareAttachmentPolicy {
            let tumblrPost = urls.first(where: isTumblrPostURL) {
             return tumblrPost
         }
+        if sourceHint?.localizedCaseInsensitiveContains("threads") == true,
+           let threadsPost = urls.first(where: isThreadsPostURL) {
+            return threadsPost
+        }
         return urls.first(where: isArchivablePostURL) ?? urls.first
     }
 
@@ -67,6 +71,12 @@ enum ShareAttachmentPolicy {
             && isArchivablePostURL(url)
     }
 
+    private static func isThreadsPostURL(_ url: URL) -> Bool {
+        let host = (url.host ?? "").lowercased().replacingOccurrences(of: "www.", with: "")
+        return (host == "threads.com" || host == "threads.net")
+            && isArchivablePostURL(url)
+    }
+
     static func isArchivablePostURL(_ url: URL) -> Bool {
         let host = (url.host ?? "").lowercased()
         let xHosts = Set([
@@ -83,27 +93,29 @@ enum ShareAttachmentPolicy {
 
         let normalizedHost = host.replacingOccurrences(of: "www.", with: "")
         if normalizedHost == "instagram.com" || normalizedHost == "m.instagram.com" || normalizedHost == "instagr.am" {
-            guard let type = components.first?.lowercased() else { return false }
-            if ["p", "reel", "reels", "tv"].contains(type) {
-                return components.count > 1 && !components[1].isEmpty
-            }
-            if type == "share" {
-                if components.count > 2,
-                   ["p", "reel", "reels", "tv", "post"].contains(components[1].lowercased()),
-                   !components[2].isEmpty {
-                    return true
+            for (index, component) in components.enumerated() {
+                let type = component.lowercased()
+                if ["p", "reel", "reels", "tv"].contains(type) {
+                    return components.indices.contains(index + 1) && !components[index + 1].isEmpty
                 }
-                // A few Instagram clients emit /share/<opaque-token>/ and
-                // rely on the page redirect to identify the post.
-                return components.count > 1 && !components[1].isEmpty
-            }
-            if type == "stories" {
-                // /stories/<user>/<story-id>/ and /stories/highlights/<id>/
-                return components.count > 2 && !components[2].isEmpty
-            }
-            if type == "s" {
-                // Legacy short share links: /s/<opaque-token>/.
-                return components.count > 1 && !components[1].isEmpty
+                if type == "share" {
+                    if components.indices.contains(index + 2),
+                       ["p", "reel", "reels", "tv", "post"].contains(components[index + 1].lowercased()),
+                       !components[index + 2].isEmpty {
+                        return true
+                    }
+                    // A few Instagram clients emit /share/<opaque-token>/ and
+                    // rely on the page redirect to identify the post.
+                    return components.indices.contains(index + 1) && !components[index + 1].isEmpty
+                }
+                if type == "stories" {
+                    // /stories/<user>/<story-id>/ and /stories/highlights/<id>/
+                    return components.indices.contains(index + 2) && !components[index + 2].isEmpty
+                }
+                if type == "s" {
+                    // Legacy short share links: /s/<opaque-token>/.
+                    return components.indices.contains(index + 1) && !components[index + 1].isEmpty
+                }
             }
             return false
         }
@@ -126,6 +138,16 @@ enum ShareAttachmentPolicy {
         }
 
         if normalizedHost == "redd.it" { return components.last?.isEmpty == false }
+        if normalizedHost == "threads.com" || normalizedHost == "threads.net" {
+            // Share links (/share/<token>/) redirect server-side to the
+            // canonical @user/post/<code> path.
+            if components.first?.lowercased() == "share" {
+                return components.count > 1 && !components[1].isEmpty
+            }
+            return components.count >= 3
+                && components[1].caseInsensitiveCompare("post") == .orderedSame
+                && !components[2].isEmpty
+        }
         if normalizedHost == "reddit.com" || normalizedHost == "m.reddit.com"
             || normalizedHost == "old.reddit.com" || normalizedHost.hasSuffix(".reddit.com") {
             // Reddit's iOS share sheet now commonly emits /r/<subreddit>/s/<token>.

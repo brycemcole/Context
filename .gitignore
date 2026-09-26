@@ -1,7 +1,12 @@
 .DS_Store
 DerivedData/
+.build-device*/
 build/
 dist/
 *.xcuserdata
 *.xcuserstate
 *.moved-aside
+.build-synctest/
+.vault-icloud-journal-backup/
+Frameworks/*.xcframework/
+.mimosa/

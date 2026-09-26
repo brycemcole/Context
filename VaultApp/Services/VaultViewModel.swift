@@ -1,37 +1,75 @@
 import CryptoKit
 import AVFoundation
+import BackgroundTasks
 import Foundation
 import LinkPresentation
+import OSLog
+import os
 import QuickLookThumbnailing
 import UIKit
 import UniformTypeIdentifiers
 import ZIPFoundation
 
-private struct BoundedCache<Key: Hashable, Value> {
+/// LRU cache: hits and inserts reorder a doubly-linked list in O(1) instead
+/// of scanning and compacting a recency array — this runs once per visible
+/// grid cell per render, where the array version paid O(limit) per lookup.
+struct BoundedCache<Key: Hashable, Value> {
+    private final class Node {
+        let key: Key
+        var value: Value
+        var prev: Node?
+        var next: Node?
+
+        init(key: Key, value: Value) {
+            self.key = key
+            self.value = value
+        }
+    }
+
     private(set) var storage: [Key: Value] = [:]
-    private var recency: [Key] = []
+    private var nodes: [Key: Node] = [:]
+    private var head: Node?
+    private var tail: Node?
     let limit: Int
 
     mutating func value(for key: Key) -> Value? {
-        guard let value = storage[key] else { return nil }
-        recency.removeAll { $0 == key }
-        recency.append(key)
-        return value
+        guard let node = nodes[key] else { return nil }
+        touch(node)
+        return node.value
     }
 
     @discardableResult
     mutating func insert(_ value: Value, for key: Key) -> Value? {
-        recency.removeAll { $0 == key }
-        recency.append(key)
         let replaced = storage.updateValue(value, forKey: key)
-        guard storage.count > limit, let oldest = recency.first else { return replaced }
-        recency.removeFirst()
-        return storage.removeValue(forKey: oldest)
+        if let node = nodes[key] {
+            node.value = value
+            touch(node)
+        } else {
+            let node = Node(key: key, value: value)
+            nodes[key] = node
+            append(node)
+            if storage.count > limit, let oldest = head {
+                remove(oldest)
+            }
+        }
+        return replaced
+    }
+
+    mutating func insertEvicting(_ value: Value, for key: Key) -> [Value] {
+        var evicted: [Value] = []
+        if let replaced = storage[key] { evicted.append(replaced) }
+        if nodes[key] == nil, storage.count >= limit, let oldest = head {
+            evicted.append(oldest.value)
+        }
+        insert(value, for: key)
+        return evicted
     }
 
     @discardableResult
     mutating func removeValue(forKey key: Key) -> Value? {
-        recency.removeAll { $0 == key }
+        guard let node = nodes[key] else { return nil }
+        unlink(node)
+        nodes[key] = nil
         return storage.removeValue(forKey: key)
     }
 
@@ -39,8 +77,47 @@ private struct BoundedCache<Key: Hashable, Value> {
 
     mutating func removeAll() {
         storage.removeAll(keepingCapacity: false)
-        recency.removeAll(keepingCapacity: false)
+        nodes.removeAll(keepingCapacity: false)
+        head = nil
+        tail = nil
     }
+
+    // MARK: - Recency list (head = least recent, tail = most recent)
+
+    private mutating func touch(_ node: Node) {
+        guard tail !== node else { return }
+        unlink(node)
+        append(node)
+    }
+
+    private mutating func append(_ node: Node) {
+        node.next = nil
+        node.prev = tail
+        tail?.next = node
+        tail = node
+        if head == nil { head = node }
+    }
+
+    private mutating func unlink(_ node: Node) {
+        node.prev?.next = node.next
+        node.next?.prev = node.prev
+        if head === node { head = node.next }
+        if tail === node { tail = node.prev }
+        node.prev = nil
+        node.next = nil
+    }
+
+    private mutating func remove(_ node: Node) {
+        unlink(node)
+        nodes[node.key] = nil
+        storage[node.key] = nil
+    }
+}
+
+private struct VaultLinkPreviewMetadata: Sendable {
+    let title: String?
+    let subtitle: String?
+    let thumbnailData: Data?
 }
 
 enum VaultThumbnailLoadPriority: Int, Comparable, Sendable {
@@ -152,14 +229,15 @@ private actor VaultThumbnailPipeline {
         for entry: VaultEntry,
         folderURL: URL,
         key: SymmetricKey,
-        priority: VaultThumbnailLoadPriority
+        priority: VaultThumbnailLoadPriority,
+        allowsCloudDownload: Bool
     ) async throws -> URL? {
         guard await workGate.acquire(priority: priority) else { throw CancellationError() }
 
         let requestID = UUID()
         let work = Task.detached(priority: priority.taskPriority) {
             try Task.checkCancellation()
-            return try Self.createPreviewSynchronously(for: entry, folderURL: folderURL, key: key)
+            return try Self.createPreviewSynchronously(for: entry, folderURL: folderURL, key: key, allowsCloudDownload: allowsCloudDownload)
         }
         activeWork[requestID] = work
 
@@ -189,55 +267,205 @@ private actor VaultThumbnailPipeline {
     private nonisolated static func createPreviewSynchronously(
         for entry: VaultEntry,
         folderURL: URL,
-        key: SymmetricKey
+        key: SymmetricKey,
+        allowsCloudDownload: Bool
     ) throws -> URL? {
         guard entry.thumbnailBlobName != nil else { return nil }
-        return try VaultStore.decryptedThumbnailURL(for: entry, folderURL: folderURL, key: key)
+        return try VaultStore.decryptedThumbnailURL(for: entry, folderURL: folderURL, key: key, allowsCloudDownload: allowsCloudDownload)
     }
+}
+
+/// Ordering class for work that must pass through the single import slot.
+/// Anything the user just tapped outranks opportunistic background passes.
+enum VaultWorkPriority {
+    case userInitiated
+    case background
 }
 
 private actor VaultImportGate {
     private var locked = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var userWaiters: [CheckedContinuation<Void, Never>] = []
+    private var backgroundWaiters: [CheckedContinuation<Void, Never>] = []
 
-    func acquire() async {
+    func acquire(priority: VaultWorkPriority = .userInitiated) async {
         if !locked {
             locked = true
             return
         }
-        await withCheckedContinuation { waiters.append($0) }
+        await withCheckedContinuation { continuation in
+            switch priority {
+            case .userInitiated: userWaiters.append(continuation)
+            case .background: backgroundWaiters.append(continuation)
+            }
+        }
     }
 
     func release() {
-        if waiters.isEmpty {
-            locked = false
+        if !userWaiters.isEmpty {
+            userWaiters.removeFirst().resume()
+        } else if !backgroundWaiters.isEmpty {
+            backgroundWaiters.removeFirst().resume()
         } else {
-            waiters.removeFirst().resume()
+            locked = false
         }
     }
+}
+
+enum VaultLocalImportScheduler {
+    /// Every in-flight import holds a manifest copy, a decoded thumbnail, and
+    /// an encryption buffer, so a large multi-select was able to outrun the
+    /// memory budget before the per-file limiter noticed. Start no more lanes
+    /// than the device can actually fund.
+    static var concurrencyLimit: Int { min(4, VaultLocalImportResources.current.concurrencyLimit) }
+
+    @MainActor
+    static func run(
+        count: Int,
+        shouldContinue: @MainActor () -> Bool = { true },
+        operation: @escaping @MainActor @Sendable (Int) async -> Void
+    ) async {
+        await withTaskGroup(of: Void.self) { group in
+            var nextIndex = 0
+            for _ in 0..<min(count, concurrencyLimit) where !Task.isCancelled && shouldContinue() {
+                let index = nextIndex
+                nextIndex += 1
+                group.addTask { await operation(index) }
+            }
+            while await group.next() != nil {
+                guard !Task.isCancelled, shouldContinue() else {
+                    group.cancelAll()
+                    continue
+                }
+                if nextIndex < count {
+                    let index = nextIndex
+                    nextIndex += 1
+                    group.addTask { await operation(index) }
+                }
+            }
+        }
+    }
+}
+
+struct VaultLocalImportResources: Sendable {
+    let processorCount: Int
+    let availableMemory: UInt64
+    let thermalState: ProcessInfo.ThermalState
+
+    static var current: Self {
+#if targetEnvironment(simulator)
+        let availableMemory = ProcessInfo.processInfo.physicalMemory / 4
+#else
+        let availableMemory = UInt64(os_proc_available_memory())
+#endif
+        return Self(
+            processorCount: ProcessInfo.processInfo.activeProcessorCount,
+            availableMemory: availableMemory,
+            thermalState: ProcessInfo.processInfo.thermalState
+        )
+    }
+
+    var concurrencyLimit: Int {
+        let processors = max(1, processorCount)
+        let memoryLimit = max(1, Int(min(UInt64(processors), availableMemory / (256 * 1024 * 1024))))
+        let thermalLimit: Int
+        switch thermalState {
+        case .nominal, .fair: thermalLimit = processors
+        case .serious: thermalLimit = max(1, processors / 2)
+        case .critical: thermalLimit = 1
+        @unknown default: thermalLimit = 1
+        }
+        return min(memoryLimit, thermalLimit)
+    }
+}
+
+actor VaultLocalImportLimiter {
+    private let resources: @Sendable () async -> VaultLocalImportResources
+    private var active = 0
+
+    init(resources: @escaping @Sendable () async -> VaultLocalImportResources = { .current }) {
+        self.resources = resources
+    }
+
+    func acquire() async throws {
+        while true {
+            try Task.checkCancellation()
+            let limit = await resources().concurrencyLimit
+            try Task.checkCancellation()
+            if active < limit {
+                active += 1
+                return
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+    }
+
+    func release() {
+        active = max(0, active - 1)
+    }
+}
+
+struct VaultLocalImportFile: Sendable {
+    let url: URL
+    var originalName: String? = nil
+    var contentType: UTType? = nil
+    var cleanupDirectory: URL? = nil
+}
+
+private struct VaultImportCommitResult {
+    let manifest: VaultManifest
+    let entryIDs: Set<UUID>
 }
 
 private actor VaultConcurrencyLimiter {
     private let limit: Int
     private var active = 0
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var userWaiters: [CheckedContinuation<Void, Never>] = []
+    private var backgroundWaiters: [CheckedContinuation<Void, Never>] = []
 
     init(limit: Int) { self.limit = max(1, limit) }
 
-    func acquire() async {
+    func acquire(priority: VaultWorkPriority = .userInitiated) async {
         if active < limit {
             active += 1
             return
         }
-        await withCheckedContinuation { waiters.append($0) }
+        await withCheckedContinuation { continuation in
+            switch priority {
+            case .userInitiated: userWaiters.append(continuation)
+            case .background: backgroundWaiters.append(continuation)
+            }
+        }
     }
 
     func release() {
-        if waiters.isEmpty {
-            active = max(0, active - 1)
+        if !userWaiters.isEmpty {
+            userWaiters.removeFirst().resume()
+        } else if !backgroundWaiters.isEmpty {
+            backgroundWaiters.removeFirst().resume()
         } else {
-            waiters.removeFirst().resume()
+            active = max(0, active - 1)
         }
+    }
+}
+
+struct VaultCloudHydrationLimiter: Sendable {
+    private let background = VaultThumbnailWorkGate(limit: 2)
+    private let foreground = VaultThumbnailWorkGate(limit: 1)
+
+    private func limiter(for priority: VaultWorkPriority) -> VaultThumbnailWorkGate {
+        switch priority {
+        case .userInitiated: foreground
+        case .background: background
+        }
+    }
+
+    @discardableResult
+    func acquire(priority: VaultWorkPriority) async -> Bool {
+        await limiter(for: priority).acquire(priority: priority == .userInitiated ? .visible : .background)
+    }
+
+    func release(priority: VaultWorkPriority) async {
+        await limiter(for: priority).release()
     }
 }
 
@@ -263,6 +491,44 @@ actor VaultRequestPacer {
     /// waits the full interval instead of merely being spaced from the prior start.
     func recordCompletion() {
         nextStart = ContinuousClock().now.advanced(by: minimumInterval)
+    }
+}
+
+/// Parallel imports fire several network fetches at once, but two requests
+/// against the same host share cookies, rate limits, and extractor session
+/// state. One lane per host keeps those requests from colliding while
+/// unrelated hosts proceed concurrently.
+actor VaultNetworkFetchGate {
+    static let shared = VaultNetworkFetchGate()
+
+    private var busyHosts = Set<String>()
+    private var waiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+
+    static func normalizedHost(for url: URL) -> String? {
+        guard let host = url.host?.lowercased(), !host.isEmpty else { return nil }
+        return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+    }
+
+    func acquire(for url: URL) async {
+        guard let host = Self.normalizedHost(for: url) else { return }
+        if !busyHosts.contains(host) {
+            busyHosts.insert(host)
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waiters[host, default: []].append(continuation)
+        }
+    }
+
+    func release(for url: URL) {
+        guard let host = Self.normalizedHost(for: url) else { return }
+        if let next = waiters[host]?.first {
+            waiters[host]?.removeFirst()
+            if waiters[host]?.isEmpty == true { waiters[host] = nil }
+            next.resume()
+        } else {
+            busyHosts.remove(host)
+        }
     }
 }
 
@@ -348,7 +614,7 @@ struct VaultLibraryDisplayIndexSnapshot: Sendable {
         manifest: VaultManifest,
         unlockedFolderIDs: Set<UUID>
     ) -> VaultLibraryDisplayIndexSnapshot? {
-        let folders = manifest.folders ?? []
+        let folders = (manifest.folders ?? []).filter { $0.deletedAt == nil }
         let foldersByID = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0) })
         let entriesByID = Dictionary(uniqueKeysWithValues: manifest.entries.map { ($0.id, $0) })
         let childFolderIDsByParent = Dictionary(grouping: folders.compactMap { folder in
@@ -389,14 +655,21 @@ struct VaultLibrarySearchIndexSnapshot: Sendable {
     /// the display index: OCR and transcript normalization can be substantially
     /// more expensive than grouping the entries needed for the first frame.
     let searchDocumentsByID: [UUID: VaultSearchDocument]
+    /// Cheap per-entry change keys that let the next rebuild reuse documents
+    /// without comparing whole entries (and their bulk OCR text).
+    let reuseKeysByID: [UUID: VaultSearchReuseKey]
     /// Tags from entries that may appear in aggregate views. Keeping this
     /// privacy-filtered prevents suggestions from revealing concealed folders.
     let visibleTagCounts: [String: Int]
 
     static func build(
         manifest: VaultManifest,
-        displayIndex: VaultLibraryDisplayIndexSnapshot
+        displayIndex: VaultLibraryDisplayIndexSnapshot,
+        previousReuseKeys: [UUID: VaultSearchReuseKey] = [:],
+        previousFolders: [VaultFolder] = [],
+        previousDocuments: [UUID: VaultSearchDocument] = [:]
     ) -> VaultLibrarySearchIndexSnapshot? {
+        let canReuseFolderPaths = previousFolders == (manifest.folders ?? [])
         var folderPathCache: [UUID: String] = [:]
         folderPathCache.reserveCapacity(displayIndex.foldersByID.count)
 
@@ -419,8 +692,10 @@ struct VaultLibrarySearchIndexSnapshot: Sendable {
         }
 
         var searchDocuments: [UUID: VaultSearchDocument] = [:]
+        var reuseKeys: [UUID: VaultSearchReuseKey] = [:]
         var visibleTagCounts: [String: Int] = [:]
         searchDocuments.reserveCapacity(manifest.entries.count)
+        reuseKeys.reserveCapacity(manifest.entries.count)
         for (offset, entry) in manifest.entries.enumerated() {
             if offset.isMultiple(of: 64), Task.isCancelled { return nil }
             guard entry.deletedAt == nil, !entry.ephemeralDuplicate else { continue }
@@ -429,10 +704,16 @@ struct VaultLibrarySearchIndexSnapshot: Sendable {
             ) ?? true
             guard mayAppearInAggregate else { continue }
 
-            searchDocuments[entry.id] = VaultSearchDocument.make(
-                entry: entry,
-                folderPath: folderPath(for: entry.folderID)
-            )
+            let folderID = entry.folderID
+            let path = folderPath(for: folderID)
+            let reuseKey = VaultSearchReuseKey(entry: entry, folderPath: path)
+            reuseKeys[entry.id] = reuseKey
+            if canReuseFolderPaths, previousReuseKeys[entry.id] == reuseKey,
+               let cached = previousDocuments[entry.id] {
+                searchDocuments[entry.id] = cached
+            } else {
+                searchDocuments[entry.id] = VaultSearchDocument.make(entry: entry, folderPath: path)
+            }
             for tag in entry.tags ?? [] {
                 let normalized = tag.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !normalized.isEmpty else { continue }
@@ -443,6 +724,7 @@ struct VaultLibrarySearchIndexSnapshot: Sendable {
         guard !Task.isCancelled else { return nil }
         return VaultLibrarySearchIndexSnapshot(
             searchDocumentsByID: searchDocuments,
+            reuseKeysByID: reuseKeys,
             visibleTagCounts: visibleTagCounts
         )
     }
@@ -454,6 +736,7 @@ struct VaultLibraryIndexSnapshot: Sendable {
 
     var entriesByID: [UUID: VaultEntry] { displayIndex.entriesByID }
     var searchDocumentsByID: [UUID: VaultSearchDocument] { searchIndex.searchDocumentsByID }
+    var searchReuseKeysByID: [UUID: VaultSearchReuseKey] { searchIndex.reuseKeysByID }
     var tagCounts: [String: Int] { searchIndex.visibleTagCounts }
     var activeEntriesByFolderID: [UUID: [VaultEntry]] { displayIndex.activeEntriesByFolderID }
     var foldersByID: [UUID: VaultFolder] { displayIndex.foldersByID }
@@ -645,6 +928,9 @@ enum VaultInputSourceClassifier {
         if matches("bunkr.cr", "bunkrr.su", "bunkr.site", "bunkr.fi") || appContains("bunkr") {
             return .init(name: "Bunkr", iconName: "archivebox.fill")
         }
+        if matches("pixeldrain.com") || appContains("pixeldrain") {
+            return .init(name: "Pixeldrain", iconName: "archivebox.fill")
+        }
         if appContains("photos", "photo library") {
             return .init(name: "Photos", iconName: "photo.on.rectangle.angled")
         }
@@ -759,6 +1045,27 @@ final class VaultEntrySyncState: ObservableObject {
     @Published var syncingEntryIDs: Set<UUID> = []
 }
 
+/// Coalesces progress callbacks arriving from transport and export queues so
+/// the activity sheet is not rebuilt for every received byte.
+final class VaultProgressReporter: @unchecked Sendable {
+    private let lock = NSLock()
+    private let minimumInterval: TimeInterval
+    private var lastReport: TimeInterval = 0
+
+    init(minimumInterval: TimeInterval = 0.2) {
+        self.minimumInterval = minimumInterval
+    }
+
+    func shouldReport() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let now = Date().timeIntervalSinceReferenceDate
+        guard now - lastReport >= minimumInterval else { return false }
+        lastReport = now
+        return true
+    }
+}
+
 @MainActor
 final class VaultEntryTransferState: ObservableObject {
     let entrySyncState = VaultEntrySyncState()
@@ -778,6 +1085,48 @@ final class VaultEntryTransferState: ObservableObject {
             case cancelled
         }
 
+        /// Where an item's thumbnail comes from. Photo-library imports have no
+        /// file on disk until they land in the vault, so they are identified by
+        /// their PHAsset and rendered with PHImageManager instead.
+        enum ItemPreview: Equatable {
+            case file(URL)
+            case remote(URL)
+            case photoAsset(String)
+        }
+
+        struct Item: Identifiable {
+            enum State {
+                case queued
+                case running
+                case completed
+                case failed
+                case cancelled
+            }
+
+            let id: UUID
+            var name: String
+            var state: State = .queued
+            var kind: String? = nil
+            var byteCount: Int64? = nil
+            var preview: ItemPreview? = nil
+
+            var statusSummary: String {
+                var parts = [kind ?? "Item"]
+                if let byteCount, byteCount > 0 {
+                    parts.append(ByteCountFormatter.string(fromByteCount: byteCount, countStyle: .file))
+                }
+                return parts.joined(separator: " · ")
+            }
+        }
+
+        struct ItemUpdate {
+            let id: UUID
+            let name: String?
+            let kind: String?
+            let byteCount: Int64?
+            let preview: ItemPreview?
+        }
+
         let id: UUID
         let timestamp = Date()
         var label: String
@@ -787,14 +1136,56 @@ final class VaultEntryTransferState: ObservableObject {
         var currentItemName: String? = nil
         var previewURL: URL? = nil
         var systemImage = "arrow.triangle.2.circlepath"
+        var category = "Other"
+        var batchTotal: Int? = nil
+        var items: [Item] = []
 
         var isError: Bool { state == .failed }
         var isActive: Bool { state == .running }
     }
     @Published var operations: [Operation] = []
-    @Published var activeOperationCount: Int = 0
+    var activeOperationCount: Int { operations.filter(\.isActive).count }
     private var cancellationHandlers: [UUID: () -> Void] = [:]
+    private var itemCancellationHandlers: [UUID: [UUID: () -> Void]] = [:]
     private var cancelledOperationIDs: Set<UUID> = []
+    /// Stable identity for repeatable background work, so a cancelled
+    /// operation is not silently restarted by the next foreground pass.
+    private var operationKeys: [UUID: String] = [:]
+    /// Persisted so cancelling repeatable work survives a relaunch. Without
+    /// this, force-quitting the app silently resumes everything the user just
+    /// dismissed on the very next unlock.
+    static let suppressedKeysDefaultsKey = "activity.suppressedOperationKeys"
+    private let defaults: UserDefaults
+    @Published private(set) var cancelledOperationKeys: Set<String> = []
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        let stored = defaults.array(forKey: Self.suppressedKeysDefaultsKey) as? [String] ?? []
+        cancelledOperationKeys = Set(stored.filter(Self.suppressionOutlivesLaunch))
+    }
+
+    /// Only derived, repeatable work stays paused across launches. Cancelling
+    /// a shared-inbox drain already discards those pending items, so latching
+    /// that key would strand every *future* share instead.
+    static func suppressionOutlivesLaunch(_ key: String) -> Bool {
+        key == VaultViewModel.socialLinkSweepOperationKey || key.hasPrefix(VaultViewModel.linkWorkKeyPrefix)
+    }
+
+    private func persistSuppressedKeys() {
+        let durable = cancelledOperationKeys.filter(Self.suppressionOutlivesLaunch)
+        if durable.isEmpty {
+            defaults.removeObject(forKey: Self.suppressedKeysDefaultsKey)
+        } else {
+            defaults.set(Array(durable), forKey: Self.suppressedKeysDefaultsKey)
+        }
+    }
+
+    /// Latches a key without needing a live operation to cancel. View-driven
+    /// work has no single task to stop, so pausing it means recording the key.
+    func suppress(key: String) {
+        guard cancelledOperationKeys.insert(key).inserted else { return }
+        persistSuppressedKeys()
+    }
 
     @discardableResult
     func log(
@@ -805,6 +1196,8 @@ final class VaultEntryTransferState: ObservableObject {
         currentItemName: String? = nil,
         previewURL: URL? = nil,
         systemImage: String = "arrow.triangle.2.circlepath",
+        batchTotal: Int? = nil,
+        key: String? = nil,
         cancellation: (() -> Void)? = nil
     ) -> UUID {
         let id = UUID()
@@ -816,13 +1209,15 @@ final class VaultEntryTransferState: ObservableObject {
             progress: progress,
             currentItemName: currentItemName,
             previewURL: previewURL,
-            systemImage: systemImage
+            systemImage: systemImage,
+            category: Self.notificationCategory(label),
+            batchTotal: batchTotal
         )
         operations.append(op)
-        if operations.count > 50 { operations.removeFirst(operations.count - 50) }
+        trimHistory()
         if !isError {
-            activeOperationCount += 1
             cancellationHandlers[id] = cancellation
+            if let key { operationKeys[id] = key }
         }
         return id
     }
@@ -845,10 +1240,84 @@ final class VaultEntryTransferState: ObservableObject {
         if let systemImage { operations[index].systemImage = systemImage }
     }
 
+    // MARK: Per-item batch tracking
+
+    /// Publishes the roster of items a batch operation will process. Metadata
+    /// (size, thumbnail) can trail via `updateItem` once it is resolved.
+    func setItems(_ operationID: UUID, _ items: [Operation.Item]) {
+        guard let index = operations.firstIndex(where: { $0.id == operationID && $0.isActive }) else { return }
+        operations[index].items = items
+    }
+
+    func beginItem(_ operationID: UUID, _ itemID: UUID) {
+        mutateItem(operationID, itemID) { $0.state = .running }
+    }
+
+    func updateItem(
+        _ operationID: UUID,
+        _ itemID: UUID,
+        name: String? = nil,
+        kind: String? = nil,
+        byteCount: Int64? = nil,
+        preview: Operation.ItemPreview? = nil
+    ) {
+        mutateItem(operationID, itemID) { item in
+            if let name { item.name = name }
+            if let kind { item.kind = kind }
+            if let byteCount { item.byteCount = byteCount }
+            if let preview { item.preview = preview }
+        }
+    }
+
+    func updateItems(_ operationID: UUID, _ updates: [Operation.ItemUpdate]) {
+        guard let index = operations.firstIndex(where: { $0.id == operationID && $0.isActive }),
+              !updates.isEmpty else { return }
+        let updatesByID = Dictionary(uniqueKeysWithValues: updates.map { ($0.id, $0) })
+        var operation = operations[index]
+        for itemIndex in operation.items.indices {
+            guard let update = updatesByID[operation.items[itemIndex].id] else { continue }
+            if let name = update.name { operation.items[itemIndex].name = name }
+            if let kind = update.kind { operation.items[itemIndex].kind = kind }
+            if let byteCount = update.byteCount { operation.items[itemIndex].byteCount = byteCount }
+            if let preview = update.preview { operation.items[itemIndex].preview = preview }
+        }
+        operations[index] = operation
+    }
+
+    func finishItem(_ operationID: UUID, _ itemID: UUID, state: Operation.Item.State) {
+        mutateItem(operationID, itemID) { $0.state = state }
+        itemCancellationHandlers[operationID]?[itemID] = nil
+    }
+
+    func setItemCancellation(_ operationID: UUID, _ itemID: UUID, handler: @escaping () -> Void) {
+        guard let operation = operations.first(where: { $0.id == operationID && $0.isActive }),
+              operation.items.contains(where: { $0.id == itemID && $0.state == .queued }) else { return }
+        itemCancellationHandlers[operationID, default: [:]][itemID] = handler
+    }
+
+    func canCancelItem(_ operationID: UUID, _ itemID: UUID) -> Bool {
+        guard let operation = operations.first(where: { $0.id == operationID }) else { return false }
+        guard operation.isActive,
+              let item = operation.items.first(where: { $0.id == itemID }),
+              item.state == .queued else { return false }
+        return itemCancellationHandlers[operationID]?[itemID] != nil
+    }
+
+    func cancelItem(_ operationID: UUID, _ itemID: UUID) {
+        guard let handler = itemCancellationHandlers[operationID]?.removeValue(forKey: itemID) else { return }
+        finishItem(operationID, itemID, state: .cancelled)
+        handler()
+    }
+
+    private func mutateItem(_ operationID: UUID, _ itemID: UUID, _ mutate: (inout Operation.Item) -> Void) {
+        guard let index = operations.firstIndex(where: { $0.id == operationID }) else { return }
+        guard let itemIndex = operations[index].items.firstIndex(where: { $0.id == itemID }) else { return }
+        mutate(&operations[index].items[itemIndex])
+    }
+
     func complete(_ label: String, detail: String = "") {
-        operations.append(Operation(id: UUID(), label: "✓ \(label)", detail: detail, state: .completed, systemImage: "checkmark.circle.fill"))
-        if operations.count > 50 { operations.removeFirst(operations.count - 50) }
-        activeOperationCount = max(0, activeOperationCount - 1)
+        operations.append(Operation(id: UUID(), label: "✓ \(label)", detail: detail, state: .completed, systemImage: "checkmark.circle.fill", category: Self.notificationCategory(label)))
+        trimHistory()
     }
 
     func complete(_ id: UUID, label: String? = nil, detail: String = "") {
@@ -858,14 +1327,14 @@ final class VaultEntryTransferState: ObservableObject {
         operations[index].progress = 1
         if !detail.isEmpty { operations[index].detail = detail }
         cancellationHandlers[id] = nil
-        activeOperationCount = max(0, activeOperationCount - 1)
+        itemCancellationHandlers[id] = nil
+        operationKeys[id] = nil
     }
 
     func fail(_ label: String, error: Error) {
         let msg = error.localizedDescription
-        operations.append(Operation(id: UUID(), label: "✗ \(label)", detail: msg, state: .failed, systemImage: "exclamationmark.triangle.fill"))
-        if operations.count > 50 { operations.removeFirst(operations.count - 50) }
-        activeOperationCount = max(0, activeOperationCount - 1)
+        operations.append(Operation(id: UUID(), label: "✗ \(label)", detail: msg, state: .failed, systemImage: "exclamationmark.triangle.fill", category: Self.notificationCategory(label)))
+        trimHistory()
     }
 
     func fail(_ id: UUID, error: Error) {
@@ -874,36 +1343,172 @@ final class VaultEntryTransferState: ObservableObject {
         operations[index].label = "✗ \(operations[index].label)"
         operations[index].detail = error.localizedDescription
         cancellationHandlers[id] = nil
-        activeOperationCount = max(0, activeOperationCount - 1)
+        itemCancellationHandlers[id] = nil
+        operationKeys[id] = nil
     }
 
     func canCancel(_ id: UUID) -> Bool { cancellationHandlers[id] != nil }
 
     func isCancellationRequested(_ id: UUID) -> Bool { cancelledOperationIDs.contains(id) }
 
+    /// True once the user has cancelled a keyed operation. Repeatable
+    /// background passes consult this so returning to the app does not
+    /// immediately re-queue work the user just dismissed.
+    func isSuppressed(key: String) -> Bool { cancelledOperationKeys.contains(key) }
+
+    func clearSuppression(key: String) {
+        cancelledOperationKeys.remove(key)
+        persistSuppressedKeys()
+    }
+
+    func resumeAllSuppressed() {
+        cancelledOperationKeys.removeAll()
+        persistSuppressedKeys()
+    }
+
     func cancel(_ id: UUID) {
-        guard let cancellation = cancellationHandlers.removeValue(forKey: id),
-              let index = operations.firstIndex(where: { $0.id == id && $0.isActive }) else { return }
+        guard let cancellation = cancellationHandlers.removeValue(forKey: id) else { return }
         cancelledOperationIDs.insert(id)
+        if let key = operationKeys.removeValue(forKey: id) {
+            cancelledOperationKeys.insert(key)
+            persistSuppressedKeys()
+        }
         cancellation()
+        guard let index = operations.firstIndex(where: { $0.id == id && $0.isActive }) else { return }
         operations[index].state = .cancelled
         operations[index].label = "Cancelled: \(operations[index].label)"
-        activeOperationCount = max(0, activeOperationCount - 1)
+        // The batch task stops with the operation, so anything still queued or
+        // in flight will never report back on its own.
+        for itemIndex in operations[index].items.indices
+        where [.queued, .running].contains(operations[index].items[itemIndex].state) {
+            operations[index].items[itemIndex].state = .cancelled
+        }
+        itemCancellationHandlers[id] = nil
     }
+
+    func finishCancellation(_ id: UUID) {
+        guard let index = operations.firstIndex(where: { $0.id == id && $0.isActive }) else { return }
+        operations[index].state = .cancelled
+        for itemIndex in operations[index].items.indices
+        where [.queued, .running].contains(operations[index].items[itemIndex].state) {
+            operations[index].items[itemIndex].state = .cancelled
+        }
+        cancellationHandlers[id] = nil
+        itemCancellationHandlers[id] = nil
+        operationKeys[id] = nil
+    }
+
+    var onCancelAll: (() -> Void)? = nil
 
     func cancelAll() {
         for id in Array(cancellationHandlers.keys) { cancel(id) }
+        // Social archiving is also driven per-cell by the library view, so
+        // there is usually no live task to cancel — scrolling past a post is
+        // enough to start one. Latch the sweep key so the whole class of work
+        // stays off until the user resumes it.
+        suppress(key: VaultViewModel.socialLinkSweepOperationKey)
+        onCancelAll?()
+    }
+
+    struct NotificationGroup: Identifiable {
+        let id: UUID
+        let title: String
+        var operations: [Operation]
+
+        var isActive: Bool { operations.contains(where: \.isActive) }
+        var failureCount: Int { operations.filter(\.isError).count }
+        var finishedCount: Int { operations.filter { !$0.isActive }.count }
+        var totalCount: Int {
+            let explicitTotal = operations.compactMap(\.batchTotal).last
+            return max(operations.count, explicitTotal ?? operations.count)
+        }
+        var progress: Double? {
+            let total = Double(totalCount)
+            guard total > 0 else { return nil }
+            guard !operations.contains(where: { $0.isActive && $0.progress == nil }) else { return nil }
+            let completedWeight = operations.reduce(0.0) { sum, op in
+                sum + (op.isActive ? (op.progress ?? 0.0) : 1.0)
+            }
+            return min(1.0, max(0.0, completedWeight / total))
+        }
+        var summary: String {
+            let completed = operations.filter { $0.state == .completed }.count
+            let cancelled = operations.filter { $0.state == .cancelled }.count
+            var parts = ["\(finishedCount) of \(totalCount) tasks finished"]
+            if completed > 0 { parts.append("\(completed) completed") }
+            if failureCount > 0 { parts.append("\(failureCount) failed") }
+            if cancelled > 0 { parts.append("\(cancelled) cancelled") }
+            return parts.joined(separator: " · ")
+        }
+    }
+
+    var notificationGroups: [NotificationGroup] {
+        var groups: [NotificationGroup] = []
+        for operation in operations {
+            if let index = groups.lastIndex(where: {
+                $0.title == operation.category && operation.timestamp.timeIntervalSince($0.operations.last!.timestamp) < 300
+            }) {
+                groups[index].operations.append(operation)
+            } else {
+                groups.append(NotificationGroup(id: operation.id, title: operation.category, operations: [operation]))
+            }
+        }
+        return groups.reversed()
+    }
+
+    private static func notificationCategory(_ label: String) -> String {
+        let label = label.lowercased()
+        if label.contains("import") || label.hasPrefix("adding ") {
+            if label.contains("photo") { return "Photo imports" }
+            if label.contains("shared") || label.contains("input") { return "Shared imports" }
+            return "Imports"
+        }
+        if label.contains("archiv") || label.contains("link") || label.contains("resolv") { return "Saved links" }
+        if label.contains("compress") { return "Media compression" }
+        if label.contains("download") { return "Downloads" }
+        if label.contains("sync") || label.contains("cloud") { return "Cloud sync" }
+        return "Other"
+    }
+
+    private func trimHistory() {
+        let activeCategories = Set(operations.filter(\.isActive).map(\.category))
+        let prunable = operations.filter { !$0.isActive && !activeCategories.contains($0.category) }
+        let removed = Set(prunable.prefix(max(0, prunable.count - 50)).map(\.id))
+        operations.removeAll { removed.contains($0.id) }
+        cancelledOperationIDs.subtract(removed)
     }
 
     func clearCompleted() {
         let removedIDs = Set(operations.filter { !$0.isActive }.map(\.id))
         operations.removeAll { !$0.isActive }
         cancelledOperationIDs.subtract(removedIDs)
+        if operations.isEmpty {
+            progress = nil
+            status = "Encrypted locally"
+        }
     }
 }
 
 @MainActor
 final class VaultViewModel: ObservableObject {
+    private static func recordSharedImportFailure(_ error: Error, stage: String) {
+        VaultPrivacyLog.failure("shared import failed", error: error, category: "import-\(stage)")
+    }
+
+    private static func isUnreadableLegacySharedFile(_ error: Error) -> Bool {
+        let error = error as NSError
+        return error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoPermissionError
+    }
+
+    func recordImportFailure(_ error: Error, label: String = "Import failed") {
+        let nsError = error as NSError
+        guard !(error is CancellationError), nsError.code != NSUserCancelledError else { return }
+        entryTransferState.fail(label, error: error)
+    }
+
+    func recordImportFailure(_ message: String, label: String = "Import failed") {
+        entryTransferState.fail(label, error: VaultImportFailure(message: message))
+    }
     private enum PendingUndo {
         case trash(Set<UUID>)
         case move([UUID: UUID?])
@@ -911,21 +1516,93 @@ final class VaultViewModel: ObservableObject {
         case favoriteFolder(UUID, Bool)
     }
 
+    static let socialLinkSweepOperationKey = "sweep.socialLinks"
+    static let sharedInboxOperationKey = "import.sharedInbox"
+    static let linkWorkKeyPrefix = "link."
+
+    static func linkWorkOperationKey(_ entryID: UUID) -> String { "\(linkWorkKeyPrefix)\(entryID.uuidString)" }
+
+    /// Link entries are frequently named after their host alone, so an
+    /// Activity row would otherwise read "x.com" for hundreds of different
+    /// posts. Prefer a real title, then the account/post path from the URL,
+    /// and only fall back to the bare host.
+    static func operationDisplayName(for entry: VaultEntry, sourceURL: URL?) -> String {
+        if let title = entry.linkTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+            return title
+        }
+        if let sourceURL, let descriptor = linkPathDescriptor(for: sourceURL) {
+            return descriptor
+        }
+        return entry.originalName
+    }
+
+    /// Builds "@account · post" style text from a social URL path so each
+    /// item in a long sweep is individually identifiable.
+    static func linkPathDescriptor(for url: URL) -> String? {
+        let host = url.host?.lowercased().replacingOccurrences(of: "www.", with: "") ?? ""
+        let components = url.pathComponents.filter { $0 != "/" && !$0.isEmpty }
+        guard !components.isEmpty else { return nil }
+
+        if let account = components.first, components.count == 1 {
+            return "\(host)/\(account)"
+        }
+        // Social post URLs are usually /<account>/<type>/<id>; showing the
+        // account plus the trailing identifier stays short but unique.
+        if let account = components.first, let identifier = components.last, account != identifier {
+            return "\(host)/\(account)/\(identifier)"
+        }
+        return "\(host)/\(components.joined(separator: "/"))"
+    }
+
+    /// Same idea for pending share-extension items, which are also often
+    /// named after the host they came from.
+    static func operationDisplayName(for metadata: SharedInboxMetadata) -> String {
+        if let raw = metadata.sourceURL,
+           let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+           let descriptor = linkPathDescriptor(for: url) {
+            return descriptor
+        }
+        return metadata.originalName
+    }
+
+    static func immediateLinkPayload(
+        for url: URL,
+        metadata: SharedInboxMetadata
+    ) -> ImportPayload {
+        ImportPayload(
+            data: Data(url.absoluteString.utf8),
+            originalName: url.host?.replacingOccurrences(of: "www.", with: "") ?? "Saved Link",
+            contentType: .url,
+            kind: .link,
+            capturedAt: metadata.createdAt,
+            sourceURL: metadata.sourceURL ?? url.absoluteString,
+            sourceApplication: metadata.sourceApplication
+        )
+    }
+
+    /// Adds folders staged by an in-flight import pass onto a freshly read
+    /// manifest without clobbering folders committed by other work.
+    static func mergingFolders(into live: [VaultFolder], pending: [VaultFolder]) -> [VaultFolder] {
+        var merged = live
+        let existingIDs = Set(live.map(\.id))
+        for folder in pending where !existingIDs.contains(folder.id) {
+            merged.append(folder)
+        }
+        return merged
+    }
+
     @Published private(set) var folderURL: URL?
     @Published private(set) var storageKind: VaultStorageKind?
     @Published private(set) var hasVault = false
     @Published private(set) var isUnlocked = false
-    @Published private(set) var manifest: VaultManifest = .empty {
-        didSet {
-            refreshVisibilityIndex()
-            // Tag suggestions are privacy-sensitive. Drop the prior projection
-            // immediately whenever folder or entry metadata changes, then refill
-            // it from the new visibility-aware search stage.
-            tagCounts.removeAll(keepingCapacity: true)
-            if !isApplyingPreparedLibraryIndex { scheduleRebuildLibraryIndex() }
-        }
+    private var manifestStorage: VaultManifest = .empty
+    private(set) var manifest: VaultManifest {
+        get { manifestStorage }
+        set { applyManifest(newValue) }
     }
     @Published private(set) var libraryRevision = 0
+    @Published private(set) var searchRevision = 0
+    @Published private(set) var visibilityRevision = 0
     @Published private(set) var isSearchIndexReady = false
     @Published private(set) var isBusy = false
     @Published private(set) var isRestoringVault = true
@@ -943,23 +1620,67 @@ final class VaultViewModel: ObservableObject {
         get { entryTransferState.status }
         set { entryTransferState.status = newValue }
     }
-    @Published private(set) var selectedFolderID: UUID?
+    @Published private(set) var selectedFolderID: UUID? {
+        didSet {
+            guard oldValue != selectedFolderID else { return }
+            if isHiddenFolderSelected {
+                pauseAutomaticWorkForHiddenBrowsing()
+            } else {
+                resumeDeferredCompression()
+            }
+        }
+    }
     @Published private(set) var unlockedFolderIDs: Set<UUID> = [] {
         didSet {
+            guard oldValue != unlockedFolderIDs else { return }
             refreshVisibilityIndex()
             tagCounts.removeAll(keepingCapacity: true)
             scheduleRebuildLibraryIndex()
         }
     }
-    @Published var errorMessage: String?
+    @Published var errorMessage: String? {
+        didSet {
+            guard let message = errorMessage, !message.isEmpty else { return }
+            // A name collision during a download, import, or move is not a
+            // failure the user should answer: the vault already holds the
+            // item, so keep it, route the new copy to Duplicates, and stay
+            // quiet. Clearing the message here stops the global alert from
+            // presenting; the failure is still captured in the log.
+            if message.localizedCaseInsensitiveContains("same name")
+                || message.localizedCaseInsensitiveContains("already exists") {
+                VaultPrivacyLog.error("suppressed duplicate-name alert: \(message)", category: "ui")
+                statusMessage = "Skipped an item that already exists in your vault."
+                errorMessage = nil
+                return
+            }
+            // Central capture point: everything the user is told about a
+            // failure is also recorded in the anonymous diagnostics log.
+            VaultPrivacyLog.error("user-facing failure: \(message)", category: "ui")
+        }
+    }
     @Published var statusMessage: String?
     @Published private(set) var requiresSessionAuthentication = false
     @Published private(set) var recoveryCode: String?
+    /// Raised after an unlock while the vault still stores a PIN-wrapped key,
+    /// or while an issued recovery code has never been typed back.
+    @Published var isRecoveryCodeCheckPresented = false
+    private static let unconfirmedRecoveryVaultKey = "security.unconfirmedRecoveryVaultID"
     @Published private(set) var healthReport: VaultHealthReport?
     @Published private(set) var integrityReport: VaultIntegrityReport?
     @Published private(set) var isVerifyingIntegrity = false
     @Published private(set) var integrityProgress: Double?
     @Published private(set) var storageBreakdown: VaultStorageBreakdown?
+    /// Encrypted bytes sitting in the iCloud mirror that no retained entry
+    /// references. Non-nil only for iCloud storage once measured.
+    @Published private(set) var strandedCloudStorage: (fileCount: Int, byteCount: Int64)?
+    /// Local versus cloud-only bodies, so Settings can show what the reclaim
+    /// layer is actually holding back without re-deriving it from health.
+    @Published private(set) var cloudOffloadSummary: VaultStorageReclaimService.Summary?
+    @Published private(set) var isReclaimingCloudStorage = false
+    var isCloudBackedStorage: Bool {
+        storageKind == .iCloudContainer && cloudFolderURL != nil
+    }
+    private var forcedOffloadEntryIDs: Set<UUID> = []
     @Published private(set) var isExportingBackup = false
     @Published private(set) var backupProgress: Double?
     @Published private(set) var undoLabel: String?
@@ -976,26 +1697,51 @@ final class VaultViewModel: ObservableObject {
     @Published private(set) var isScreenCaptured = false
     /// Search text requested by a Shortcuts intent, consumed by the home view.
     @Published var pendingSearchQuery: String?
+    @Published var pendingMangaResume: MangaReadingResume?
 
     private var config: VaultConfig?
-    private var key: SymmetricKey?
+    private var linkeeperImportTask: Task<Void, Never>?
+    private var vaultSessionID = UUID()
+    private var key: SymmetricKey? {
+        didSet { vaultSessionID = UUID() }
+    }
     /// The active vault directory is always local app storage. In iCloud
     /// mode this is the background mirror target, never the import path.
     private var cloudFolderURL: URL?
     private var previewCache = BoundedCache<UUID, URL>(limit: 12)
     private var previewRequestTasks: [UUID: Task<URL, Error>] = [:]
-    private var thumbnailCache = BoundedCache<UUID, URL>(limit: 160)
-    private var comicPageCache = BoundedCache<String, URL>(limit: 48)
+    private var previewRequestConsumers: [UUID: Set<UUID>] = [:]
+    private var thumbnailCache = BoundedCache<UUID, URL>(limit: 1_000)
+    private var comicPageCache = BoundedCache<String, URL>(limit: 200)
     private var comicPagePathsCache = BoundedCache<UUID, [String]>(limit: 12)
     private var comicPagePathsRequestTasks: [UUID: Task<[String], Error>] = [:]
     private var comicPageRequestTasks: [String: Task<URL?, Never>] = [:]
-    private let comicPageWorkGate = VaultThumbnailWorkGate(limit: 1)
+    // Two wide: extraction writes plaintext page files (bitmaps have their own
+    // gate), and one lane of background prefetch alongside the visible page
+    // keeps the 40-page runway from filling strictly serially. The gate is
+    // priority-aware, so a newly visible page still jumps the queue.
+    private let comicPageWorkGate = VaultThumbnailWorkGate(limit: 2)
     private var thumbnailBackfillTasks: [UUID: Task<Void, Never>] = [:]
     private var thumbnailBackfillCancellationTasks: [UUID: Task<Void, Never>] = [:]
     private var linkMetadataFetches: Set<UUID> = []
-    private var linkMetadataRetryAfter: [UUID: Date] = [:]
+    private var linkMetadataTasks: [UUID: Task<Void, Never>] = [:]
+    private var linkMetadataRetryAfter: [UUID: Date] = VaultViewModel.loadLinkMetadataRetrySchedule()
     private var entriesByID: [UUID: VaultEntry] = [:]
     private var searchDocumentsByID: [UUID: VaultSearchDocument] = [:]
+    private var searchReuseKeysByID: [UUID: VaultSearchReuseKey] = [:]
+    private var searchIndexedFolders: [VaultFolder] = []
+
+    var libraryQuerySnapshot: VaultLibraryQuerySnapshot {
+        VaultLibraryQuerySnapshot(
+            manifest: manifest,
+            foldersByID: foldersByID,
+            activeEntriesByFolderID: activeEntriesByFolderID,
+            childFolderIDsByParent: childFolderIDsByParent,
+            visibleFolderIDs: aggregateVisibleFolderIDs,
+            searchDocuments: searchDocumentsByID,
+            searchReuseKeys: searchReuseKeysByID
+        )
+    }
     private(set) var tagCounts: [String: Int] = [:]
     private var activeEntriesByFolderID: [UUID: [VaultEntry]] = [:]
     private var foldersByID: [UUID: VaultFolder] = [:]
@@ -1012,13 +1758,44 @@ final class VaultViewModel: ObservableObject {
     private var entryUploadMonitorTask: Task<Void, Never>?
     private var cloudSyncTask: Task<Void, Never>?
     private var cloudSyncGeneration = 0
+    private var cloudOffloadTask: Task<Void, Never>?
+    private var cloudReclaimWork: Task<VaultStorageReclaimService.Outcome, Error>?
+    private var activeCloudHydrationCount = 0
+    private var cloudOffloadBackgroundTask = UIBackgroundTaskIdentifier.invalid
+    /// Access times are accumulated here and folded into the manifest in
+    /// batches. Opening a grid of photos would otherwise rewrite the encrypted
+    /// index once per cell.
+    private var accessJournal: [UUID: Date] = [:]
+    private var accessJournalFlushTask: Task<Void, Never>?
+    private var maintenanceObserver: NSObjectProtocol?
+    private var pendingMaintenanceTask: BGTask?
+    /// Access is written back only when it moved by more than this, so opening
+    /// the same item repeatedly does not rewrite the encrypted index.
+    private static let accessJournalGranularity: TimeInterval = 60 * 60
     private let thumbnailPipeline = VaultThumbnailPipeline()
-    private let thumbnailBackfillLimiter = VaultConcurrencyLimiter(limit: 1)
+    private let thumbnailBackfillLimiter = VaultThumbnailWorkGate(limit: 1)
     private let importGate = VaultImportGate()
+    private let preparedImportCommitGate = VaultImportGate()
+    private var localImportLimiter = VaultLocalImportLimiter()
+    private var localImportBatchCount = 0
+    private var deferredCompressionTask: Task<Void, Never>?
+    private var deferredCompressionBackgroundTask = UIBackgroundTaskIdentifier.invalid
+    private var deferredCompressionItemTasks: [UUID: Task<Void, Never>] = [:]
+    private var mediaImportBatchCount = 0
+    private var autoDownloadTasks: [UUID: Task<Void, Never>] = [:]
+    private var videoDownloadTasks: [UUID: Task<Void, Never>] = [:]
+    private var bunkrDownloadTasks: [String: Task<Bool, Never>] = [:]
+    private var cancelledEntryDownloads: Set<UUID> = []
+    private var cancelledFolderDownloadTokens: Set<UUID> = []
+    private var activeEntryHydrationTasks: [UUID: Task<Void, Error>] = [:]
+    private var activeFolderHydrationTasks: [UUID: Task<Void, Error>] = [:]
     private let backgroundLinkCommitGate = VaultImportGate()
     private let linkMetadataLimiter = VaultConcurrencyLimiter(limit: 4)
     private let mediaDownloadLimiter = VaultConcurrencyLimiter(limit: 2)
-    private let cloudHydrationLimiter = VaultConcurrencyLimiter(limit: 2)
+    private let cloudHydrationLimiter = VaultCloudHydrationLimiter()
+    /// Thumbnail hydration gets its own lanes so a bulk body download holding
+    /// every body slot cannot leave visible cells without their previews.
+    private let thumbnailHydrationLimiter = VaultThumbnailWorkGate(limit: 4)
     private let ocrWorkLimiter = VaultConcurrencyLimiter(limit: 1)
     private let xRequestLimiter = VaultConcurrencyLimiter(limit: 1)
     private let xRequestPacer = VaultRequestPacer(minimumInterval: .seconds(3))
@@ -1026,7 +1803,10 @@ final class VaultViewModel: ObservableObject {
     private var manifestGeneration = 0
     private var deferredManifestSaveTask: Task<Void, Never>?
     private var foregroundInboxRetryTask: Task<Void, Never>?
+    private var sharedInboxDrainTask: Task<Void, Never>?
+    private var socialLinkMigrationTask: Task<Void, Never>?
     private var activationInFlight = false
+    private var isDrainingSharedInbox = false
     private var sessionBiometricCheckInFlight = false
     private var pendingUndo: PendingUndo?
     private var hiddenFolderBackgroundedAt: Date?
@@ -1040,20 +1820,29 @@ final class VaultViewModel: ObservableObject {
     private var ocrEntryTasks: [UUID: Task<Void, Never>] = [:]
 
     init() {
+        // iOS wakes the app through a background processing task to run
+        // maintenance. The vault key only exists while a session is unlocked,
+        // so a run that arrives while locked completes without touching data.
+        maintenanceObserver = NotificationCenter.default.addObserver(
+            forName: ContextBackgroundMaintenance.storageReclaimRequest,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let claim = notification.object as? ContextBackgroundMaintenance.Claim
+            Task { @MainActor [weak self] in
+                await self?.runBackgroundMaintenance(claim: claim)
+            }
+        }
         let arguments = ProcessInfo.processInfo.arguments
         if arguments.contains("-ui-testing") || arguments.contains("-ui-testing-content") {
             configureUITestFixture(includeContent: arguments.contains("-ui-testing-content"))
             isRestoringVault = false
             return
         }
+        entryTransferState.onCancelAll = { [weak self] in
+            self?.cancelAllDeferredCompression()
+        }
         useDefaultICloudLocation()
-    }
-
-    func dismissStatusMessage(ifMatching expected: String? = nil) {
-        guard expected == nil || statusMessage == expected else { return }
-        statusMessage = nil
-        pendingUndo = nil
-        undoLabel = nil
     }
 
     func undoLastAction() {
@@ -1062,7 +1851,7 @@ final class VaultViewModel: ObservableObject {
         undoLabel = nil
         switch action {
         case .trash(let ids):
-            restoreFromTrash(ids: ids)
+            restoreFromTrash(entryIDs: ids)
         case .move(let destinations):
             restoreMoveDestinations(destinations)
         case .favoriteEntry(let id, let previous):
@@ -1083,29 +1872,14 @@ final class VaultViewModel: ObservableObject {
         manifest.entries.filter { $0.deletedAt == nil && $0.ephemeralDuplicate }
     }
 
-    func changePIN(current: String, new: String, confirmation: String) async -> Bool {
-        guard new == confirmation else {
-            errorMessage = VaultError.passphrasesDoNotMatch.localizedDescription
-            return false
-        }
-        guard let folderURL else { return false }
-        isBusy = true
-        defer { isBusy = false }
-        do {
-            let changed = try await Task.detached(priority: .userInitiated) {
-                try VaultStore.changePassphrase(in: folderURL, currentPassphrase: current, newPassphrase: new)
-            }.value
-            config = changed.0
-            key = changed.1
-            try? VaultAutomaticUnlock.save(changed.1)
-            statusMessage = "PIN changed securely."
-            return true
-        } catch {
-            errorMessage = error.localizedDescription
-            return false
-        }
-    }
+    /// A vault whose config still holds a PIN-wrapped key. That copy stays
+    /// until the user confirms their recovery code.
+    var hasRetirablePIN: Bool { config?.wrappedMasterKeyBase64 != nil }
 
+    /// Issues a new recovery code, which immediately replaces the old one. It
+    /// is marked unconfirmed until typed back, so a code the user never saved
+    /// is asked about again on the next unlock instead of silently becoming
+    /// the only way in.
     func generateRecoveryCode() async -> String? {
         guard let folderURL, let key else { return nil }
         isBusy = true
@@ -1116,6 +1890,8 @@ final class VaultViewModel: ObservableObject {
             }.value
             config = result.0
             recoveryCode = result.1
+            UserDefaults.standard.set(result.0.vaultId.uuidString, forKey: Self.unconfirmedRecoveryVaultKey)
+            scheduleICloudUploadMonitoring()
             return result.1
         } catch {
             errorMessage = error.localizedDescription
@@ -1123,7 +1899,45 @@ final class VaultViewModel: ObservableObject {
         }
     }
 
+    /// Checks the typed code against the stored recovery copy. For vaults that
+    /// still carry a PIN-wrapped key, a match is also what deletes it.
+    func confirmRecoveryCode(_ code: String) async -> Bool {
+        guard let folderURL, let key else { return false }
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let updated = try await Task.detached(priority: .userInitiated) {
+                try VaultStore.retirePIN(in: folderURL, key: key, recoveryCode: code)
+            }.value
+            config = updated
+            recoveryCode = nil
+            isRecoveryCodeCheckPresented = false
+            UserDefaults.standard.removeObject(forKey: Self.unconfirmedRecoveryVaultKey)
+            scheduleICloudUploadMonitoring()
+            statusMessage = "Recovery code confirmed."
+            return true
+        } catch {
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    /// Only a vault that still has its PIN can defer the check; the PIN is
+    /// the fallback in the meantime.
+    func postponeRecoveryCodeCheck() {
+        guard hasRetirablePIN else { return }
+        isRecoveryCodeCheckPresented = false
+    }
+
     func clearDisplayedRecoveryCode() { recoveryCode = nil }
+
+    /// Consumes a pending error so a presented sheet can show it inline. The
+    /// app-level alert cannot appear above a sheet, so an uncleared message
+    /// would otherwise surface only after the sheet is dismissed.
+    func takeErrorMessage() -> String? {
+        defer { errorMessage = nil }
+        return errorMessage
+    }
 
     func checkStorageHealth() async {
         guard let folderURL else { return }
@@ -1138,6 +1952,310 @@ final class VaultViewModel: ObservableObject {
         } catch {
             errorMessage = error.localizedDescription
         }
+        await measureStrandedCloudStorage()
+        await refreshCloudOffloadSummary()
+    }
+
+    /// Measures mirror-only waste. The local breakdown cannot see it, which is
+    /// how an iCloud vault grows far past the size of its local library.
+    private func measureStrandedCloudStorage() async {
+        guard storageKind == .iCloudContainer, let cloudRoot = cloudFolderURL, isUnlocked else {
+            strandedCloudStorage = nil
+            return
+        }
+        let retained = VaultSyncService.mirrorBlobNames(for: manifest.entries)
+        let measured = await Task.detached(priority: .utility) {
+            VaultSyncService.strandedMirrorBytes(cloudRoot: cloudRoot, retainedBlobNames: retained)
+        }.value
+        strandedCloudStorage = measured.fileCount == 0 ? nil : measured
+    }
+
+    /// Deletes mirror objects the vault no longer retains. Local files and the
+    /// local trash are untouched, so trashed items stay restorable.
+    func reclaimStrandedCloudStorage() async {
+        guard storageKind == .iCloudContainer, let cloudRoot = cloudFolderURL, isUnlocked else { return }
+        let retained = VaultSyncService.mirrorBlobNames(for: manifest.entries)
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let result = try await Task.detached(priority: .utility) {
+                try VaultSyncService.pruneStrandedMirrorObjects(cloudRoot: cloudRoot, retainedBlobNames: retained)
+            }.value
+            statusMessage = result.removedFileCount == 0
+                ? "The iCloud mirror was already current."
+                : "Removed \(ByteCountFormatter.string(fromByteCount: result.copiedByteCount, countStyle: .file)) from iCloud."
+            await measureStrandedCloudStorage()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - Local storage reclaim
+
+    /// Gives back local space for bodies the user has not opened recently.
+    ///
+    /// Nothing is removed until a same-size, fully uploaded copy exists in the
+    /// iCloud mirror, so deleting locally can never remove the last copy.
+    /// Offloaded items keep their encrypted thumbnail, which is why the
+    /// library still browses normally and only downloads on open.
+    func reclaimCloudBackedStorage(force: Bool = false) async {
+        guard storageKind == .iCloudContainer,
+              let folderURL,
+              let cloudRoot = cloudFolderURL,
+              isUnlocked,
+              !isReclaimingCloudStorage,
+              activeCloudHydrationCount == 0 else { return }
+        guard VaultCloudOffload.isEnabled() || force else { return }
+        guard VaultStorageReclaimService.hasCloudMirror(cloudRoot: cloudRoot) else { return }
+        let retentionDays = VaultCloudOffloadRetention.current().days
+        let budgetByteCount = VaultOffloadBudget.current().byteCount
+        guard retentionDays != nil || budgetByteCount != nil else {
+            await refreshCloudOffloadSummary()
+            return
+        }
+        guard mediaImportBatchCount == 0,
+              localImportBatchCount == 0,
+              deferredCompressionTask == nil,
+              !isExportingBackup,
+              !isVerifyingIntegrity else { return }
+
+        isReclaimingCloudStorage = true
+        defer { isReclaimingCloudStorage = false }
+        // Access recorded during this session has to land before the window is
+        // judged, or an item read a minute ago would look untouched.
+        flushAccessJournal()
+        let snapshot = manifest
+        let forcedIDs = forcedOffloadEntryIDs
+        forcedOffloadEntryIDs = []
+        let operationID = entryTransferState.log(
+            "Freeing up local storage",
+            detail: "Checking which local copies are safely stored in iCloud",
+            progress: 0,
+            systemImage: "icloud.and.arrow.up",
+            cancellation: { [weak self] in self?.cloudReclaimWork?.cancel() }
+        )
+        let onProgress = operationProgressHandler(for: operationID)
+        do {
+            let work = Task.detached(priority: .utility) {
+                try VaultStorageReclaimService.offload(
+                    entries: snapshot.entries,
+                    folderURL: folderURL,
+                    cloudRoot: cloudRoot,
+                    retentionDays: retentionDays,
+                    budgetByteCount: budgetByteCount,
+                    forceOffloadEntryIDs: forcedIDs,
+                    onProgress: onProgress
+                )
+            }
+            cloudReclaimWork = work
+            defer { cloudReclaimWork = nil }
+            let outcome = try await withTaskCancellationHandler {
+                try await work.value
+            } onCancel: {
+                work.cancel()
+            }
+            if Task.isCancelled {
+                entryTransferState.finishCancellation(operationID)
+            } else if isUnlocked {
+                applyCloudOffload(outcome, operationID: operationID)
+            } else {
+                // The session locked while the pass ran. The bodies are gone,
+                // and the manifest simply keeps a stale flag that the next
+                // pass corrects, so nothing needs writing here.
+                VaultPrivacyLog.event("local storage reclaim finished while locked", category: "storage")
+            }
+        } catch is CancellationError {
+            entryTransferState.finishCancellation(operationID)
+            forcedOffloadEntryIDs.formUnion(forcedIDs)
+        } catch {
+            entryTransferState.fail(operationID, error: error)
+            VaultPrivacyLog.failure("local storage reclaim failed", error: error, category: "storage")
+        }
+        await refreshCloudOffloadSummary()
+    }
+
+    func setPinnedLocally(_ pinned: Bool, for entry: VaultEntry) {
+        updateEntries(ids: [entry.id]) { $0.pinnedLocally = pinned ? true : nil }
+        guard !pinned else {
+            Task { await downloadEntry(entry, userInitiated: true) }
+            return
+        }
+        forcedOffloadEntryIDs.insert(entry.id)
+        startBackgroundCloudOffload()
+    }
+
+    private func applyCloudOffload(
+        _ outcome: VaultStorageReclaimService.Outcome,
+        operationID: UUID
+    ) {
+        guard !outcome.offloadedEntryIDs.isEmpty else {
+            let detail = outcome.deferredEntryCount > 0
+                ? "Waiting on iCloud to finish uploading"
+                : "Everything on this iPhone was used recently"
+            entryTransferState.complete(operationID, label: "Nothing to free up", detail: detail)
+            return
+        }
+        let ids = Set(outcome.offloadedEntryIDs)
+        let offloadedAt = outcome.checkedAt
+        updateEntries(ids: ids) { entry in
+            entry.offloadedAt = offloadedAt
+        }
+        releaseDecryptedCopies(of: ids)
+        let size = ByteCountFormatter.string(fromByteCount: outcome.reclaimedByteCount, countStyle: .file)
+        let noun = ids.count == 1 ? "item" : "items"
+        statusMessage = "Freed \(size) · \(ids.count) \(noun) now download on open."
+        entryTransferState.complete(
+            operationID,
+            label: "Freed \(size)",
+            detail: "\(ids.count) \(noun) will download when opened"
+        )
+        VaultPrivacyLog.event("offloaded local bodies", category: "storage")
+    }
+
+    /// Drops decrypted scratch copies of bodies that just left the device.
+    /// They live in the temporary directory, but leaving them behind would
+    /// mean the space was never actually reclaimed.
+    private func releaseDecryptedCopies(of ids: Set<UUID>) {
+        var urls: [URL] = []
+        for id in ids {
+            if let cached = previewCache.removeValue(forKey: id) { urls.append(cached) }
+        }
+        guard !urls.isEmpty else { return }
+        Task.detached(priority: .utility) {
+            for url in urls { try? FileManager.default.removeItem(at: url) }
+        }
+    }
+
+    /// Local versus cloud-only bodies, for the storage screen.
+    private func refreshCloudOffloadSummary() async {
+        guard let folderURL, isUnlocked else {
+            cloudOffloadSummary = nil
+            return
+        }
+        let snapshot = manifest
+        cloudOffloadSummary = await Task.detached(priority: .utility) {
+            VaultStorageReclaimService.summary(entries: snapshot.entries, folderURL: folderURL)
+        }.value
+    }
+
+    /// Records that the user actually looked at an item, which is what keeps
+    /// its local body inside the retention window.
+    func noteEntryAccessed(_ entryID: UUID) {
+        let date = Date()
+        guard let entry = manifest.entries.first(where: { $0.id == entryID }) else { return }
+        if let existing = entry.lastAccessedAt,
+           date.timeIntervalSince(existing) <= Self.accessJournalGranularity {
+            return
+        }
+        // Buffer the touch and fold many entries into one manifest save;
+        // saving here would rewrite the encrypted index once per opened cell.
+        accessJournal[entryID] = date
+        scheduleAccessJournalFlush()
+    }
+
+    /// Folds recorded access into the manifest. Batched, because opening a
+    /// folder of photos would otherwise rewrite the encrypted index once per
+    /// cell, and forced before a reclaim pass, which is the only reader that
+    /// needs fresh timestamps.
+    func flushAccessJournal() {
+        accessJournalFlushTask?.cancel()
+        accessJournalFlushTask = nil
+        guard isUnlocked, !accessJournal.isEmpty else { return }
+        let recorded = accessJournal
+        accessJournal.removeAll(keepingCapacity: true)
+
+        var knownDates: [UUID: Date?] = [:]
+        for entry in manifest.entries { knownDates[entry.id] = entry.lastAccessedAt }
+        let granularity = Self.accessJournalGranularity
+        let meaningful = recorded.filter { id, date in
+            guard let existing = knownDates[id] else { return false }
+            guard let existing else { return true }
+            return date.timeIntervalSince(existing) > granularity
+        }
+        guard !meaningful.isEmpty else { return }
+        updateEntries(ids: Set(meaningful.keys)) { entry in
+            guard let date = meaningful[entry.id] else { return }
+            if let existing = entry.lastAccessedAt, date.timeIntervalSince(existing) <= granularity { return }
+            entry.lastAccessedAt = date
+        }
+    }
+
+    private func scheduleAccessJournalFlush() {
+        guard accessJournalFlushTask == nil else { return }
+        accessJournalFlushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(300))
+            guard let self, !Task.isCancelled else { return }
+            self.accessJournalFlushTask = nil
+            self.flushAccessJournal()
+        }
+    }
+
+    /// Clears the cloud-only flag for entries whose body is back on device.
+    private func markLocalCopiesRestored(entryIDs: Set<UUID>) {
+        guard !entryIDs.isEmpty else { return }
+        let now = Date()
+        updateEntries(ids: entryIDs) { entry in
+            entry.offloadedAt = nil
+            entry.lastAccessedAt = now
+        }
+    }
+
+    /// Runs one reclaim pass while iOS still lets the app finish its work.
+    private func startBackgroundCloudOffload() {
+        guard storageKind == .iCloudContainer,
+              isUnlocked,
+              VaultCloudOffload.isEnabled(),
+              VaultCloudOffloadRetention.current().days != nil || VaultOffloadBudget.current().byteCount != nil,
+              cloudOffloadBackgroundTask == .invalid else { return }
+        cloudOffloadBackgroundTask = UIApplication.shared.beginBackgroundTask(
+            withName: "Free up local storage"
+        ) { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.cloudOffloadTask?.cancel()
+                self?.endCloudOffloadBackgroundTask()
+            }
+        }
+        cloudOffloadTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.reclaimCloudBackedStorage()
+            self.cloudOffloadTask = nil
+            self.endCloudOffloadBackgroundTask()
+        }
+    }
+
+    private func endCloudOffloadBackgroundTask() {
+        guard cloudOffloadBackgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(cloudOffloadBackgroundTask)
+        cloudOffloadBackgroundTask = .invalid
+    }
+
+    /// Entry point for the background processing task. A run that arrives while
+    /// the vault is locked has no key to read the index with, so it finishes
+    /// immediately and waits for the next opportunity.
+    private func runBackgroundMaintenance(claim: ContextBackgroundMaintenance.Claim?) async {
+        guard let task = claim?.take() else { return }
+        pendingMaintenanceTask = task
+        task.expirationHandler = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.cloudOffloadTask?.cancel()
+                self?.finishMaintenanceTask(success: false)
+            }
+        }
+        guard isUnlocked else {
+            finishMaintenanceTask(success: false)
+            return
+        }
+        await reclaimCloudBackedStorage()
+        finishMaintenanceTask(success: true)
+    }
+
+    /// Completes the pending background task exactly once. The expiry handler
+    /// and the normal return path both land here, so a deadline that fires
+    /// mid-pass cannot double-complete it.
+    private func finishMaintenanceTask(success: Bool) {
+        guard let task = pendingMaintenanceTask else { return }
+        pendingMaintenanceTask = nil
+        task.setTaskCompleted(success: success)
     }
 
     /// Decrypts stored blobs and authenticates their AES-GCM tags. A quick
@@ -1185,6 +2303,38 @@ final class VaultViewModel: ObservableObject {
         }
     }
 
+    /// Imports a freshly recorded voice memo and transcribes it immediately —
+    /// recording is explicitly user initiated, exactly like Transcribe Library.
+    func importVoiceMemo(_ payload: ImportPayload) async -> Bool {
+        guard await importPayloads([payload], destinationFolderID: selectedFolderID) else { return false }
+        if let entry = manifest.entries.first(where: {
+            $0.originalName == payload.originalName && $0.kind == .audio && $0.deletedAt == nil
+        }) {
+            statusMessage = "Transcribing memo…"
+            await transcribeEntry(entry)
+        }
+        return true
+    }
+
+    /// Transcribes a single entry on demand and stores the transcript in the
+    /// encrypted manifest, mirroring the batch library pass.
+    func transcribeEntry(_ entry: VaultEntry) async {
+        guard isUnlocked,
+              entry.deletedAt == nil,
+              !entry.ephemeralDuplicate,
+              entry.transcriptVersion != VaultTranscriptionService.currentVersion,
+              VaultTranscriptionService.supports(entry.contentType) else { return }
+        guard let url = await previewURL(for: entry) else { return }
+        let text = await VaultTranscriptionService.transcribe(url: url)
+        mutateManifestAndPersist(syncMessage: text == nil ? "Transcription unavailable for this recording" : "Added encrypted transcript") { manifest in
+            guard let index = manifest.entries.firstIndex(where: { $0.id == entry.id && $0.blobName == entry.blobName }) else { return }
+            manifest.version = max(manifest.version, 4)
+            manifest.entries[index].transcriptText = text
+            manifest.entries[index].transcriptIndexedAt = Date()
+            manifest.entries[index].transcriptVersion = VaultTranscriptionService.currentVersion
+        }
+    }
+
     /// Re-checks a small batch of saved links so dead references surface
     /// instead of accumulating silently. Honors the link-preview privacy
     /// toggle: if the user does not want Context contacting sites, it doesn't.
@@ -1199,23 +2349,40 @@ final class VaultViewModel: ObservableObject {
         )
         guard !candidates.isEmpty else { return }
 
-        var results: [VaultLinkHealthService.Result] = []
-        for entry in candidates {
-            guard !Task.isCancelled else { break }
-            if let result = await VaultLinkHealthService.check(entry) {
-                results.append(result)
+        // Checked concurrently with a small cap: serial checks made the batch
+        // take the SUM of up-to-20s timeouts instead of the MAX, and the
+        // single manifest write at the end kept results out of reach of an
+        // app suspension until every link answered.
+        let checked = await withTaskGroup(
+            of: (VaultEntry, VaultLinkHealthService.Result?).self
+        ) { group in
+            var iterator = candidates.makeIterator()
+            var collected: [(VaultEntry, VaultLinkHealthService.Result?)] = []
+            func addNext() {
+                guard let entry = iterator.next() else { return }
+                group.addTask {
+                    let result = await VaultLinkHealthService.check(entry)
+                    return (entry, result)
+                }
             }
+            for _ in 0..<VaultLinkHealthService.checkConcurrency { addNext() }
+            while let pair = await group.next() {
+                collected.append(pair)
+                addNext()
+            }
+            return collected
         }
+        let results = checked.compactMap { pair in pair.1.map { (entryID: pair.0.id, result: $0) } }
         guard !results.isEmpty else { return }
 
         var updated = manifest
         let now = Date()
         var changed = false
-        for result in results {
-            guard let index = updated.entries.firstIndex(where: { $0.id == result.entryID }) else { continue }
+        for item in results {
+            guard let index = updated.entries.firstIndex(where: { $0.id == item.entryID }) else { continue }
             updated.entries[index].linkLastCheckedAt = now
-            updated.entries[index].linkLastStatusCode = result.statusCode
-            updated.entries[index].linkIsUnreachable = result.isUnreachable ? true : nil
+            updated.entries[index].linkLastStatusCode = item.result.statusCode
+            updated.entries[index].linkIsUnreachable = item.result.isUnreachable ? true : nil
             changed = true
         }
         guard changed else { return }
@@ -1226,6 +2393,42 @@ final class VaultViewModel: ObservableObject {
 
     var unreachableLinkCount: Int {
         manifest.entries.filter { $0.deletedAt == nil && $0.unreachableLink }.count
+    }
+
+    /// Entries flagged as dead links, oldest check first — the input for the
+    /// link-rot autopsy report.
+    var unreachableLinkEntries: [VaultEntry] {
+        manifest.entries
+            .filter { $0.deletedAt == nil && $0.unreachableLink }
+            .sorted { ($0.linkLastCheckedAt ?? .distantPast) < ($1.linkLastCheckedAt ?? .distantPast) }
+    }
+
+    /// User-initiated re-check of a single dead link from the report sheet.
+    func recheckLinkHealth(for entry: VaultEntry) async {
+        guard let result = await VaultLinkHealthService.check(entry) else { return }
+        var updated = manifest
+        guard let index = updated.entries.firstIndex(where: { $0.id == entry.id }) else { return }
+        updated.entries[index].linkLastCheckedAt = Date()
+        updated.entries[index].linkLastStatusCode = result.statusCode
+        updated.entries[index].linkIsUnreachable = result.isUnreachable ? true : nil
+        updated.updatedAt = Date()
+        manifest = updated
+        persistCurrentManifestInBackground()
+        if !result.isUnreachable {
+            statusMessage = "Link is alive again."
+        }
+    }
+
+    /// Asks the Wayback Machine to capture a link's target now. The link entry
+    /// itself is untouched; the capture lives at archive.org.
+    func requestWaybackSnapshot(for entry: VaultEntry) async -> Bool {
+        guard let url = VaultLinkHealthService.url(for: entry) else { return false }
+        statusMessage = "Requesting a Wayback Machine capture…"
+        let accepted = await WaybackMachineService.requestSnapshot(of: url)
+        statusMessage = accepted
+            ? "Wayback capture requested. The copy usually appears within a few minutes."
+            : "The Wayback Machine refused the capture request. It may be rate limiting."
+        return accepted
     }
 
     /// Items the user started but has not finished, most recent first.
@@ -1265,7 +2468,7 @@ final class VaultViewModel: ObservableObject {
             retention: retention
         )
         guard !expired.isEmpty else { return }
-        await permanentlyDelete(ids: expired)
+        await permanentlyDelete(entryIDs: expired)
         statusMessage = "Removed \(expired.count) expired item\(expired.count == 1 ? "" : "s") from Trash."
     }
 
@@ -1306,6 +2509,26 @@ final class VaultViewModel: ObservableObject {
         }
         defer { monitor.cancel() }
 
+        // A backup must be a complete recovery point, and restoring from it
+        // must not depend on the network. Anything that lives only in iCloud
+        // is pulled back first, with the reason shown instead of a bare
+        // "unreadable item" failure.
+        let cloudOnly = manifest.entries.filter {
+            $0.deletedAt == nil && !$0.ephemeralDuplicate && $0.offloadedToCloud
+        }
+        if !cloudOnly.isEmpty {
+            guard cloudFolderURL != nil else {
+                errorMessage = "Some items live only in iCloud. Reconnect iCloud storage to back them up."
+                return false
+            }
+            statusMessage = "Downloading \(cloudOnly.count) item\(cloudOnly.count == 1 ? "" : "s") from iCloud for the backup…"
+            for entry in cloudOnly {
+                guard await downloadEntry(entry, userInitiated: true) else {
+                    errorMessage = "Couldn’t download everything for the backup, so no backup was written. Try again on a stable connection."
+                    return false
+                }
+            }
+        }
         do {
             try await Task.detached(priority: .utility) {
                 try VaultBackupService.exportArchive(
@@ -1353,7 +2576,7 @@ final class VaultViewModel: ObservableObject {
                 : "Nothing could be restored from that backup."
             return imported
         } catch {
-            errorMessage = error.localizedDescription
+            recordImportFailure(error, label: "Backup import failed")
             return false
         }
     }
@@ -1590,8 +2813,7 @@ final class VaultViewModel: ObservableObject {
         try? FileManager.default.removeItem(at: root)
         do {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-            _ = try VaultStore.createVault(in: root, passphrase: "123456")
-            let unlocked = try VaultStore.unlockVault(in: root, passphrase: "123456")
+            let unlocked = try VaultStore.createVault(in: root)
             folderURL = root
             storageKind = .appContainer
             config = unlocked.0
@@ -1610,12 +2832,13 @@ final class VaultViewModel: ObservableObject {
                     id: lockedID,
                     name: "Locked Vault",
                     createdAt: Date(),
-                    iconName: "lock.folder.fill",
+                    iconName: "lock.fill",
                     isPrivate: true,
                     pinHash: Data(lockedDigest).base64EncodedString()
                 )
                 manifest.folders = [parent, first, second, manga, comicSeries, hidden, locked]
-                let requestedGridCount = ProcessInfo.processInfo.environment["UI_TEST_SCROLL_GRID_COUNT"].flatMap(Int.init) ?? 2
+                let requestedGridCount = ProcessInfo.processInfo.arguments.contains("-ui-testing-large-library")
+                    ? 120 : (ProcessInfo.processInfo.environment["UI_TEST_SCROLL_GRID_COUNT"].flatMap(Int.init) ?? 2)
                 let images = (0..<max(2, requestedGridCount)).map { index -> ImportPayload in
                     let color = requestedGridCount == 2
                         ? [UIColor.systemRed, UIColor.systemBlue][index]
@@ -1638,6 +2861,34 @@ final class VaultViewModel: ObservableObject {
                     return ImportPayload(data: image.jpegData(compressionQuality: 0.9)!, originalName: "Page \(index + 1).jpg", contentType: .jpeg, kind: .photo)
                 }
                 manifest = try VaultStore.importPayloads(images, folderURL: root, key: unlocked.1, currentManifest: manifest, destinationFolderID: parent.id)
+                if let encodedGIF = ProcessInfo.processInfo.environment["UI_TEST_GIF"],
+                   let gif = Data(base64Encoded: encodedGIF) {
+                    manifest = try VaultStore.importPayloads(
+                        [ImportPayload(data: gif, originalName: "Animated Fixture.gif", contentType: .gif, kind: .photo)],
+                        folderURL: root, key: unlocked.1, currentManifest: manifest
+                    )
+                }
+                let bunkrFixtureURL = ProcessInfo.processInfo.environment["UI_TEST_BUNKR_ALBUM_URL"]
+                    ?? (ProcessInfo.processInfo.environment["UI_TEST_BUNKR_LINK"] == "1"
+                        ? "https://bunkr.cr/a/context-ui-fixture" : nil)
+                if let bunkrFixtureURL {
+                    let payload = ImportPayload(
+                        data: Data(bunkrFixtureURL.utf8),
+                        originalName: "Bunkr Album Fixture",
+                        contentType: .url,
+                        kind: .link,
+                        capturedAt: Date(),
+                        sourceURL: bunkrFixtureURL,
+                        sourceApplication: "Context"
+                    )
+                    manifest = try VaultStore.importPayloads(
+                        [payload],
+                        folderURL: root,
+                        key: unlocked.1,
+                        currentManifest: manifest,
+                        destinationFolderID: nil
+                    )
+                }
                 if ProcessInfo.processInfo.environment["UI_TEST_VIDEO_MENU"] == "1" {
                     let video = ImportPayload(
                         data: Data(repeating: 0x42, count: 1_000_000),
@@ -1679,21 +2930,51 @@ final class VaultViewModel: ObservableObject {
                     if let folderIndex = manifest.folders?.firstIndex(where: { $0.id == comicSeries.id }) {
                         manifest.folders?[folderIndex].isFavorite = true
                     }
+                    unlockedFolderIDs.insert(comicSeries.id)
                     for entryIndex in manifest.entries.indices where manifest.entries[entryIndex].folderID == parent.id {
                         manifest.entries[entryIndex].isFavorite = true
                     }
                 }
             }
+            if let count = ProcessInfo.processInfo.arguments.contains("-ui-testing-large-library")
+                ? 10_000 : ProcessInfo.processInfo.environment["UI_TEST_LIBRARY_COUNT"].flatMap(Int.init),
+               let template = manifest.entries.first(where: { $0.kind == .photo }) {
+                var expanded = manifest
+                for index in 0..<min(count, 50_000) {
+                    var entry = template
+                    entry.id = UUID()
+                    entry.thumbnailBlobName = nil
+                    entry.blobName = "scale-\(entry.id.uuidString).vaultblob"
+                    entry.originalName = "Scale Photo \(index).jpg"
+                    entry.importedAt = template.importedAt.addingTimeInterval(-Double(index + 1))
+                    expanded.entries.append(entry)
+                }
+                manifest = expanded
+            }
             hasVault = true
             isUnlocked = true
-            if ProcessInfo.processInfo.environment["UI_TEST_LIBRARY_REVISION_PULSE"] == "1" {
+            let repeatsMenuRefresh = ProcessInfo.processInfo.environment["UI_TEST_CONTEXT_MENU_REFRESH"] == "1"
+            if ProcessInfo.processInfo.environment["UI_TEST_LIBRARY_REVISION_PULSE"] == "1" || repeatsMenuRefresh {
                 Task { [weak self] in
-                    try? await Task.sleep(for: .seconds(3))
-                    guard let self else { return }
-                    var refreshed = self.manifest
-                    refreshed.updatedAt = Date()
-                    self.manifest = refreshed
+                    for _ in 0..<(repeatsMenuRefresh ? 90 : 10) {
+                        try? await Task.sleep(for: .seconds(repeatsMenuRefresh ? 1 : 3))
+                        guard let self, !Task.isCancelled else { return }
+                        var refreshed = self.manifest
+                        refreshed.updatedAt = Date()
+                        if repeatsMenuRefresh {
+                            for index in refreshed.entries.indices {
+                                refreshed.entries[index].plainByteCount += 1024
+                            }
+                        }
+                        self.manifest = refreshed
+                    }
                 }
+            }
+            if ProcessInfo.processInfo.environment["UI_TEST_NOTIFICATIONS"] == "1" {
+                let first = entryTransferState.log("Importing Photos", progress: 0)
+                entryTransferState.complete(first, label: "Imported 4 photos")
+                let second = entryTransferState.log("Importing Photos", progress: 0)
+                entryTransferState.fail(second, error: CocoaError(.fileReadUnknown))
             }
             if let rawCount = ProcessInfo.processInfo.environment["UI_TEST_SHARED_INBOX_COUNT"],
                let count = Int(rawCount), count > 0 {
@@ -1751,7 +3032,7 @@ final class VaultViewModel: ObservableObject {
         }
     }
 
-    var currentFolders: [VaultFolder] { manifest.folders ?? [] }
+    var currentFolders: [VaultFolder] { (manifest.folders ?? []).filter { $0.deletedAt == nil } }
 
     func entry(withID id: UUID) -> VaultEntry? { entriesByID[id] }
 
@@ -1796,11 +3077,6 @@ final class VaultViewModel: ObservableObject {
             .allSatisfy { corpus.localizedStandardContains(String($0)) }
     }
 
-    /// Pre-computed entries for a specific folder (avoids scanning all entries).
-    func activeEntries(in folderID: UUID) -> [VaultEntry] {
-        activeEntriesByFolderID[folderID] ?? []
-    }
-
     /// Input is an inbox rollup: its source subfolders refine the same collection,
     /// so the parent shows every visible descendant without rescanning the manifest.
     func activeEntriesForDisplay(in folderID: UUID) -> [VaultEntry] {
@@ -1823,9 +3099,12 @@ final class VaultViewModel: ObservableObject {
         return currentFolders.first(where: { $0.id == selectedFolderID })?.name
     }
 
-    var trashedEntries: [VaultEntry] {
-        manifest.entries.filter { $0.deletedAt != nil }.sorted { ($0.deletedAt ?? .distantPast) > ($1.deletedAt ?? .distantPast) }
-    }
+    private var trashedEntriesCache: [VaultEntry] = []
+    private var trashedFoldersCache: [VaultFolder] = []
+
+    var trashedEntries: [VaultEntry] { trashedEntriesCache }
+
+    var trashedFolders: [VaultFolder] { trashedFoldersCache }
 
     func itemCount(in folder: VaultFolder) -> Int {
         folderItemCounts[folder.id, default: 0]
@@ -1909,10 +3188,6 @@ final class VaultViewModel: ObservableObject {
         scheduleICloudUploadMonitoring()
     }
 
-    func forgetFolder() {
-        clearLocalVaultAccess()
-    }
-
     private func clearLocalVaultAccess() {
         clearPreviewCache()
         clearSearchIndex()
@@ -1934,19 +3209,19 @@ final class VaultViewModel: ObservableObject {
         requiresSessionAuthentication = false
     }
 
-    func createVault(passphrase: String, confirmation: String) {
+    func createVault() {
         Task {
             isBusy = true
             defer { isBusy = false }
             do {
-                try validatePIN(passphrase)
-                guard passphrase == confirmation else { throw VaultError.passphrasesDoNotMatch }
                 guard let folderURL else { throw VaultError.missingFolder }
-                let unlocked = try await Task.detached(priority: .userInitiated) {
-                    _ = try VaultStore.createVault(in: folderURL, passphrase: passphrase)
-                    return try VaultStore.unlockVault(in: folderURL, passphrase: passphrase)
+                let created = try await Task.detached(priority: .userInitiated) {
+                    try VaultStore.createVault(in: folderURL)
                 }.value
-                await finishUnlock(unlocked, message: "Storage created.")
+                try VaultBiometrics.save(created.1)
+                UserDefaults.standard.set(created.0.vaultId.uuidString, forKey: Self.unconfirmedRecoveryVaultKey)
+                recoveryCode = created.3
+                await finishUnlock((created.0, created.1, created.2), message: "Storage created.", storesBiometricKey: false)
                 await reconcileTrashStorage()
                 await repairOpaqueMediaEntries()
                 await drainSharedInbox()
@@ -1956,20 +3231,25 @@ final class VaultViewModel: ObservableObject {
         }
     }
 
-    func unlock(passphrase: String) {
+    /// The lock screen's code field. A recovery code always works; six digits
+    /// are checked against the duress PIN and, for vaults not yet upgraded,
+    /// the legacy storage PIN.
+    func unlock(code: String) {
         Task {
             isBusy = true
             defer { isBusy = false }
             do {
-                try validatePIN(passphrase)
-                if VaultDuressPIN.matches(passphrase) {
+                let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+                let isPIN = trimmed.count == 6 && trimmed.allSatisfy(\.isNumber)
+                if isPIN, VaultDuressPIN.matches(trimmed) {
                     clearLocalVaultAccess()
                     statusMessage = "Choose a storage location to get started."
                     return
                 }
                 guard let folderURL else { throw VaultError.missingFolder }
                 let unlocked = try await Task.detached(priority: .userInitiated) {
-                    try VaultStore.unlockVault(in: folderURL, passphrase: passphrase)
+                    if isPIN { return try VaultStore.unlockVault(in: folderURL, passphrase: trimmed) }
+                    return try VaultStore.unlockVault(in: folderURL, recoveryCode: trimmed)
                 }.value
                 await finishUnlock(unlocked, message: "Storage unlocked.")
                 await reconcileTrashStorage()
@@ -1983,7 +3263,8 @@ final class VaultViewModel: ObservableObject {
 
     private func finishUnlock(
         _ unlocked: (VaultConfig, SymmetricKey, VaultManifest),
-        message: String? = nil
+        message: String? = nil,
+        storesBiometricKey: Bool = true
     ) async {
         // Build only the structural display index before publishing the unlocked
         // home screen. OCR/transcript search normalization is deliberately deferred
@@ -2014,8 +3295,26 @@ final class VaultViewModel: ObservableObject {
         hasVault = true
         isRestoringVault = false
         isWaitingForAutomaticUnlock = false
-        try? VaultAutomaticUnlock.save(unlocked.1)
+        var hasBiometricKey = !storesBiometricKey
+        if storesBiometricKey {
+            do {
+                try VaultBiometrics.save(unlocked.1)
+                hasBiometricKey = true
+            } catch {
+                VaultPrivacyLog.failure("biometric key save failed", error: error, category: "biometrics")
+            }
+        }
+        // The legacy key goes only once its replacement exists, so a failed
+        // Keychain write never leaves this device with no unlock path at all.
+        if !ContextSecurityPolicy.requiresFaceIDOnLaunch() {
+            try? VaultAutomaticUnlock.save(unlocked.1)
+        } else if hasBiometricKey {
+            VaultAutomaticUnlock.remove()
+        }
+        isRecoveryCodeCheckPresented = unlocked.0.wrappedMasterKeyBase64 != nil
+            || UserDefaults.standard.string(forKey: Self.unconfirmedRecoveryVaultKey) == unlocked.0.vaultId.uuidString
         statusMessage = message
+        resumeDeferredCompression()
         // Local unlock is complete before any cloud work begins. A saved
         // vault can now be mirrored opportunistically without delaying the
         // first frame or the import UI.
@@ -2027,16 +3326,17 @@ final class VaultViewModel: ObservableObject {
                 generation: launchIndexGeneration
             )
         }
-        // Defer expensive migrations to after first frame renders
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 100_000_000) // 100ms — let UI draw first
-            migrateMangaLibraryIfNeeded()
-            migrateBooksLibraryIfNeeded()
-            migrateSystemLibraryVisibilityIfNeeded()
-            await migrateExistingSocialLinksIfNeeded()
+        // Defer expensive migrations to after first frame renders, but retain
+        // the task so Activity cancellation can stop the actual work.
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.migrateMangaLibraryIfNeeded()
+            self.migrateBooksLibraryIfNeeded()
+            self.migrateSystemLibraryVisibilityIfNeeded()
         }
     }
 
+    /// The normal launch path, so it stays quiet: no status banner on success.
     func unlockWithFaceID() async {
         guard !isUnlocked, !isBusy else { return }
         isBusy = true
@@ -2044,41 +3344,38 @@ final class VaultViewModel: ObservableObject {
         do {
             errorMessage = nil
             guard let folderURL else { throw VaultError.missingFolder }
-            let biometricKey = try await VaultBiometrics.load()
+            let key: SymmetricKey
+            let migratesLegacyKey: Bool
+            if let savedKey = try? VaultAutomaticUnlock.load() {
+                let requiresFaceID = ContextSecurityPolicy.requiresFaceIDOnLaunch()
+                if requiresFaceID {
+                    try await VaultBiometrics.authenticateDeviceOwner(reason: "Unlock your encrypted storage")
+                }
+                key = savedKey
+                migratesLegacyKey = requiresFaceID
+            } else {
+                key = try await VaultBiometrics.load()
+                migratesLegacyKey = false
+            }
             let unlocked = try await Task.detached(priority: .userInitiated) {
-                try VaultStore.unlockVault(in: folderURL, key: biometricKey)
+                try VaultStore.unlockVault(in: folderURL, key: key)
             }.value
-            await finishUnlock(unlocked, message: "Unlocked with Face ID.")
+            await finishUnlock(unlocked, storesBiometricKey: migratesLegacyKey)
             await reconcileTrashStorage()
             await repairOpaqueMediaEntries()
             await drainSharedInbox()
         } catch {
             isRestoringVault = false
             isWaitingForAutomaticUnlock = false
-            statusMessage = "Enter your PIN to unlock."
-        }
-    }
-
-    private func unlockAutomatically() async -> Bool {
-        guard !isUnlocked, !isBusy, let folderURL else { return false }
-        do {
-            let automaticKey = try VaultAutomaticUnlock.load()
-            let unlocked = try await Task.detached(priority: .userInitiated) {
-                try VaultStore.unlockVault(in: folderURL, key: automaticKey)
-            }.value
-            // Automatic unlock is the normal launch path. Keep it quiet so the
-            // transient status banner does not appear every time the app opens.
-            await finishUnlock(unlocked)
-            await reconcileTrashStorage()
-            await repairOpaqueMediaEntries()
-            await drainSharedInbox()
-            return true
-        } catch {
-            return false
+            statusMessage = "Use Face ID or your recovery code to unlock."
         }
     }
 
     func applicationDidBecomeActive() async {
+        defer {
+            endDeferredCompressionBackgroundTask()
+            resumeDeferredCompression()
+        }
         if ContextQuickActions.consumePendingEgressBoot() {
             // "Open Safe" is the intentionally discreet egress boot. Reuse the
             // established duress behavior: forget only local access and keys;
@@ -2112,24 +3409,36 @@ final class VaultViewModel: ObservableObject {
             scheduleForegroundInboxRetries()
             await purgeExpiredTrash()
             await refreshStaleLinkHealth()
+            await refreshCloudOffloadSummary()
         } else if hasVault {
-            // Existing installations may have only the old Face ID-protected
-            // key. Use it once to migrate; every later launch is automatic.
-            if !(await unlockAutomatically()) {
-                await unlockWithFaceID()
-            }
+            // The Face ID sheet itself makes the scene inactive and then
+            // active again, so prompt once per foreground visit; a cancelled
+            // prompt must not immediately reopen.
+            guard !hasPromptedFaceIDThisVisit else { return }
+            hasPromptedFaceIDThisVisit = true
+            await unlockWithFaceID()
         } else {
             isRestoringVault = false
             isWaitingForAutomaticUnlock = false
         }
     }
 
+    private var hasPromptedFaceIDThisVisit = false
+
     func applicationDidEnterBackground() {
+        hasPromptedFaceIDThisVisit = false
+        beginDeferredCompressionBackgroundTaskIfNeeded()
         hiddenFolderBackgroundedAt = isHiddenFolderSelected ? Date() : nil
         sessionBackgroundedAt = isUnlocked ? Date() : nil
         idleLockTask?.cancel()
         idleLockTask = nil
+        // Leaving the app is the natural moment to give back space: uploads
+        // have settled, and nobody is scrolling through the grid that would
+        // immediately pull the bodies back.
+        flushAccessJournal()
         flushPendingManifestPersistence()
+        startBackgroundCloudOffload()
+        ContextBackgroundMaintenance.scheduleStorageReclaim()
     }
 
     // MARK: - Session lock posture
@@ -2207,19 +3516,20 @@ final class VaultViewModel: ObservableObject {
         return folderIsInHiddenHierarchy(folder)
     }
 
-    func configureDuressPIN(currentPIN: String, duressPIN: String, confirmation: String) async -> Bool {
+    func configureDuressPIN(duressPIN: String, confirmation: String) async -> Bool {
         do {
-            try validatePIN(currentPIN)
             try validatePIN(duressPIN)
             guard duressPIN == confirmation else { throw VaultError.passphrasesDoNotMatch }
-            guard duressPIN != currentPIN else {
-                errorMessage = "The duress PIN must be different from your storage PIN."
-                return false
+            if hasRetirablePIN, let folderURL {
+                let opensVault = (try? await Task.detached(priority: .userInitiated) {
+                    try VaultStore.unlockVault(in: folderURL, passphrase: duressPIN)
+                }.value) != nil
+                guard !opensVault else {
+                    errorMessage = "The duress PIN must be different from your old storage PIN."
+                    return false
+                }
             }
-            guard let folderURL else { throw VaultError.missingFolder }
-            _ = try await Task.detached(priority: .userInitiated) {
-                try VaultStore.unlockVault(in: folderURL, passphrase: currentPIN)
-            }.value
+            try await VaultBiometrics.authenticateDeviceOwner(reason: "Set a duress PIN")
             try VaultDuressPIN.save(duressPIN)
             statusMessage = "Duress PIN enabled."
             return true
@@ -2229,17 +3539,25 @@ final class VaultViewModel: ObservableObject {
         }
     }
 
+    func setRequiresFaceIDOnLaunch(_ required: Bool) {
+        UserDefaults.standard.set(required, forKey: ContextSecurityPolicy.faceIDOnLaunchDefaultsKey)
+        if required {
+            VaultAutomaticUnlock.remove()
+        } else if let key {
+            try? VaultAutomaticUnlock.save(key)
+        }
+    }
+
     func removeDuressPIN() {
         VaultDuressPIN.remove()
         statusMessage = "Duress PIN removed."
     }
 
-    func validateSessionPIN(_ pin: String) async -> Bool {
+    func validateSessionRecoveryCode(_ code: String) async -> Bool {
         guard isUnlocked, let folderURL else { return false }
         do {
-            try validatePIN(pin)
             _ = try await Task.detached(priority: .userInitiated) {
-                try VaultStore.unlockVault(in: folderURL, passphrase: pin)
+                try VaultStore.unlockVault(in: folderURL, recoveryCode: code)
             }.value
             return true
         } catch { return false }
@@ -2253,6 +3571,7 @@ final class VaultViewModel: ObservableObject {
     }
 
     func completeSessionAuthentication() {
+        defer { resumeDeferredCompression() }
         let shouldDrainSharedInbox = requiresSessionAuthentication && isUnlocked
         requiresSessionAuthentication = false
         noteUserInteraction()
@@ -2292,6 +3611,9 @@ final class VaultViewModel: ObservableObject {
     }
 
     func lock() {
+        linkeeperImportTask?.cancel()
+        deferredCompressionTask?.cancel()
+        endDeferredCompressionBackgroundTask()
         clearPreviewCache()
         clearSearchIndex()
         key = nil
@@ -2308,111 +3630,140 @@ final class VaultViewModel: ObservableObject {
     }
 
     @discardableResult
-    func importDocumentURLs(_ urls: [URL], destinationFolderID: UUID? = nil) async -> Bool {
-        guard !urls.isEmpty else { return false }
-        await importGate.acquire()
-        defer { Task { await importGate.release() } }
-        guard let folderURL, let key else { return false }
-
-        isBusy = true
+    func importDocumentURLs(_ urls: [URL], destinationFolderID: UUID? = nil, compressionChoices: [URL: MediaCompressionChoice] = [:]) async -> Bool {
+        guard !urls.isEmpty, key != nil, folderURL != nil else { return false }
+        beginLocalImportBatch()
+        defer { endLocalImportBatch() }
         errorMessage = nil
-        defer { isBusy = false }
-        let importOperationID = entryTransferState.log(
+        let sessionID = vaultSessionID
+        let destination = destinationFolderID ?? selectedFolderID
+        var batchTask: Task<Void, Never>?
+        let operationID = entryTransferState.log(
             "Importing \(urls.count) item(s)",
-            detail: "Preparing the first item",
+            detail: "Preparing files",
             progress: 0,
             currentItemName: urls.first?.lastPathComponent,
             previewURL: urls.first,
             systemImage: "doc.fill",
-            cancellation: {}
+            cancellation: { batchTask?.cancel() }
         )
-        let existingIDs = Set(manifest.entries.map(\.id))
-        let resolvedDestinationFolderID = destinationFolderID ?? selectedFolderID
-        let total = urls.count
-        var imported = 0
+        var importedIDs = Set<UUID>()
         var failedNames: [String] = []
-
-        for (index, url) in urls.enumerated() {
-            guard !Task.isCancelled, !entryTransferState.isCancellationRequested(importOperationID) else { break }
-            let itemNumber = index + 1
-            entryTransferState.update(
-                importOperationID,
-                detail: "Encrypting item \(itemNumber) of \(total)",
-                progress: Double(index) / Double(total),
-                currentItemName: url.lastPathComponent,
-                previewURL: url
-            )
-            let previousIDs = Set(manifest.entries.map(\.id))
-            transferProgress = Double(index) / Double(total)
-            syncStatus = "Encrypting item \(itemNumber) of \(total)"
-
-            var savedManifest: VaultManifest?
-            var failed = false
-            for _ in 0..<3 where savedManifest == nil && !failed {
-                let currentManifest = manifest
-                manifestGeneration += 1
-                let generation = manifestGeneration
+        var completedCount = 0
+        // Heaviest first: with a fixed lane count the total import time is set
+        // by the biggest file, so it has to start before the small ones, not
+        // wherever it happened to fall in the picker order.
+        let orderedURLs = await Task.detached(priority: .userInitiated) { () -> [URL] in
+            urls.map { url in (url, (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0) }
+                .sorted { $0.1 > $1.1 }
+                .map(\.0)
+        }.value
+        let task = Task {
+            await VaultLocalImportScheduler.run(count: orderedURLs.count, shouldContinue: {
+                self.vaultSessionID == sessionID && !self.entryTransferState.isCancellationRequested(operationID)
+            }) { index in
+                let url = orderedURLs[index]
                 do {
-                    savedManifest = try await manifestWriter.perform(generation: generation) {
-                        try VaultStore.importFile(
-                            at: url,
-                            folderURL: folderURL,
-                            key: key,
-                            currentManifest: currentManifest,
-                            destinationFolderID: resolvedDestinationFolderID,
-                            sourceApplication: "Files"
-                        )
+                    let ids = try await self.importLocalFile(destinationFolderID: destination, sourceApplication: "Files", compressionChoice: compressionChoices[url]) {
+                        VaultLocalImportFile(url: url)
                     }
+                    importedIDs.formUnion(ids)
+                } catch is CancellationError {
                 } catch {
-                    failed = true
                     failedNames.append(url.lastPathComponent)
                 }
+                completedCount += 1
+                self.entryTransferState.update(
+                    operationID,
+                    detail: "Imported \(importedIDs.count) of \(urls.count)",
+                    progress: Double(completedCount) / Double(urls.count),
+                    currentItemName: url.lastPathComponent,
+                    previewURL: url
+                )
             }
-
-            guard let savedManifest else {
-                if !failed {
-                    failedNames.append(url.lastPathComponent)
-                }
-                continue
-            }
-
-            manifest = savedManifest
-            let newIDs = Set(savedManifest.entries.map(\.id)).subtracting(previousIDs)
-            if !newIDs.isEmpty {
-                imported += 1
-            }
-            transferProgress = Double(itemNumber) / Double(total)
-            statusMessage = "Imported \(imported) of \(total) item\(total == 1 ? "" : "s")"
         }
-
-        // Each file has already been committed and published above. Keep the
-        // post-import routing/naming pass after the queue so it cannot race the
-        // next file's manifest snapshot.
-        routeNewReadingEntriesToBooks(previousIDs: existingIDs)
-        let duplicateCount = manifest.entries.filter { !existingIDs.contains($0.id) && $0.ephemeralDuplicate }.count
-        let newCount = max(0, imported - duplicateCount)
-
-        statusMessage = duplicateCount == 0
-            ? "Imported \(newCount) of \(urls.count) item\(urls.count == 1 ? "" : "s") sequentially."
-            : "Imported \(newCount) new item\(newCount == 1 ? "" : "s"); \(duplicateCount) duplicate\(duplicateCount == 1 ? "" : "s") staged temporarily."
-        if entryTransferState.isCancellationRequested(importOperationID) {
-            statusMessage = "Import stopped after \(imported) of \(urls.count) items."
-        } else if imported > 0 {
-            entryTransferState.complete(importOperationID, label: "Import done", detail: "\(newCount) of \(urls.count) imported sequentially")
+        batchTask = task
+        await withTaskCancellationHandler(operation: { await task.value }, onCancel: { task.cancel() })
+        batchTask = nil
+        let cancelled = Task.isCancelled || vaultSessionID != sessionID || entryTransferState.isCancellationRequested(operationID)
+        if cancelled {
+            entryTransferState.finishCancellation(operationID)
+            statusMessage = "Import stopped after \(importedIDs.count) of \(urls.count) items."
+        } else if !importedIDs.isEmpty {
+            entryTransferState.complete(operationID, label: "Import done", detail: "\(importedIDs.count) of \(urls.count) imported")
+            statusMessage = "Imported \(importedIDs.count) item\(importedIDs.count == 1 ? "" : "s")."
         } else {
-            entryTransferState.fail(importOperationID, error: URLError(.cannotWriteToFile))
+            let message = failedNames.isEmpty
+                ? VaultOperationError.importFailed(count: urls.count).localizedDescription
+                : "\(failedNames.count) item\(failedNames.count == 1 ? "" : "s") could not be imported: \(failedNames.prefix(3).joined(separator: ", "))\(failedNames.count > 3 ? "…" : "")"
+            entryTransferState.fail(operationID, error: VaultImportFailure(message: message))
         }
-        if !failedNames.isEmpty {
-            let sample = failedNames.prefix(3).joined(separator: ", ")
-            entryTransferState.fail("Import failures", error: URLError(.cannotWriteToFile))
-            errorMessage = "\(failedNames.count) item\(failedNames.count == 1 ? "" : "s") could not be imported: \(sample)\(failedNames.count > 3 ? "…" : "")"
+        if !failedNames.isEmpty && !cancelled && !importedIDs.isEmpty {
+            let message = "\(failedNames.count) item\(failedNames.count == 1 ? "" : "s") could not be imported: \(failedNames.prefix(3).joined(separator: ", "))\(failedNames.count > 3 ? "…" : "")"
+            recordImportFailure(message)
         }
-        transferProgress = nil
+        if vaultSessionID == sessionID {
+            routeNewReadingEntriesToBooks(previousIDs: Set(manifest.entries.map(\.id)).subtracting(importedIDs))
+            finishLocalImports(importedIDs, destinationFolderID: destination)
+        }
+        return !importedIDs.isEmpty
+    }
+
+    func importLocalFile(
+        destinationFolderID: UUID?,
+        sourceApplication: String,
+        compressionChoice: MediaCompressionChoice? = nil,
+        load: @MainActor () async throws -> VaultLocalImportFile
+    ) async throws -> Set<UUID> {
+        let sessionID = vaultSessionID
+        try await localImportLimiter.acquire()
+        defer { Task { await localImportLimiter.release() } }
+        try Task.checkCancellation()
+        guard sessionID == vaultSessionID, let folderURL, let key else { throw CancellationError() }
+        let file = try await load()
+        defer {
+            if let directory = file.cleanupDirectory { try? FileManager.default.removeItem(at: directory) }
+        }
+        try Task.checkCancellation()
+        guard sessionID == vaultSessionID else { throw CancellationError() }
+        let baseline = manifest
+        let result = try await prepareAndCommitImport(baseline: baseline, folderURL: folderURL, key: key) {
+            try VaultStore.importFile(
+                at: file.url,
+                folderURL: folderURL,
+                key: key,
+                currentManifest: baseline,
+                destinationFolderID: destinationFolderID,
+                persistManifest: false,
+                originalName: file.originalName,
+                sourceApplication: sourceApplication,
+                contentType: file.contentType,
+                compressionChoice: compressionChoice
+            )
+        }
+        return result.entryIDs
+    }
+
+    func finishLocalImports(_ ids: Set<UUID>, destinationFolderID: UUID?) {
+        let newIDs = Set(manifest.entries.filter { ids.contains($0.id) && !$0.ephemeralDuplicate }.map(\.id))
         syncStatus = localSaveStatus()
-        let newIDs = Set(manifest.entries.filter { !$0.ephemeralDuplicate }.map(\.id)).subtracting(existingIDs)
         scheduleEntryUploadMonitoring(newIDs)
-        Task { await applyAutomaticNames(to: newIDs, destinationFolderID: resolvedDestinationFolderID) }
-        return imported > 0
+        for entry in manifest.entries where newIDs.contains(entry.id) {
+            scheduleDeferredLinkEnrichment(for: entry)
+        }
+        Task { await applyAutomaticNames(to: newIDs, destinationFolderID: destinationFolderID) }
+    }
+
+    private func beginLocalImportBatch() {
+        localImportBatchCount += 1
+        isBusy = true
+        beginMediaImportBatch()
+    }
+
+    private func endLocalImportBatch() {
+        localImportBatchCount = max(0, localImportBatchCount - 1)
+        if localImportBatchCount == 0 { isBusy = false }
+        endMediaImportBatch()
     }
 
     func importMangaFolder(_ directory: URL) async {
@@ -2429,7 +3780,7 @@ final class VaultViewModel: ObservableObject {
                 .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
         }.value
         guard !archives.isEmpty else {
-            errorMessage = "No CBZ files were found in that folder."
+            recordImportFailure("No CBZ files were found in that folder.", label: "Manga import failed")
             return
         }
 
@@ -2437,6 +3788,7 @@ final class VaultViewModel: ObservableObject {
         errorMessage = nil
         defer { isBusy = false }
         let startingManifest = manifest
+        let sessionID = vaultSessionID
         transferProgress = 0.05
         syncStatus = "Importing \(archives.count) manga files in background"
         let sourceFolderName = directory.lastPathComponent
@@ -2446,10 +3798,17 @@ final class VaultViewModel: ObservableObject {
                 sourceFolderName: sourceFolderName,
                 folderURL: folderURL,
                 key: key,
-                startingManifest: startingManifest
+                startingManifest: startingManifest,
+                persistManifest: false
             )
         }.value
-        manifest = result.manifest
+        do {
+            _ = try await commitPreparedImport(result.manifest, baseline: startingManifest, folderURL: folderURL, key: key, sessionID: sessionID)
+        } catch {
+            recordImportFailure(error, label: "Manga import failed")
+            transferProgress = nil
+            return
+        }
         let imported = result.imported
         let duplicates = result.duplicates
         let failures = result.failures
@@ -2457,8 +3816,145 @@ final class VaultViewModel: ObservableObject {
         statusMessage = duplicates == 0
             ? "Imported \(imported) manga chapter\(imported == 1 ? "" : "s") into series folders."
             : "Imported \(imported) missing chapter\(imported == 1 ? "" : "s"); \(duplicates) duplicate\(duplicates == 1 ? "" : "s") staged temporarily."
-        if !failures.isEmpty { errorMessage = "Could not import: \(failures.prefix(3).joined(separator: ", "))" }
+        if !failures.isEmpty {
+            recordImportFailure("Could not import: \(failures.prefix(3).joined(separator: ", "))", label: "Manga import failed")
+        }
         syncStatus = localSaveStatus("Manga saved")
+    }
+
+    /// Downloads a browsed source chapter, packs it into a CBZ, and imports it
+    /// into the vault's manga shelf. Returns the created entry so the UI can
+    /// open the reader.
+    @discardableResult
+    func importSourceChapter(
+        _ chapter: MangaSourceChapter,
+        item: MangaSourceItem,
+        source: MangaSource
+    ) async -> VaultEntry? {
+        await importGate.acquire()
+        defer { Task { await importGate.release() } }
+        guard let folderURL, let key else { return nil }
+        isBusy = true
+        errorMessage = nil
+        defer { isBusy = false }
+        let baseline = manifest
+        let sessionID = vaultSessionID
+        do {
+            let result = try await MangaSourceImport.importChapter(
+                item: item,
+                chapter: chapter,
+                sourceName: source.name,
+                folderURL: folderURL,
+                key: key,
+                currentManifest: baseline,
+                mangaRootID: nil,
+                persistManifest: false
+            )
+            _ = try await commitPreparedImport(result.manifest, baseline: baseline, folderURL: folderURL, key: key, sessionID: sessionID)
+            statusMessage = "Imported \(result.entry.bookTitle ?? result.entry.originalName)"
+            return result.entry
+        } catch {
+            recordImportFailure(error, label: "Manga import failed")
+            return nil
+        }
+    }
+
+    /// Adds a manga series to the library as an immediate, queued promise.
+    /// The series folder is created right away and a background task is
+    /// started that downloads chapters one at a time (paced to respect the
+    /// source's rate limits), importing each into the folder as it lands.
+    @discardableResult
+    func queueMangaImport(
+        item: MangaSourceItem,
+        source: MangaSource
+    ) async -> UUID? {
+        guard folderURL != nil, key != nil else { return nil }
+        guard let adapter = MangaSourceRegistry.adapter(for: source) else {
+            recordImportFailure("This source has no live adapter yet.", label: "Manga import failed")
+            return nil
+        }
+        let folderID = registerMangaSeriesFolder(for: item.title)
+        guard folderID != nil else {
+            recordImportFailure("Could not create the manga series folder.", label: "Manga import failed")
+            return nil
+        }
+
+        let operationID = entryTransferState.log(
+            "Adding \(item.title)",
+            detail: "Queued",
+            progress: 0,
+            currentItemName: item.title,
+            systemImage: "arrow.down.circle"
+        )
+        statusMessage = "Added \(item.title) to your library — downloading chapters…"
+
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let chapters = try await adapter.chapters(for: item)
+                guard !chapters.isEmpty else {
+                    await MainActor.run {
+                        self.entryTransferState.fail(operationID, error: MangaSourceImport.ImportError.noChapters)
+                        self.statusMessage = "No downloadable chapters for \(item.title)."
+                    }
+                    return
+                }
+                let ordered = chapters.sorted { lhs, rhs in
+                    let l = lhs.chapter ?? .greatestFiniteMagnitude
+                    let r = rhs.chapter ?? .greatestFiniteMagnitude
+                    return l == r
+                        ? (lhs.publishedAt ?? .distantPast) < (rhs.publishedAt ?? .distantPast)
+                        : l < r
+                }
+                var imported = 0
+                var failed = 0
+                let total = ordered.count
+                for chapter in ordered {
+                    try Task.checkCancellation()
+                    if await self.importSourceChapter(chapter, item: item, source: source) != nil {
+                        imported += 1
+                        self.entryTransferState.update(
+                            operationID,
+                            detail: "Imported \(imported) of \(total) chapters",
+                            progress: Double(imported) / Double(total),
+                            currentItemName: chapter.chapter.map { "Chapter \($0)" } ?? item.title
+                        )
+                    } else {
+                        failed += 1
+                    }
+                }
+                await MainActor.run {
+                    if imported == 0 && failed > 0 {
+                        self.entryTransferState.fail(operationID, error: MangaSourceImport.ImportError.downloadFailed(item.title))
+                        self.statusMessage = "Could not download any chapters for \(item.title)."
+                    } else {
+                        self.entryTransferState.complete(operationID, detail: "Imported \(imported) chapter\(imported == 1 ? "" : "s") — \(failed) skipped")
+                        self.statusMessage = "Added \(item.title) to your library."
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    self.entryTransferState.fail(operationID, error: error)
+                }
+            }
+        }
+        return folderID
+    }
+
+    private func registerMangaSeriesFolder(for title: String) -> UUID? {
+        let normalized = BookArchiveService.normalizedSeriesTitle(title)
+        if let existing = currentFolders.first(where: {
+            $0.parentID != nil && BookArchiveService.normalizedSeriesTitle($0.name).caseInsensitiveCompare(normalized) == .orderedSame
+        }) {
+            return existing.id
+        }
+        let mangaID = currentFolders.first(where: {
+            $0.parentID == nil && $0.name.caseInsensitiveCompare("Manga") == .orderedSame
+        })?.id
+        createFolder(named: normalized, iconName: "books.vertical.fill", parentID: mangaID)
+        return currentFolders.first(where: {
+            $0.parentID == mangaID && BookArchiveService.normalizedSeriesTitle($0.name).caseInsensitiveCompare(normalized) == .orderedSame
+        })?.id
     }
 
     @discardableResult
@@ -2466,124 +3962,329 @@ final class VaultViewModel: ObservableObject {
         await importPayloads(payloads, destinationFolderID: selectedFolderID)
     }
 
+    func saveArchiveMedia(_ media: [LoadedSocialPostArchive.Media], sourceApplication: String? = nil, sourceURL: String? = nil) async {
+        guard !media.isEmpty else { return }
+        var payloads: [ImportPayload] = []
+        for item in media {
+            guard let url = try? await item.preparedFileURL(),
+                  let data = await Task.detached(priority: .userInitiated, operation: {
+                      try? Data(contentsOf: url)
+                  }).value else { continue }
+            let contentType = UTType(item.metadata.contentTypeIdentifier) ?? (item.metadata.kind == .photo ? .jpeg : .mpeg4Movie)
+            let ext = contentType.preferredFilenameExtension ?? (item.metadata.kind == .photo ? "jpg" : "mp4")
+            payloads.append(ImportPayload(
+                data: data,
+                originalName: "post-\(item.id + 1).\(ext)",
+                contentType: contentType,
+                kind: VaultStore.kind(for: contentType),
+                capturedAt: Date(),
+                sourceURL: item.metadata.sourceURL,
+                sourceApplication: sourceApplication ?? sourceURL
+            ))
+        }
+        guard !payloads.isEmpty else {
+            recordImportFailure("No media could be read from this archive.")
+            return
+        }
+        let ok = await importPayloads(payloads, destinationFolderID: selectedFolderID)
+        statusMessage = ok ? "Saved \(payloads.count) item\(payloads.count == 1 ? "" : "s") from the archive." : statusMessage
+    }
+
     @discardableResult
     func importPayloads(
         _ payloads: [ImportPayload],
         destinationFolderID: UUID?,
-        restorationFolders: [VaultFolder] = []
+        restorationFolders: [VaultFolder] = [],
+        compressionChoice: MediaCompressionChoice? = nil
     ) async -> Bool {
-        guard !payloads.isEmpty else { return false }
-        await importGate.acquire()
-        defer { Task { await importGate.release() } }
-        guard let folderURL, let key else { return false }
-        transferProgress = 0.05
-        isBusy = true
-        defer {
-            isBusy = false
-            transferProgress = nil
-        }
+        guard !payloads.isEmpty, let folderURL, let key else { return false }
+        beginLocalImportBatch()
+        defer { endLocalImportBatch() }
         errorMessage = nil
-        let existingIDs = Set(manifest.entries.map(\.id))
-        var importedCount = 0
+        let sessionID = vaultSessionID
+        var importedIDs = Set<UUID>()
         var failedNames: [String] = []
-
-        for (index, payload) in payloads.enumerated() {
-            guard !Task.isCancelled else { break }
-            var savedManifest: VaultManifest?
-            var failed = false
-            for _ in 0..<3 where savedManifest == nil && !failed {
-                let currentManifest = manifest
-                manifestGeneration += 1
-                let generation = manifestGeneration
-                do {
-                    savedManifest = try await manifestWriter.perform(generation: generation) {
-                        try VaultStore.importPayloads(
-                            [payload],
-                            folderURL: folderURL,
-                            key: key,
-                            currentManifest: currentManifest,
-                            destinationFolderID: destinationFolderID,
-                            restorationFolders: restorationFolders
-                        )
-                    }
-                } catch {
-                    failed = true
+        // Heaviest first so the biggest payloads claim lanes before the small
+        // ones instead of leaving them waiting behind a long tail.
+        let orderedPayloads = payloads.sorted { $0.data.count > $1.data.count }
+        await VaultLocalImportScheduler.run(count: orderedPayloads.count, shouldContinue: { self.vaultSessionID == sessionID }) { index in
+            let payload = orderedPayloads[index]
+            do {
+                try await self.localImportLimiter.acquire()
+                defer { Task { await self.localImportLimiter.release() } }
+                try Task.checkCancellation()
+                guard self.vaultSessionID == sessionID else { throw CancellationError() }
+                let baseline = self.manifest
+                let result = try await self.prepareAndCommitImport(baseline: baseline, folderURL: folderURL, key: key) {
+                    try VaultStore.importPayloads(
+                        [payload],
+                        folderURL: folderURL,
+                        key: key,
+                        currentManifest: baseline,
+                        destinationFolderID: destinationFolderID,
+                        restorationFolders: restorationFolders,
+                        compressionChoice: compressionChoice,
+                        persistManifest: false
+                    )
                 }
-            }
-
-            guard let savedManifest else {
+                importedIDs.formUnion(result.entryIDs)
+            } catch is CancellationError {
+            } catch {
                 failedNames.append(payload.originalName)
-                continue
             }
-
-            manifest = savedManifest
-            importedCount += 1
-            transferProgress = Double(index + 1) / Double(payloads.count)
-            statusMessage = "Imported \(importedCount) of \(payloads.count) item\(payloads.count == 1 ? "" : "s")"
+            self.statusMessage = "Imported \(importedIDs.count) of \(payloads.count) item\(payloads.count == 1 ? "" : "s")"
         }
-
-        let duplicateCount = manifest.entries.filter { !existingIDs.contains($0.id) && $0.ephemeralDuplicate }.count
-        let newCount = max(0, importedCount - duplicateCount)
+        let duplicateCount = manifest.entries.filter { importedIDs.contains($0.id) && $0.ephemeralDuplicate }.count
+        let newCount = max(0, importedIDs.count - duplicateCount)
         statusMessage = duplicateCount == 0
-            ? "Imported \(newCount) item\(newCount == 1 ? "" : "s") sequentially."
+            ? "Imported \(newCount) item\(newCount == 1 ? "" : "s")."
             : "Imported \(newCount) new item\(newCount == 1 ? "" : "s"); \(duplicateCount) duplicate\(duplicateCount == 1 ? "" : "s") staged temporarily."
-        syncStatus = localSaveStatus()
         if !failedNames.isEmpty {
-            let sample = failedNames.prefix(3).joined(separator: ", ")
-            errorMessage = "\(failedNames.count) item\(failedNames.count == 1 ? "" : "s") could not be imported: \(sample)\(failedNames.count > 3 ? "…" : "")"
+            let message = "\(failedNames.count) item\(failedNames.count == 1 ? "" : "s") could not be imported: \(failedNames.prefix(3).joined(separator: ", "))\(failedNames.count > 3 ? "…" : "")"
+            recordImportFailure(message)
         }
-        let newIDs = Set(manifest.entries.filter { !$0.ephemeralDuplicate }.map(\.id)).subtracting(existingIDs)
-        scheduleEntryUploadMonitoring(newIDs)
-        await applyAutomaticNames(to: newIDs, destinationFolderID: destinationFolderID)
-        return importedCount > 0
+        if vaultSessionID == sessionID { finishLocalImports(importedIDs, destinationFolderID: destinationFolderID) }
+        return !importedIDs.isEmpty
     }
 
     func previewURL(for entry: VaultEntry) async -> URL? {
+        noteEntryAccessed(entry.id)
         if let cached = previewCache.value(for: entry.id), FileManager.default.fileExists(atPath: cached.path) { return cached }
         if let request = previewRequestTasks[entry.id] {
-            return try? await request.value
+            return try? await awaitPreviewRequest(request, entryID: entry.id)
         }
         guard let folderURL, let key else { return nil }
-        if !VaultStore.isEntryAvailableLocally(entry, folderURL: folderURL) {
-            guard await downloadEntry(entry) else { return nil }
-        }
-        // Several lazy reader cells can appear in the same render pass. Without
-        // coalescing, each one decrypted the entire comic archive independently
-        // (and to the same destination), which is catastrophic for multi-GB manga.
-        if let request = previewRequestTasks[entry.id] {
-            return try? await request.value
-        }
-        let request = Task.detached(priority: .userInitiated) {
-            try VaultStore.decryptedPreviewURL(for: entry, folderURL: folderURL, key: key)
+        let request = Task { [weak self] in
+            let available = await Task.detached(priority: .userInitiated) {
+                VaultStore.isEntryAvailableLocally(entry, folderURL: folderURL)
+            }.value
+            if !available {
+                guard let self, await self.downloadEntry(entry, userInitiated: true) else {
+                    throw CancellationError()
+                }
+            }
+            try Task.checkCancellation()
+            let decrypt = Task.detached(priority: .userInitiated) {
+                try VaultStore.decryptedPreviewURL(for: entry, folderURL: folderURL, key: key)
+            }
+            return try await withTaskCancellationHandler {
+                try await decrypt.value
+            } onCancel: {
+                decrypt.cancel()
+            }
         }
         previewRequestTasks[entry.id] = request
         do {
-            let url = try await request.value
+            let url = try await awaitPreviewRequest(request, entryID: entry.id)
             previewRequestTasks[entry.id] = nil
             if let evicted = previewCache.insert(url, for: entry.id), evicted != url { try? FileManager.default.removeItem(at: evicted) }
             return url
+        } catch is CancellationError {
+            previewRequestTasks[entry.id] = nil
+            return nil
         } catch {
             previewRequestTasks[entry.id] = nil
-            errorMessage = error.localizedDescription
+            entryTransferState.fail("Open " + entry.originalName, error: error)
             return nil
+        }
+    }
+
+    private func awaitPreviewRequest(_ request: Task<URL, Error>, entryID: UUID) async throws -> URL {
+        let consumer = UUID()
+        previewRequestConsumers[entryID, default: []].insert(consumer)
+        defer { releasePreviewConsumer(consumer, entryID: entryID) }
+        return try await withTaskCancellationHandler {
+            let url = try await request.value
+            try Task.checkCancellation()
+            return url
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.releasePreviewConsumer(consumer, entryID: entryID)
+            }
+        }
+    }
+
+    private func releasePreviewConsumer(_ consumer: UUID, entryID: UUID) {
+        guard previewRequestConsumers[entryID]?.remove(consumer) != nil else { return }
+        if previewRequestConsumers[entryID]?.isEmpty == true {
+            previewRequestConsumers[entryID] = nil
+            previewRequestTasks[entryID]?.cancel()
+        }
+    }
+
+    /// Returns a playable asset for a video entry. Prefers a random-access
+    /// streaming asset — playback can start almost immediately, without
+    /// decrypting the whole file first. When the blob is not on the device,
+    /// the asset streams the iCloud mirror placeholder directly, so playback
+    /// begins on the first buffered chunks instead of after a full hydrate;
+    /// falls back to the older full-download + full-decrypt-then-play path
+    /// for legacy blob formats or if no streamable blob exists anywhere.
+    /// The `retained` value must be kept alive by the caller for as long as
+    /// the asset is in use; it's `nil` on the fallback path.
+    func videoPlaybackAsset(for entry: VaultEntry) async -> (asset: AVURLAsset, retained: AnyObject?)? {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-ui-testing-content"),
+           ProcessInfo.processInfo.environment["UI_TEST_DELAY_PLAYBACK"] == "1" {
+            try? await Task.sleep(for: .seconds(6))
+        }
+        #endif
+        noteEntryAccessed(entry.id)
+        guard let folderURL, let key else { return nil }
+        let contentTypeIdentifier = entry.contentType.identifier
+        let cloudRoot = cloudFolderURL
+        let streamed = await Task.detached(priority: .userInitiated) {
+            VaultViewModel.makeStreamingPlaybackAsset(
+                entry: entry,
+                folderURL: folderURL,
+                cloudRoot: cloudRoot,
+                key: key,
+                contentTypeIdentifier: contentTypeIdentifier
+            )
+        }.value
+        if let streamed {
+            return (streamed.asset, streamed.retained)
+        }
+        if !VaultStore.isEntryAvailableLocally(entry, folderURL: folderURL) {
+            guard await downloadEntry(entry, userInitiated: true) else { return nil }
+        }
+        let hydratedStream = await Task.detached(priority: .userInitiated) {
+            VaultViewModel.makeStreamingPlaybackAsset(
+                entry: entry,
+                folderURL: folderURL,
+                cloudRoot: cloudRoot,
+                key: key,
+                contentTypeIdentifier: contentTypeIdentifier
+            )
+        }.value
+        if let streamed = hydratedStream {
+            return (streamed.asset, streamed.retained)
+        }
+        guard let url = await previewURL(for: entry) else { return nil }
+        return (AVURLAsset(url: url), nil)
+    }
+
+    /// Builds the streaming asset from whichever copy of the blob exists:
+    /// the local one when present, otherwise the iCloud mirror placeholder.
+    /// Returns `nil` when there is nothing streamable, letting the caller
+    /// fall back to the full-download path.
+    private nonisolated static func makeStreamingPlaybackAsset(
+        entry: VaultEntry,
+        folderURL: URL,
+        cloudRoot: URL?,
+        key: SymmetricKey,
+        contentTypeIdentifier: String
+    ) -> (asset: AVURLAsset, retained: VaultVideoResourceLoaderDelegate)? {
+        let purpose = "blob:\(entry.id.uuidString)"
+        let localURL = VaultStore.blobFileURL(for: entry, folderURL: folderURL)
+        if VaultStore.isEntryAvailableLocally(entry, folderURL: folderURL) {
+            // A vault whose working directory is itself a ubiquity folder
+            // keeps placeholders here too; ask iCloud to start fetching what
+            // playback will need while the reader streams what's arrived.
+            VaultStore.requestDownloadIfNeeded(at: localURL)
+            if let playback = makeAssetIfPossible(
+                blobURL: localURL,
+                accessFolderURL: folderURL,
+                key: key,
+                purpose: purpose,
+                contentTypeIdentifier: contentTypeIdentifier
+            ) {
+                return playback
+            }
+        }
+        guard !entry.ephemeralDuplicate else { return nil }
+        let accessRoot = cloudRoot ?? folderURL
+        let mirrorURL = VaultStore.mirrorBlobURL(for: entry, cloudRoot: accessRoot)
+        guard FileManager.default.fileExists(atPath: mirrorURL.path) else { return nil }
+        VaultStore.requestDownloadIfNeeded(at: mirrorURL)
+        return makeAssetIfPossible(
+            blobURL: mirrorURL,
+            accessFolderURL: accessRoot,
+            key: key,
+            purpose: purpose,
+            contentTypeIdentifier: contentTypeIdentifier
+        )
+    }
+
+    private nonisolated static func makeAssetIfPossible(
+        blobURL: URL,
+        accessFolderURL: URL,
+        key: SymmetricKey,
+        purpose: String,
+        contentTypeIdentifier: String
+    ) -> (asset: AVURLAsset, retained: VaultVideoResourceLoaderDelegate)? {
+        let playback = try? VaultVideoResourceLoaderDelegate.makeAsset(
+            blobURL: blobURL,
+            accessFolderURL: accessFolderURL,
+            key: key,
+            purpose: purpose,
+            contentTypeIdentifier: contentTypeIdentifier
+        )
+        guard let playback else { return nil }
+        return (playback.asset, playback.delegate)
+    }
+
+    /// Rewrites a note's encrypted document in place. The entry identity,
+    /// folder, tags, and favorite state are preserved; only the blob and the
+    /// searchable body text change.
+    func saveNoteDocument(_ document: NoteDocument, for entry: VaultEntry) async -> Bool {
+        guard isUnlocked, let folderURL, let key else { return false }
+        do {
+            let data = try VaultNoteService.encode(document)
+            let searchable = VaultNoteService.searchableText(for: document)
+            let snapshot = manifest
+            let updated = try await Task.detached(priority: .userInitiated) {
+                try VaultStore.replaceEntryData(
+                    entry,
+                    with: data,
+                    contentType: .contextNote,
+                    folderURL: folderURL,
+                    key: key,
+                    currentManifest: snapshot,
+                    preserveOriginalName: true
+                )
+            }.value
+            manifest = updated
+            mutateManifestAndPersist(syncMessage: "Updated encrypted note") { manifest in
+                guard let index = manifest.entries.firstIndex(where: { $0.id == entry.id }) else { return }
+                manifest.entries[index].ocrText = searchable
+                manifest.entries[index].ocrIndexedAt = Date()
+                manifest.entries[index].ocrVersion = VaultOCRService.currentVersion
+            }
+            return true
+        } catch {
+            errorMessage = error.localizedDescription
+            return false
         }
     }
 
     func thumbnailURL(
         for entry: VaultEntry,
-        priority: VaultThumbnailLoadPriority = .visible
+        priority: VaultThumbnailLoadPriority = .visible,
+        allowsCloudHydration: Bool = true
     ) async -> URL? {
+        let isHidden = entryIsInHiddenFolder(entry)
+        let allowsCloudHydration = allowsCloudHydration && !isHidden
         thumbnailBackfillCancellationTasks.removeValue(forKey: entry.id)?.cancel()
         if let cached = thumbnailCache.value(for: entry.id), FileManager.default.fileExists(atPath: cached.path) { return cached }
         guard let folderURL, let key else { return nil }
         if entry.thumbnailBlobName == nil {
+            guard !isHidden else { return nil }
+            if entry.kind == .link {
+                guard priority == .visible else { return nil }
+                await enrichLinkMetadataIfNeeded(for: entry)
+                guard !Task.isCancelled,
+                      let refreshed = manifest.entries.first(where: { $0.id == entry.id }),
+                      refreshed.thumbnailBlobName != nil else { return nil }
+                return await thumbnailURL(
+                    for: refreshed,
+                    priority: priority,
+                    allowsCloudHydration: allowsCloudHydration
+                )
+            }
             let isAvailable = await Task.detached(priority: .utility) {
                 VaultStore.isEntryAvailableLocally(entry, folderURL: folderURL)
             }.value
-            guard isAvailable else { return nil }
-            // Missing derivatives are created only after a lazy, visible cell
-            // asks for them. Never decrypt an entire library merely to fill
-            // thumbnails the reader cannot currently see.
+            guard isAvailable || (allowsCloudHydration && priority == .visible) else { return nil }
             guard let backfill = scheduleThumbnailBackfill(for: entry, priority: priority) else {
                 return nil
             }
@@ -2592,24 +4293,39 @@ final class VaultViewModel: ObservableObject {
             guard !Task.isCancelled,
                   let refreshed = manifest.entries.first(where: { $0.id == entry.id }),
                   refreshed.thumbnailBlobName != nil else { return nil }
-            return await thumbnailURL(for: refreshed, priority: priority)
+            return await thumbnailURL(
+                for: refreshed,
+                priority: priority,
+                allowsCloudHydration: allowsCloudHydration
+            )
         }
-        await hydrateThumbnailFromCloudIfNeeded(entry, localRoot: folderURL)
-        for attempt in 0..<12 {
-            if Task.isCancelled { return nil }
+        let deadline = Date().addingTimeInterval(priority == .visible ? 180 : 12)
+        var attempt = 0
+        repeat {
+            guard !Task.isCancelled else { return nil }
             if let url = try? await thumbnailPipeline.createPreview(
                 for: entry,
                 folderURL: folderURL,
                 key: key,
-                priority: priority
+                priority: priority,
+                allowsCloudDownload: allowsCloudHydration
             ) {
+                guard !Task.isCancelled else { return nil }
                 if let evicted = thumbnailCache.insert(url, for: entry.id), evicted != url {
                     try? FileManager.default.removeItem(at: evicted)
                 }
                 return url
             }
-            if attempt < 11 { try? await Task.sleep(for: .milliseconds(200)) }
-        }
+            guard allowsCloudHydration, !Task.isCancelled else { return nil }
+            await hydrateThumbnailFromCloudIfNeeded(entry, localRoot: folderURL, priority: priority)
+            attempt += 1
+            do {
+                try await Task.sleep(for: .milliseconds(attempt < 4 ? 200 : 1_000))
+            } catch {
+                return nil
+            }
+        } while Date() < deadline
+
         return nil
     }
 
@@ -2656,10 +4372,17 @@ final class VaultViewModel: ObservableObject {
                 }
             }
 
-            await self.thumbnailBackfillLimiter.acquire()
+            guard await self.thumbnailBackfillLimiter.acquire(priority: priority) else { return }
             defer { Task { await self.thumbnailBackfillLimiter.release() } }
 
             do {
+                try Task.checkCancellation()
+                let available = await Task.detached(priority: .utility) {
+                    VaultStore.isEntryAvailableLocally(entry, folderURL: folderURL)
+                }.value
+                if !available {
+                    guard await self.downloadEntry(entry) else { return }
+                }
                 try Task.checkCancellation()
                 let work = Task.detached(priority: .utility) {
                     try VaultStore.generateThumbnailData(
@@ -2673,14 +4396,27 @@ final class VaultViewModel: ObservableObject {
                 }, onCancel: {
                     work.cancel()
                 })
-                // The native generators above handle images, video, comics and
-                // PDFs. Quick Look fills the same encrypted-thumbnail cache for
-                // EPUB and any other format iOS can render a representative for.
-                if thumbnailData == nil, let preview = await self.previewURL(for: entry) {
+                // The native generators above handle images, video, comics,
+                // social post archives, and PDFs. Quick Look fills the same
+                // encrypted-thumbnail cache for EPUB and other formats.
+                if thumbnailData == nil, entry.isSocialPostArchive,
+                   UserDefaults.standard.object(forKey: "privacy.fetchLinkPreviews") as? Bool != false,
+                   let url = entry.sourceURL.flatMap(URL.init(string:)) {
+                    if let payload = await self.resolveGatedSharedMedia(from: url) {
+                        thumbnailData = payload.thumbnailData
+                    }
+                }
+                if thumbnailData == nil, entry.isWebPageArchive,
+                   UserDefaults.standard.object(forKey: "privacy.fetchLinkPreviews") as? Bool != false,
+                   let url = entry.sourceURL.flatMap(URL.init(string:)) {
+                    thumbnailData = await WebPageArchiveService.thumbnailData(for: url)
+                }
+                if thumbnailData == nil, !entry.isWebPageArchive, !entry.isSocialPostArchive, let preview = await self.previewURL(for: entry) {
+                    let scale: CGFloat = 2.0
                     let request = QLThumbnailGenerator.Request(
                         fileAt: preview,
-                        size: CGSize(width: 512, height: 512),
-                        scale: UITraitCollection.current.displayScale,
+                        size: CGSize(width: 768, height: 768),
+                        scale: scale,
                         representationTypes: .thumbnail
                     )
                     if let representation = try? await QLThumbnailGenerator.shared
@@ -2694,7 +4430,7 @@ final class VaultViewModel: ObservableObject {
 
                 // Thumbnail generation may overlap encryption, but committing
                 // its manifest update must wait for the sequential import slot.
-                await self.importGate.acquire()
+                await self.importGate.acquire(priority: .background)
                 defer { Task { await self.importGate.release() } }
                 try Task.checkCancellation()
                 self.manifestGeneration += 1
@@ -2713,7 +4449,7 @@ final class VaultViewModel: ObservableObject {
                     )
                 }
                 if generation == self.manifestGeneration, let saved {
-                    self.manifest = saved
+                    self.applyThumbnailBackfillManifest(saved, entryID: entryID)
                     self.scheduleICloudUploadMonitoring()
                 }
             } catch is CancellationError {
@@ -2727,10 +4463,109 @@ final class VaultViewModel: ObservableObject {
         return task
     }
 
+    private func applyThumbnailBackfillManifest(_ saved: VaultManifest, entryID: UUID) {
+        guard let updated = saved.entries.first(where: { $0.id == entryID }) else { return }
+        manifestStorage = saved
+        entriesByID[entryID] = updated
+        guard let folderID = updated.folderID,
+              var entries = activeEntriesByFolderID[folderID],
+              let index = entries.firstIndex(where: { $0.id == entryID }) else { return }
+        entries[index] = updated
+        activeEntriesByFolderID[folderID] = entries
+    }
+
+    private func applyManifest(_ updated: VaultManifest) {
+        let previous = manifestStorage
+        objectWillChange.send()
+        manifestStorage = updated
+        if previous.folders != updated.folders { refreshVisibilityIndex() }
+        tagCounts.removeAll(keepingCapacity: true)
+        // Trash projections are read during body evaluation (the trash badge),
+        // so they are materialized here — once per manifest change — instead
+        // of filter+sorting the whole manifest on every render pass.
+        trashedEntriesCache = updated.entries.filter { $0.deletedAt != nil }
+            .sorted { ($0.deletedAt ?? .distantPast) > ($1.deletedAt ?? .distantPast) }
+        trashedFoldersCache = (updated.folders ?? []).filter { $0.deletedAt != nil }
+            .sorted { ($0.deletedAt ?? .distantPast) > ($1.deletedAt ?? .distantPast) }
+        if !isApplyingPreparedLibraryIndex { scheduleRebuildLibraryIndex() }
+    }
+
+    private func scheduleDeferredLinkEnrichment(for entry: VaultEntry) {
+        guard entry.kind == .link, !entryIsInHiddenFolder(entry) else { return }
+        Task(priority: .utility) { @MainActor [weak self] in
+            await self?.enrichLinkMetadataIfNeeded(for: entry)
+        }
+    }
+
     func enrichLinkMetadataIfNeeded(for entry: VaultEntry) async {
+        guard !entryIsInHiddenFolder(entry) else { return }
+        if let existing = linkMetadataTasks[entry.id] {
+            await existing.value
+            return
+        }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performLinkMetadataEnrichment(for: entry)
+        }
+        linkMetadataTasks[entry.id] = task
+        await task.value
+        linkMetadataTasks[entry.id] = nil
+    }
+
+    private func fetchQuickLinkMetadata(for url: URL) async -> VaultLinkPreviewMetadata? {
+        // Enrichment starts one task per entry, so a bulk link import hammers
+        // each host with simultaneous preview requests without this.
+        await VaultNetworkFetchGate.shared.acquire(for: url)
+        defer { Task { await VaultNetworkFetchGate.shared.release(for: url) } }
+        let provider = LPMetadataProvider()
+        provider.timeout = 6
+        provider.shouldFetchSubresources = true
+        guard let metadata = try? await provider.startFetchingMetadata(for: url) else { return nil }
+
+        let title = metadata.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let subtitle = metadata.url?.host?.replacingOccurrences(of: "www.", with: "")
+            ?? url.host?.replacingOccurrences(of: "www.", with: "")
+        var thumbnailData: Data?
+        if let imageProvider = metadata.imageProvider,
+           imageProvider.canLoadObject(ofClass: UIImage.self),
+           let image = try? await loadSharedImage(from: imageProvider) {
+            thumbnailData = image.preparingThumbnail(of: CGSize(
+                width: VaultThumbnailFormat.maxPixelSize,
+                height: VaultThumbnailFormat.maxPixelSize
+            ))?.jpegData(compressionQuality: VaultThumbnailFormat.jpegQuality)
+        }
+        guard title?.isEmpty == false || subtitle?.isEmpty == false || thumbnailData != nil else { return nil }
+        return VaultLinkPreviewMetadata(
+            title: title?.isEmpty == false ? title : nil,
+            subtitle: subtitle?.isEmpty == false ? subtitle : nil,
+            thumbnailData: thumbnailData
+        )
+    }
+
+    private func commitLinkPreviewMetadata(
+        entryID: UUID,
+        metadata: VaultLinkPreviewMetadata,
+        folderURL: URL,
+        key: SymmetricKey
+    ) async throws -> Bool {
+        try await commitLinkMetadata(
+            entryID: entryID,
+            title: metadata.title,
+            subtitle: metadata.subtitle,
+            thumbnailData: metadata.thumbnailData,
+            folderURL: folderURL,
+            key: key,
+            metadataVersion: 1,
+            resolvedVideoURL: nil,
+            clearResolvedVideoURL: false
+        )
+    }
+
+    private func performLinkMetadataEnrichment(for entry: VaultEntry) async {
         let shouldFetchPreviews = UserDefaults.standard.object(forKey: "privacy.fetchLinkPreviews") as? Bool ?? true
         guard shouldFetchPreviews else { return }
         guard entry.kind == .link, let folderURL, let key else { return }
+        guard !entryTransferState.isSuppressed(key: Self.linkWorkOperationKey(entry.id)) else { return }
         guard let preview = await previewURL(for: entry),
               let data = try? Data(contentsOf: preview),
               let rawURL = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -2745,20 +4580,14 @@ final class VaultViewModel: ObservableObject {
         let isBunkr = BunkrMediaService.isBunkrURL(url)
         let isTurbo = TurboImageHostMediaService.isTurboImageHostURL(url)
         let isPixeldrain = PixeldrainMediaService.isPixeldrainURL(url)
+        let isPixeldrainList = PixeldrainMediaService.isPixeldrainListURL(url)
         if let retryAfter = linkMetadataRetryAfter[entry.id], retryAfter > Date() { return }
-
-        // New social shares are stored as complete .contextpost archives.
-        // Migrate older URL-only entries through that same path before the
-        // generic link-preview code can request a page thumbnail.
-        if await migrateLegacySocialLinkIfNeeded(for: entry, sourceURL: url) {
-            return
-        }
 
         guard linkMetadataFetches.insert(entry.id).inserted else { return }
         defer { linkMetadataFetches.remove(entry.id) }
 
         let isMediaLink = isTweet || isInstagram || isTumblr || isReddit || isRedgifs || isGofile || isBunkr || isTurbo || isPixeldrain
-        let requiredMetadataVersion = isMediaLink ? (isBunkr ? 7 : 6) : 1
+        let requiredMetadataVersion = isMediaLink ? (isBunkr || isPixeldrainList ? 7 : 6) : 2
         if let fetched = entry.linkMetadataFetchedAt,
            Date().timeIntervalSince(fetched) < 60 * 60,
            (entry.linkMetadataVersion ?? 0) >= requiredMetadataVersion { return }
@@ -2770,12 +4599,13 @@ final class VaultViewModel: ObservableObject {
         if isMediaLink {
             let host = url.host ?? "unknown"
             resolveOperationID = entryTransferState.log(
-                "Resolving: \(entry.originalName)",
-                detail: host,
-                currentItemName: entry.originalName,
+                "Resolving \(host) post",
+                detail: Self.linkPathDescriptor(for: url) ?? url.absoluteString,
+                currentItemName: Self.operationDisplayName(for: entry, sourceURL: url),
                 previewURL: url,
                 systemImage: "network",
-                cancellation: {}
+                key: Self.linkWorkOperationKey(entry.id),
+                cancellation: { [weak self] in self?.linkMetadataTasks[entry.id]?.cancel() }
             )
         } else {
             resolveOperationID = nil
@@ -2811,7 +4641,24 @@ final class VaultViewModel: ObservableObject {
         }
 
         var mediaLinkResolved = !isMediaLink
-        if isTweet {
+        // Archivable posts (X, Instagram, Reddit, Tumblr) carry full text,
+        // author, and every media item. The lightweight enrichment pass must
+        // not downgrade them into media-only link cards or replace the archive
+        // with a bare video: an Instagram reel is a post, not a movie file.
+        let archiveProvider = socialArchiveProvider(for: url)
+        if let archiveProvider {
+            mediaLinkResolved = await migrateLegacySocialLinkIfNeeded(for: entry, sourceURL: url)
+            if mediaLinkResolved {
+                if let resolveOperationID {
+                    entryTransferState.complete(
+                        resolveOperationID,
+                        label: "Archived: \(Self.operationDisplayName(for: entry, sourceURL: url))",
+                        detail: "Saved as \(["X", "Instagram"].contains(archiveProvider) ? "an" : "a") \(archiveProvider) post"
+                    )
+                }
+                return
+            }
+        } else if isTweet {
             if let tweet = await TweetMetadataService.fetch(for: url) {
                 mediaLinkResolved = true
                 title = tweet.displayTitle
@@ -2882,6 +4729,13 @@ final class VaultViewModel: ObservableObject {
                 subtitle = "bunkr • tap to browse"
                 if let thumb = result.thumbnailURL { await downloadThumb(thumb) }
             }
+        } else if isPixeldrainList {
+            if let result = await BunkrDownloaderService.fetchLinkMetadata(for: url) {
+                mediaLinkResolved = true
+                title = result.title
+                subtitle = "pixeldrain • tap to browse"
+                if let thumb = result.thumbnailURL { await downloadThumb(thumb) }
+            }
         } else if isTurbo {
             if let result = await TurboImageHostMediaService.fetchMedia(for: url) {
                 mediaLinkResolved = true
@@ -2922,17 +4776,24 @@ final class VaultViewModel: ObservableObject {
             }
         }
 
+        if thumbnailData == nil, !Task.isCancelled, socialArchiveProvider(for: url) == nil {
+            thumbnailData = await WebPageArchiveService.thumbnailData(for: url)
+        }
+
         if let resolveOperationID, entryTransferState.isCancellationRequested(resolveOperationID) {
             return
         }
         guard mediaLinkResolved else {
-            linkMetadataRetryAfter[entry.id] = Date().addingTimeInterval(isTweet ? 15 * 60 : 5 * 60)
+            scheduleLinkRetry(for: entry.id, after: isTweet ? 15 * 60 : 5 * 60)
             if let resolveOperationID {
-                entryTransferState.fail(resolveOperationID, error: URLError(.cannotLoadFromNetwork))
+                entryTransferState.fail(
+                    resolveOperationID,
+                    error: VaultOperationError.mediaUnavailable(url.host ?? "link")
+                )
             }
             return
         }
-        linkMetadataRetryAfter.removeValue(forKey: entry.id)
+        clearLinkRetry(for: entry.id)
 
         do {
             let committed = try await commitLinkMetadata(
@@ -2944,13 +4805,13 @@ final class VaultViewModel: ObservableObject {
                 key: key,
                 metadataVersion: requiredMetadataVersion,
                 resolvedVideoURL: resolvedVideoURL,
-                clearResolvedVideoURL: isBunkr
+                clearResolvedVideoURL: isBunkr || isPixeldrainList
             )
             guard committed else {
                 if let resolveOperationID {
                     entryTransferState.complete(
                         resolveOperationID,
-                        label: "Skipped: \(entry.originalName)",
+                        label: "Skipped: \(Self.operationDisplayName(for: entry, sourceURL: url))",
                         detail: "Entry changed before metadata finished"
                     )
                 }
@@ -2962,30 +4823,21 @@ final class VaultViewModel: ObservableObject {
                     if let resolveOperationID {
                         entryTransferState.complete(
                             resolveOperationID,
-                            label: "Resolved: \(entry.originalName)",
-                            detail: "Video URL saved — downloading"
+                            label: "Resolved: \(Self.operationDisplayName(for: entry, sourceURL: url))",
+                            detail: "Video ready to download"
                         )
                     }
                 } else {
-                    let detail = isBunkr
+                    let detail = isBunkr || isPixeldrainList
                         ? "Album ready — open to choose media"
                         : "No video found — using thumbnail"
                     if let resolveOperationID {
-                        entryTransferState.complete(resolveOperationID, label: "Resolved: \(entry.originalName)", detail: detail)
+                        entryTransferState.complete(
+                            resolveOperationID,
+                            label: "Resolved: \(Self.operationDisplayName(for: entry, sourceURL: url))",
+                            detail: detail
+                        )
                     }
-                }
-            }
-            // Auto-download video in background if URL was resolved
-            if let resolvedVideoURL, let videoURL = URL(string: resolvedVideoURL) {
-                let entryID = entry.id
-                let isIG = isInstagram
-                Task(priority: .utility) { [weak self] in
-                    await self?.autoDownloadVideo(
-                        entryID: entryID,
-                        videoURL: videoURL,
-                        isInstagram: isIG,
-                        isTweet: isTweet
-                    )
                 }
             }
         } catch {
@@ -2996,28 +4848,195 @@ final class VaultViewModel: ObservableObject {
         }
     }
 
+    static let linkRetryScheduleDefaultsKey = "links.retryAfter"
+
+    /// The archive backoff has to outlive the process. It is the only thing
+    /// stopping a link that keeps failing — a rate-limited X post, say — from
+    /// being retried on every single cold launch.
+    static func loadLinkMetadataRetrySchedule(
+        defaults: UserDefaults = .standard,
+        now: Date = Date()
+    ) -> [UUID: Date] {
+        guard let stored = defaults.dictionary(forKey: linkRetryScheduleDefaultsKey) as? [String: Double] else {
+            return [:]
+        }
+        var schedule: [UUID: Date] = [:]
+        for (rawID, interval) in stored {
+            guard let id = UUID(uuidString: rawID) else { continue }
+            let deadline = Date(timeIntervalSince1970: interval)
+            guard deadline > now else { continue }
+            schedule[id] = deadline
+        }
+        return schedule
+    }
+
+    private func persistLinkMetadataRetrySchedule() {
+        let now = Date()
+        linkMetadataRetryAfter = linkMetadataRetryAfter.filter { $0.value > now }
+        if linkMetadataRetryAfter.isEmpty {
+            UserDefaults.standard.removeObject(forKey: Self.linkRetryScheduleDefaultsKey)
+        } else {
+            let encoded = Dictionary(
+                uniqueKeysWithValues: linkMetadataRetryAfter.map { ($0.key.uuidString, $0.value.timeIntervalSince1970) }
+            )
+            UserDefaults.standard.set(encoded, forKey: Self.linkRetryScheduleDefaultsKey)
+        }
+    }
+
+    private func scheduleLinkRetry(for entryID: UUID, after interval: TimeInterval) {
+        linkMetadataRetryAfter[entryID] = Date().addingTimeInterval(interval)
+        persistLinkMetadataRetrySchedule()
+    }
+
+    private func clearLinkRetry(for entryID: UUID) {
+        guard linkMetadataRetryAfter.removeValue(forKey: entryID) != nil else { return }
+        persistLinkMetadataRetrySchedule()
+    }
+
     /// Returns true for every archive-capable social post URL so legacy links
     /// never fall through to generic LinkPresentation/thumbnail enrichment.
     /// A network failure leaves the original link intact and schedules a later
     /// retry.
+    func isArchivableSocialLink(_ url: URL) -> Bool {
+        socialArchiveProvider(for: url) != nil
+    }
+    func archiveLinkOnDemand(_ entry: VaultEntry) async -> VaultEntry? {
+        guard entry.kind == .link else { return nil }
+        await retrySocialPostArchive(entry)
+        return manifest.entries.first(where: { $0.id == entry.id })
+    }
+
+    func retrySocialPostArchive(_ entry: VaultEntry) async {
+        let trimmedSource = entry.sourceURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedString: String?
+        if let trimmedSource, !trimmedSource.isEmpty {
+            resolvedString = trimmedSource
+        } else {
+            resolvedString = (await storedLinkURL(for: entry))?.absoluteString
+        }
+        guard let rawSourceURL = resolvedString,
+              let sourceURL = URL(string: rawSourceURL),
+              let provider = socialArchiveProvider(for: sourceURL),
+              let folderURL,
+              let key,
+              linkMetadataFetches.insert(entry.id).inserted else { return }
+        defer { linkMetadataFetches.remove(entry.id) }
+
+        entryTransferState.clearSuppression(key: Self.socialLinkSweepOperationKey)
+        entryTransferState.clearSuppression(key: Self.linkWorkOperationKey(entry.id))
+        clearLinkRetry(for: entry.id)
+
+        let operationID = entryTransferState.log(
+            "Retrying \(provider) archive",
+            detail: Self.linkPathDescriptor(for: sourceURL) ?? sourceURL.absoluteString,
+            currentItemName: Self.operationDisplayName(for: entry, sourceURL: sourceURL),
+            previewURL: sourceURL,
+            systemImage: "arrow.clockwise",
+            key: Self.linkWorkOperationKey(entry.id)
+        )
+        let requiresVideo: Bool
+        if provider == "Instagram" {
+            requiresVideo = await archivedPostContainsVideo(entry)
+        } else {
+            requiresVideo = false
+        }
+        guard var payload = await resolveGatedSharedMedia(from: sourceURL, requiresInstagramVideo: requiresVideo) else {
+            entryTransferState.fail(operationID, error: VaultOperationError.linkUnreachable(provider))
+            return
+        }
+        payload.capturedAt = payload.capturedAt ?? entry.capturedAt
+        payload.sourceApplication = payload.sourceApplication ?? entry.sourceApplication
+        let replacementPayload = payload
+
+        await importGate.acquire(priority: .userInitiated)
+        defer { Task { await importGate.release() } }
+        guard !Task.isCancelled,
+              manifest.entries.contains(where: { $0.id == entry.id && ($0.isSocialPostArchive || $0.kind == .link) }) else { return }
+
+        let currentManifest = manifest
+        manifestGeneration += 1
+        let generation = manifestGeneration
+        do {
+            guard let replaced = try await manifestWriter.perform(generation: generation, {
+                try VaultStore.replaceEntryWithPayload(
+                    entry,
+                    with: replacementPayload,
+                    folderURL: folderURL,
+                    key: key,
+                    currentManifest: currentManifest
+                )
+            }) else { return }
+            manifest = replaced
+            thumbnailCache.removeValue(forKey: entry.id)
+            previewCache.removeValue(forKey: entry.id)
+            entryTransferState.complete(
+                operationID,
+                label: entry.kind == .link ? "Archived: \(Self.operationDisplayName(for: entry, sourceURL: sourceURL))" : "Archive refreshed",
+                detail: "Replaced with newly downloaded \(provider) content"
+            )
+            syncStatus = localSaveStatus(entry.kind == .link ? "Archived \(provider) post" : "Refreshed \(provider) archive")
+            scheduleICloudUploadMonitoring()
+        } catch {
+            entryTransferState.fail(operationID, error: error)
+        }
+    }
+
+    private func archivedPostContainsVideo(_ entry: VaultEntry) async -> Bool {
+        if let rawSourceURL = entry.sourceURL,
+           let sourceURL = URL(string: rawSourceURL),
+           InstagramMediaService.isVideoPostURL(sourceURL) {
+            return true
+        }
+        if let storedURL = await storedLinkURL(for: entry),
+           InstagramMediaService.isVideoPostURL(storedURL) {
+            return true
+        }
+        guard let archiveURL = await previewURL(for: entry),
+              let archive = try? SocialPostArchiveService.loadArchive(at: archiveURL) else { return false }
+        defer { archive.removeExtractedFiles() }
+        if archive.document.media.contains(where: { $0.kind == .video }) {
+            return true
+        }
+        return URL(string: archive.document.sourceURL).map(InstagramMediaService.isVideoPostURL) == true
+    }
+
     private func migrateLegacySocialLinkIfNeeded(for entry: VaultEntry, sourceURL: URL) async -> Bool {
-        guard entry.kind == .link, let provider = socialArchiveProvider(for: sourceURL) else { return false }
+        guard entry.kind == .link,
+              !entryIsInHiddenFolder(entry),
+              let provider = socialArchiveProvider(for: sourceURL) else { return false }
+        // Both entry points into archiving are automatic — the launch sweep and
+        // the library view's per-cell enrichment. Pausing archiving has to stop
+        // both, or scrolling silently restarts everything the user cancelled.
+        guard !entryTransferState.isSuppressed(key: Self.socialLinkSweepOperationKey),
+              !entryTransferState.isSuppressed(key: Self.linkWorkOperationKey(entry.id)) else { return true }
         guard linkMetadataFetches.insert(entry.id).inserted else { return true }
         defer { linkMetadataFetches.remove(entry.id) }
         guard let folderURL, let key else { return true }
         if let retryAfter = linkMetadataRetryAfter[entry.id], retryAfter > Date() { return true }
 
         let operationID = entryTransferState.log(
-            "Archiving: \(entry.originalName)",
-            detail: provider,
-            currentItemName: entry.linkTitle ?? entry.originalName,
+            "Archiving \(provider) post",
+            detail: Self.linkPathDescriptor(for: sourceURL) ?? sourceURL.absoluteString,
+            currentItemName: Self.operationDisplayName(for: entry, sourceURL: sourceURL),
             previewURL: sourceURL,
             systemImage: "archivebox.fill",
-            cancellation: {}
+            key: Self.linkWorkOperationKey(entry.id),
+            cancellation: { [weak self] in
+                self?.socialLinkMigrationTask?.cancel()
+                self?.linkMetadataTasks[entry.id]?.cancel()
+            }
         )
-        guard var fetchedPayload = await resolveSharedMedia(from: sourceURL) else {
-            linkMetadataRetryAfter[entry.id] = Date().addingTimeInterval(provider == "X" ? 15 * 60 : 10 * 60)
-            entryTransferState.fail(operationID, error: URLError(.cannotLoadFromNetwork))
+        guard !Task.isCancelled,
+              !entryTransferState.isCancellationRequested(operationID) else { return true }
+        entryTransferState.update(
+            operationID,
+            detail: "Archiving the full \(provider) post",
+            currentItemName: Self.operationDisplayName(for: entry, sourceURL: sourceURL),
+            previewURL: sourceURL
+        )
+        guard var fetchedPayload = await resolveGatedSharedMedia(from: sourceURL) else {
+            scheduleLinkRetry(for: entry.id, after: provider == "X" ? 15 * 60 : 10 * 60)
+            entryTransferState.fail(operationID, error: VaultOperationError.linkUnreachable(provider))
             return true
         }
         guard !entryTransferState.isCancellationRequested(operationID) else { return true }
@@ -3025,7 +5044,7 @@ final class VaultViewModel: ObservableObject {
         fetchedPayload.sourceApplication = fetchedPayload.sourceApplication ?? entry.sourceApplication
         let payload = fetchedPayload
 
-        await importGate.acquire()
+        await importGate.acquire(priority: .background)
         defer { Task { await importGate.release() } }
         guard !Task.isCancelled else {
             entryTransferState.complete(operationID, label: "Archive deferred", detail: "The link remains saved")
@@ -3053,29 +5072,58 @@ final class VaultViewModel: ObservableObject {
                 return true
             }
             manifest = migrated
-            linkMetadataRetryAfter.removeValue(forKey: entry.id)
+            if let updated = migrated.entries.first(where: { $0.id == entry.id }) {
+                entriesByID[entry.id] = updated
+                if let folderID = updated.folderID, var entries = activeEntriesByFolderID[folderID],
+                   let index = entries.firstIndex(where: { $0.id == entry.id }) {
+                    entries[index] = updated
+                    activeEntriesByFolderID[folderID] = entries
+                }
+            }
+            clearLinkRetry(for: entry.id)
             thumbnailCache.removeValue(forKey: entry.id)
+            previewCache.removeValue(forKey: entry.id)
             entryTransferState.complete(
                 operationID,
-                label: "Archived: \(entry.originalName)",
+                label: "Archived: \(Self.operationDisplayName(for: entry, sourceURL: sourceURL))",
                 detail: "Saved as a \(provider) post"
             )
             syncStatus = localSaveStatus("Archived \(provider) post")
             scheduleICloudUploadMonitoring()
         } catch {
-            linkMetadataRetryAfter[entry.id] = Date().addingTimeInterval(provider == "X" ? 15 * 60 : 10 * 60)
+            scheduleLinkRetry(for: entry.id, after: provider == "X" ? 15 * 60 : 10 * 60)
             entryTransferState.fail(operationID, error: error)
         }
         return true
     }
 
-    /// Converts every existing eligible social link after unlock. The work is
-    /// deliberately sequential: each archive can download multiple media
-    /// objects, and a single serialized pass avoids a launch-time download
-    /// burst while still processing the whole existing library.
-    private func migrateExistingSocialLinksIfNeeded() async {
+    /// Converts every existing eligible social link into a full archive.
+    /// The work is deliberately sequential: each archive can download
+    /// multiple media objects, and a single serialized pass avoids a
+    /// download burst while still processing the whole library.
+    ///
+    /// This is triggered manually from Settings rather than running
+    /// automatically on unlock.
+    func archiveSocialLinks() async {
+        guard socialLinkMigrationTask == nil else { return }
+        entryTransferState.clearSuppression(key: Self.socialLinkSweepOperationKey)
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performSocialLinkArchiveSweep()
+        }
+        socialLinkMigrationTask = task
+        await task.value
+        socialLinkMigrationTask = nil
+    }
+
+    var isSocialLinkArchiveRunning: Bool {
+        socialLinkMigrationTask != nil
+    }
+
+    private func performSocialLinkArchiveSweep() async {
         let candidates = manifest.entries.filter { $0.deletedAt == nil && $0.kind == .link }
         guard !candidates.isEmpty else { return }
+        guard !entryTransferState.isSuppressed(key: Self.socialLinkSweepOperationKey) else { return }
 
         let operationID = entryTransferState.log(
             "Checking saved links",
@@ -3083,21 +5131,24 @@ final class VaultViewModel: ObservableObject {
             progress: 0,
             currentItemName: candidates.first?.originalName,
             systemImage: "link",
-            cancellation: {}
+            key: Self.socialLinkSweepOperationKey,
+            cancellation: { [weak self] in self?.socialLinkMigrationTask?.cancel() }
         )
         var eligibleCount = 0
         var migratedCount = 0
 
         for (index, entry) in candidates.enumerated() {
             guard !Task.isCancelled, !entryTransferState.isCancellationRequested(operationID) else { return }
+            let sourceURL = await storedLinkURL(for: entry)
             entryTransferState.update(
                 operationID,
                 detail: "Checking link \(index + 1) of \(candidates.count)",
                 progress: Double(index) / Double(candidates.count),
-                currentItemName: entry.originalName
+                currentItemName: Self.operationDisplayName(for: entry, sourceURL: sourceURL),
+                previewURL: sourceURL
             )
             guard manifest.entries.contains(where: { $0.id == entry.id && $0.kind == .link }) else { continue }
-            guard let sourceURL = await storedLinkURL(for: entry),
+            guard let sourceURL,
                   socialArchiveProvider(for: sourceURL) != nil else { continue }
             eligibleCount += 1
             _ = await migrateLegacySocialLinkIfNeeded(for: entry, sourceURL: sourceURL)
@@ -3139,6 +5190,7 @@ final class VaultViewModel: ObservableObject {
         if InstagramMediaService.isInstagramURL(url) { return "Instagram" }
         if RedditMediaService.isRedditURL(url) { return "Reddit" }
         if TumblrMediaService.isTumblrURL(url) { return "Tumblr" }
+        if ThreadsMediaService.isThreadsURL(url) { return "Threads" }
         return nil
     }
 
@@ -3160,7 +5212,7 @@ final class VaultViewModel: ObservableObject {
         defer { Task { await backgroundLinkCommitGate.release() } }
         guard manifest.entries.contains(where: { $0.id == entryID && $0.kind == .link }) else { return false }
         let currentManifest = manifest
-        manifest = try await Task.detached(priority: .utility) {
+        let newManifest = try await Task.detached(priority: .utility) {
             try VaultStore.updateLinkMetadata(
                 entryID: entryID,
                 title: title,
@@ -3174,12 +5226,21 @@ final class VaultViewModel: ObservableObject {
                 clearResolvedVideoURL: clearResolvedVideoURL
             )
         }.value
+        manifest = newManifest
+        if let updated = newManifest.entries.first(where: { $0.id == entryID }) {
+            entriesByID[entryID] = updated
+            if let folderID = updated.folderID, var entries = activeEntriesByFolderID[folderID],
+               let index = entries.firstIndex(where: { $0.id == entryID }) {
+                entries[index] = updated
+                activeEntriesByFolderID[folderID] = entries
+            }
+        }
         return true
     }
 
     /// Downloads a resolved video URL and converts the link entry to a video entry.
     private func autoDownloadVideo(entryID: UUID, videoURL: URL, isInstagram: Bool, isTweet: Bool) async {
-        await mediaDownloadLimiter.acquire()
+        await mediaDownloadLimiter.acquire(priority: .background)
         defer { Task { await mediaDownloadLimiter.release() } }
         guard !Task.isCancelled else { return }
         if isTweet {
@@ -3202,22 +5263,44 @@ final class VaultViewModel: ObservableObject {
               entry.kind == .link else { return }
 
         let name = entry.originalName
-        entryTransferState.log("Downloading: \(name)", detail: videoURL.host ?? videoURL.absoluteString)
+        let operationID = entryTransferState.log(
+            "Downloading: \(name)",
+            detail: videoURL.host ?? videoURL.absoluteString,
+            progress: 0,
+            systemImage: "arrow.down.circle",
+            cancellation: { [weak self] in self?.autoDownloadTasks[entryID]?.cancel() }
+        )
+        let onProgress = operationProgressHandler(for: operationID)
 
         let downloaded: VaultDownloadedFile?
         if isInstagram {
-            downloaded = await downloadInstagramMedia(url: videoURL)
+            downloaded = await downloadInstagramMedia(url: videoURL, onProgress: onProgress)
         } else {
             // Use Referer for v.redd.it and bunkr CDN (they check it)
             let host = videoURL.host?.lowercased() ?? ""
             if host.contains("redd.it") || host.contains("bunkr") {
-                downloaded = await downloadWithReferer(url: videoURL, referer: "https://\(host)/")
+                downloaded = await downloadWithReferer(
+                    url: videoURL,
+                    referer: "https://\(host)/",
+                    onProgress: onProgress
+                )
+            } else if host.contains("gofile") {
+                downloaded = await VaultMediaDownloadService.download(
+                    from: videoURL,
+                    headers: await GofileMediaService.downloadHeaders(),
+                    maxAttempts: 3,
+                    onProgress: onProgress
+                )
             } else {
-                downloaded = await downloadWithRetry(url: videoURL, maxAttempts: 3)
+                downloaded = await downloadWithRetry(url: videoURL, maxAttempts: 3, onProgress: onProgress)
             }
         }
         guard let downloaded else {
-            entryTransferState.fail("Download \(name)", error: URLError(.cannotDecodeContentData))
+            if Task.isCancelled {
+                entryTransferState.finishCancellation(operationID)
+                return
+            }
+            entryTransferState.fail(operationID, error: VaultOperationError.downloadFailed(name))
             return
         }
         defer { downloaded.remove() }
@@ -3230,14 +5313,14 @@ final class VaultViewModel: ObservableObject {
                 key: key
             )
             guard committed else {
-                entryTransferState.complete("Skipped \(name)", detail: "Entry changed before download finished")
+                entryTransferState.complete(operationID, label: "Skipped \(name)", detail: "Entry changed before download finished")
                 return
             }
             thumbnailCache.removeValue(forKey: entryID)
             previewCache.removeValue(forKey: entryID)
-            entryTransferState.complete("Downloaded \(name)", detail: ByteCountFormatter.string(fromByteCount: downloaded.byteCount, countStyle: .file))
+            entryTransferState.complete(operationID, label: "Downloaded \(name)", detail: ByteCountFormatter.string(fromByteCount: downloaded.byteCount, countStyle: .file))
         } catch {
-            entryTransferState.fail("Save \(name)", error: error)
+            entryTransferState.fail(operationID, error: error)
         }
     }
 
@@ -3264,11 +5347,19 @@ final class VaultViewModel: ObservableObject {
         return true
     }
 
-    private func downloadWithReferer(url: URL, referer: String) async -> VaultDownloadedFile? {
-        await VaultMediaDownloadService.download(from: url, headers: [
-            "Referer": referer,
-            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        ])
+    private func downloadWithReferer(
+        url: URL,
+        referer: String,
+        onProgress: (@Sendable (Double) -> Void)? = nil
+    ) async -> VaultDownloadedFile? {
+        await VaultMediaDownloadService.download(
+            from: url,
+            headers: [
+                "Referer": referer,
+                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+            ],
+            onProgress: onProgress
+        )
     }
 
     func folderCoverURL(for folder: VaultFolder) async -> URL? {
@@ -3310,7 +5401,7 @@ final class VaultViewModel: ObservableObject {
             if let previousCoverID,
                previousCoverID != updated.folders?.first(where: { $0.id == folder.id })?.coverEntryID,
                let oldCover = updated.entries.first(where: { $0.id == previousCoverID }) {
-                updated = try VaultStore.deleteEntry(oldCover, folderURL: folderURL, key: key, currentManifest: updated)
+                updated = try VaultStore.permanentlyDelete(ids: [oldCover.id], folderURL: folderURL, key: key, currentManifest: updated)
             }
             updated.updatedAt = Date()
             manifest = try VaultStore.saveManifest(updated, folderURL: folderURL, key: key)
@@ -3326,60 +5417,219 @@ final class VaultViewModel: ObservableObject {
         }.value
     }
 
+    /// Bridges a transport or export progress callback onto the matching
+    /// activity row without updating the main actor for every byte.
+    private func operationProgressHandler(for operationID: UUID) -> @Sendable (Double) -> Void {
+        let reporter = VaultProgressReporter()
+        let state = entryTransferState
+        return { fraction in
+            guard reporter.shouldReport() else { return }
+            Task { @MainActor in
+                state.update(operationID, progress: fraction)
+            }
+        }
+    }
+
     func downloadCurrentFolder() async {
         guard let folderURL else { return }
         let entries = selectedFolderID.map { activeEntriesForDisplay(in: $0) }
             ?? manifest.entries.filter { $0.deletedAt == nil && $0.folderID == nil }
         guard !entries.isEmpty else { return }
+        let token = UUID()
+        let operationID = entryTransferState.log(
+            "Downloading \(entries.count) item\(entries.count == 1 ? "" : "s")",
+            detail: "Keeping an offline copy on this iPhone",
+            progress: 0,
+            systemImage: "icloud.and.arrow.down",
+            cancellation: { [weak self] in
+                self?.cancelledFolderDownloadTokens.insert(token)
+                self?.activeFolderHydrationTasks[token]?.cancel()
+            }
+        )
+        let onProgress = operationProgressHandler(for: operationID)
+        defer {
+            cancelledFolderDownloadTokens.remove(token)
+            activeFolderHydrationTasks[token] = nil
+        }
         isBusy = true
         transferProgress = 0.02
         syncStatus = "Downloading \(entries.count) encrypted item\(entries.count == 1 ? "" : "s")"
         do {
+            // Availability is tracked incrementally: re-statting every entry
+            // after each item and on every poll tick made a folder download
+            // O(n²) filesystem calls.
+            var availableIDs = await Task.detached(priority: .utility) {
+                Set(entries.filter { VaultStore.isEntryAvailableLocally($0, folderURL: folderURL) }.map(\.id))
+            }.value
+
+            func reportProgress() {
+                transferProgress = Double(availableIDs.count) / Double(entries.count)
+                entryTransferState.update(operationID, progress: transferProgress ?? 0)
+                syncStatus = "Downloaded \(availableIDs.count) of \(entries.count)"
+            }
+            reportProgress()
+
             if cloudFolderURL != nil {
-                try await hydrateEntriesFromCloud(entries, localRoot: folderURL, priority: .utility)
+                // Hydrate one entry at a time through the background queue so a
+                // folder pass releases the limiter slot between items. A file the
+                // user just tapped (userInitiated) can then jump the queue instead
+                // of waiting behind an entire folder.
+                for entry in entries {
+                    guard !Task.isCancelled, !cancelledFolderDownloadTokens.contains(token) else { break }
+                    guard !availableIDs.contains(entry.id) else { continue }
+                    let hydration = Task {
+                        try await hydrateEntriesFromCloud(
+                            [entry],
+                            localRoot: folderURL,
+                            workPriority: .background,
+                            onProgress: onProgress
+                        )
+                    }
+                    activeFolderHydrationTasks[token] = hydration
+                    try await hydration.value
+                    activeFolderHydrationTasks[token] = nil
+                    availableIDs.insert(entry.id)
+                    reportProgress()
+                }
             } else {
                 try await Task.detached(priority: .utility) {
                     try VaultStore.requestICloudDownload(for: entries, folderURL: folderURL)
                 }.value
             }
-            for _ in 0..<120 {
-                let available = await Task.detached(priority: .utility) {
-                    entries.filter { VaultStore.isEntryAvailableLocally($0, folderURL: folderURL) }.count
-                }.value
-                transferProgress = Double(available) / Double(entries.count)
-                syncStatus = "Downloaded \(available) of \(entries.count)"
-                if available == entries.count { break }
+            var polls = 0
+            while availableIDs.count < entries.count,
+                  polls < 120,
+                  !cancelledFolderDownloadTokens.contains(token),
+                  !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(500))
+                polls += 1
+                // Only the entries still missing get re-checked.
+                let missing = entries.filter { !availableIDs.contains($0.id) }
+                let confirmed = await Task.detached(priority: .utility) {
+                    Set(missing.filter { VaultStore.isEntryAvailableLocally($0, folderURL: folderURL) }.map(\.id))
+                }.value
+                availableIDs.formUnion(confirmed)
+                reportProgress()
+            }
+            if cancelledFolderDownloadTokens.contains(token) {
+                entryTransferState.finishCancellation(operationID)
+                isBusy = false
+                transferProgress = nil
+                return
             }
             syncStatus = "Folder available offline • Encrypted"
+            let restored = await Task.detached(priority: .utility) {
+                entries.filter { VaultStore.isEntryAvailableLocally($0, folderURL: folderURL) }.map(\.id)
+            }.value
+            markLocalCopiesRestored(entryIDs: Set(restored))
+            entryTransferState.complete(
+                operationID,
+                label: "Folder available offline",
+                detail: "\(entries.count) item\(entries.count == 1 ? "" : "s") on this iPhone"
+            )
+        } catch is CancellationError {
+            entryTransferState.finishCancellation(operationID)
         } catch {
             errorMessage = error.localizedDescription
+            entryTransferState.fail(operationID, error: error)
         }
         isBusy = false
         transferProgress = nil
     }
 
     @discardableResult
-    func downloadEntry(_ entry: VaultEntry) async -> Bool {
+    func downloadEntry(_ entry: VaultEntry, userInitiated: Bool = false) async -> Bool {
         guard let folderURL else { return false }
-        if VaultStore.isEntryAvailableLocally(entry, folderURL: folderURL) { return true }
+        let available = await Task.detached(priority: .userInitiated) {
+            VaultStore.isEntryAvailableLocally(entry, folderURL: folderURL)
+        }.value
+        guard !Task.isCancelled else { return false }
+        if available { return true }
+        guard userInitiated || !entryIsInHiddenFolder(entry) else { return false }
 
         let operation = "Download \(entry.originalName)"
-        entryTransferState.log(operation, detail: "Requesting encrypted original from iCloud")
+        let operationID = entryTransferState.log(
+            operation,
+            detail: "Waiting for a download slot",
+            systemImage: "icloud.and.arrow.down",
+            cancellation: { [weak self] in
+                self?.cancelledEntryDownloads.insert(entry.id)
+                self?.activeEntryHydrationTasks[entry.id]?.cancel()
+            }
+        )
+        let onProgress = operationProgressHandler(for: operationID)
+        let sourceRoot = cloudFolderURL ?? folderURL
+        let monitor = VaultCloudDownloadProgress(
+            url: sourceRoot.appendingPathComponent("objects", isDirectory: true).appendingPathComponent(entry.blobName)
+        )
+        var hydrationStarted = false
+        let startedAt = Date()
+        let progressTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                if hydrationStarted {
+                    let snapshot = monitor.snapshot()
+                    let elapsed = Int(Date().timeIntervalSince(startedAt))
+                    let detail: String
+                    if let fraction = snapshot.fraction, fraction > 0 {
+                        detail = fraction >= 1
+                            ? "Saving downloaded file on this iPhone"
+                            : "Downloading from iCloud · \(Int(fraction * 100))%"
+                    } else {
+                        detail = snapshot.isDownloading
+                            ? "Downloading from iCloud · \(elapsed)s"
+                            : "Waiting for iCloud · \(elapsed)s"
+                    }
+                    self.entryTransferState.update(
+                        operationID,
+                        detail: detail,
+                        progress: snapshot.fraction.map { min($0, 0.99) }
+                    )
+                }
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            }
+        }
+        defer {
+            progressTask.cancel()
+            monitor.stop()
+            cancelledEntryDownloads.remove(entry.id)
+            activeEntryHydrationTasks[entry.id] = nil
+        }
         do {
             if cloudFolderURL != nil {
-                try await hydrateEntriesFromCloud([entry], localRoot: folderURL, priority: .userInitiated)
+                let hydration = Task {
+                    try await hydrateEntriesFromCloud(
+                        [entry],
+                        localRoot: folderURL,
+                        workPriority: userInitiated ? .userInitiated : .background,
+                        onStart: { hydrationStarted = true },
+                        onProgress: onProgress
+                    )
+                }
+                activeEntryHydrationTasks[entry.id] = hydration
+                try await withTaskCancellationHandler {
+                    try await hydration.value
+                } onCancel: {
+                    hydration.cancel()
+                }
             } else {
+                hydrationStarted = true
                 try await Task.detached(priority: .userInitiated) {
                     try VaultStore.requestICloudDownload(for: [entry], folderURL: folderURL)
                 }.value
             }
-            for _ in 0..<240 {
+            let deadline = Date().addingTimeInterval(Self.downloadPatience(for: entry))
+            while Date() < deadline {
+                guard !cancelledEntryDownloads.contains(entry.id) else {
+                    entryTransferState.finishCancellation(operationID)
+                    return false
+                }
                 let available = await Task.detached(priority: .utility) {
                     VaultStore.isEntryAvailableLocally(entry, folderURL: folderURL)
                 }.value
                 if available {
-                    entryTransferState.complete(operation, detail: "Available on this iPhone")
+                    entryTransferState.complete(operationID, detail: "Available on this iPhone")
+                    markLocalCopiesRestored(entryIDs: [entry.id])
                     return true
                 }
                 try await Task.sleep(for: .milliseconds(500))
@@ -3388,64 +5638,103 @@ final class VaultViewModel: ObservableObject {
                 NSLocalizedDescriptionKey: "iCloud did not finish downloading the file. Try again when the connection is stable."
             ])
         } catch is CancellationError {
+            entryTransferState.finishCancellation(operationID)
             return false
         } catch {
-            entryTransferState.fail(operation, error: error)
-            errorMessage = "Couldn’t download \(entry.originalName): \(error.localizedDescription)"
+            entryTransferState.fail(operationID, error: error)
             return false
         }
+    }
+
+    /// Heavy originals need far longer than a flat two-minute window to
+    /// materialize from iCloud. Timing them out early made a queued compression
+    /// look like it never tried to download at all before it gave up.
+    private static func downloadPatience(for entry: VaultEntry) -> TimeInterval {
+        let megabytes = Double(max(0, entry.encryptedByteCount)) / 1_000_000
+        return min(1_800, max(180, 120 + megabytes))
     }
 
     private func hydrateEntriesFromCloud(
         _ entries: [VaultEntry],
         localRoot: URL,
-        priority: TaskPriority
+        workPriority: VaultWorkPriority = .background,
+        onStart: (@MainActor () -> Void)? = nil,
+        onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws {
         guard let cloudRoot = cloudFolderURL else { return }
+        activeCloudHydrationCount += 1
+        defer { activeCloudHydrationCount -= 1 }
+        if let reclaim = cloudReclaimWork {
+            reclaim.cancel()
+            _ = try? await reclaim.value
+        }
         let allEntries = manifest.entries
-        await cloudHydrationLimiter.acquire()
-        defer { Task { await cloudHydrationLimiter.release() } }
-        _ = try await Task.detached(priority: priority) {
-            try VaultSyncService.hydrate(
+        guard await cloudHydrationLimiter.acquire(priority: workPriority) else { throw CancellationError() }
+        defer { Task { await cloudHydrationLimiter.release(priority: workPriority) } }
+        try Task.checkCancellation()
+        onStart?()
+        let work = Task.detached(priority: workPriority == .userInitiated ? .userInitiated : .utility) {
+            try await VaultSyncService.hydrate(
                 entries: entries,
                 allEntries: allEntries,
                 localRoot: localRoot,
-                cloudRoot: cloudRoot
+                cloudRoot: cloudRoot,
+                includesThumbnails: false,
+                onProgress: onProgress
             )
-        }.value
+        }
+        _ = try await withTaskCancellationHandler {
+            try await work.value
+        } onCancel: {
+            work.cancel()
+        }
     }
 
-    private func hydrateThumbnailFromCloudIfNeeded(_ entry: VaultEntry, localRoot: URL) async {
-        guard let cloudRoot = cloudFolderURL else { return }
+    private func hydrateThumbnailFromCloudIfNeeded(_ entry: VaultEntry, localRoot: URL, priority: VaultThumbnailLoadPriority) async {
+        guard !entryIsInHiddenFolder(entry), let cloudRoot = cloudFolderURL else { return }
         let allEntries = manifest.entries
-        await cloudHydrationLimiter.acquire()
-        defer { Task { await cloudHydrationLimiter.release() } }
-        _ = try? await Task.detached(priority: .utility) {
-            try VaultSyncService.hydrateThumbnail(
+        guard await thumbnailHydrationLimiter.acquire(priority: priority) else { return }
+        defer { Task { await thumbnailHydrationLimiter.release() } }
+        guard !Task.isCancelled else { return }
+        let work = Task.detached(priority: priority.taskPriority) {
+            try await VaultSyncService.hydrateThumbnail(
                 for: entry,
                 allEntries: allEntries,
                 localRoot: localRoot,
                 cloudRoot: cloudRoot
             )
-        }.value
-    }
-
-    func reportImportPreparation(completed: Int, total: Int) {
-        guard total > 0 else { return }
-        transferProgress = Double(completed) / Double(total) * 0.45
-        syncStatus = "Encrypting item \(completed) of \(total)"
+        }
+        _ = try? await withTaskCancellationHandler {
+            try await work.value
+        } onCancel: {
+            work.cancel()
+        }
     }
 
     func repairOpaqueMediaEntries() async {
         guard isUnlocked, let folderURL, let key else { return }
-        let candidates = manifest.entries.filter {
-            $0.kind == .other || $0.contentType == .data || $0.originalName.lowercased().hasSuffix(".data")
+        if opaqueRepairAttemptedIDs.isEmpty {
+            let raw = UserDefaults.standard.stringArray(forKey: Self.opaqueRepairAttemptedDefaultsKey) ?? []
+            opaqueRepairAttemptedIDs = Set(raw.compactMap(UUID.init(uuidString:)))
         }
+        // Blobs we already failed to classify are skipped for good, and each
+        // pass decrypts at most a handful: otherwise every launch pays a full
+        // decrypt for an entry whose content sniffs to nothing.
+        let candidates = Array(manifest.entries.filter {
+            ($0.kind == .other || $0.contentType == .data || $0.originalName.lowercased().hasSuffix(".data"))
+                && !opaqueRepairAttemptedIDs.contains($0.id)
+        }.prefix(16))
         guard !candidates.isEmpty else { return }
+        defer { persistOpaqueRepairAttempts() }
         do {
             var working = manifest
             var repaired = 0
-            for entry in candidates {
+            var attempted = 0
+            for entry in candidates where attempted < Self.opaqueRepairPerPassLimit {
+                let locallyAvailable = await Task.detached(priority: .utility) {
+                    VaultStore.isEntryAvailableLocally(entry, folderURL: folderURL)
+                }.value
+                guard locallyAvailable else { continue }
                 let prepared = try await Task.detached(priority: .utility) { () -> (Data, UTType?, URL?) in
                     let stored = try VaultStore.decryptEntry(entry, folderURL: folderURL, key: key)
                     if let unwrapped = SharedContentSniffer.unwrapArchivedMedia(stored) {
@@ -3457,8 +5746,10 @@ final class VaultViewModel: ObservableObject {
                         ? inferred : nil
                     return (stored, mediaType, nil)
                 }.value
+                attempted += 1
+                opaqueRepairAttemptedIDs.insert(entry.id)
                 let media: (data: Data, type: UTType)?
-                if let url = prepared.2, let resolved = await resolveSharedMedia(from: url) {
+                if let url = prepared.2, let resolved = await resolveGatedSharedMedia(from: url) {
                     media = (resolved.data, resolved.contentType)
                 } else if let type = prepared.1 {
                     media = (prepared.0, type)
@@ -3488,20 +5779,59 @@ final class VaultViewModel: ObservableObject {
         }
     }
 
+    private static let opaqueRepairAttemptedDefaultsKey = "vault.opaqueRepairAttemptedIDs"
+    private static let opaqueRepairPerPassLimit = 8
+    private var opaqueRepairAttemptedIDs: Set<UUID> = []
+
+    /// Drops IDs for entries that no longer exist so the set cannot grow
+    /// without bound across a vault's lifetime.
+    private func persistOpaqueRepairAttempts() {
+        let live = Set(manifest.entries.map(\.id))
+        let pruned = opaqueRepairAttemptedIDs.intersection(live)
+        opaqueRepairAttemptedIDs = pruned
+        UserDefaults.standard.set(pruned.map(\.uuidString), forKey: Self.opaqueRepairAttemptedDefaultsKey)
+    }
+
     func drainSharedInbox() async {
+        guard sharedInboxDrainTask == nil else { return }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performSharedInboxDrain()
+        }
+        sharedInboxDrainTask = task
+        await task.value
+        sharedInboxDrainTask = nil
+    }
+
+    private func performSharedInboxDrain() async {
         guard isUnlocked else { return }
-        await importGate.acquire()
-        defer { Task { await importGate.release() } }
+        guard !entryTransferState.isSuppressed(key: Self.sharedInboxOperationKey) else { return }
+        // The drain is re-entrant by nature: activation and the foreground
+        // retry ladder both call it. Guard the pass itself instead of holding
+        // the shared import slot, which would block user-initiated imports
+        // behind the entire backlog.
+        guard !isDrainingSharedInbox else { return }
+        isDrainingSharedInbox = true
+        defer { isDrainingSharedInbox = false }
         guard let folderURL, let key else { return }
         guard let items = try? VaultShareInbox.pendingItems(), !items.isEmpty else { return }
         let importOperationID = entryTransferState.log(
             "Importing \(items.count) shared item\(items.count == 1 ? "" : "s")",
-            detail: "Preparing the first shared item",
+            detail: "Waiting for the first shared item to decrypt",
             progress: 0,
-            currentItemName: items.first?.metadata.originalName,
+            currentItemName: items.first.map { Self.operationDisplayName(for: $0.metadata) },
             previewURL: items.first?.dataURL,
             systemImage: "square.and.arrow.down.fill",
-            cancellation: {}
+            key: Self.sharedInboxOperationKey,
+            cancellation: { [weak self] in
+                self?.sharedInboxDrainTask?.cancel()
+                self?.foregroundInboxRetryTask?.cancel()
+                let discardedCount = (try? VaultShareInbox.discardPendingItems()) ?? 0
+                self?.errorMessage = nil
+                self?.statusMessage = discardedCount == 0
+                    ? "Shared import cancelled."
+                    : "Cancelled and discarded \(discardedCount) pending shared item\(discardedCount == 1 ? "" : "s")."
+            }
         )
         isBusy = true
         transferProgress = 0.05
@@ -3518,43 +5848,124 @@ final class VaultViewModel: ObservableObject {
         }
 
         var importedCount = 0
+        var discardedProtectedCount = 0
         var failedNames: [String] = []
-        for (index, item) in items.enumerated() {
-            guard !Task.isCancelled, !entryTransferState.isCancellationRequested(importOperationID) else { break }
-            entryTransferState.update(
+        var completedCount = 0
+        // Lanes overlap the slow parts of each item — inbox file preparation
+        // and the network round-trip for social posts — while every manifest
+        // commit still takes the shared import slot one item at a time.
+        await VaultLocalImportScheduler.run(count: items.count, shouldContinue: {
+            !Task.isCancelled && !self.entryTransferState.isCancellationRequested(importOperationID)
+        }) { index in
+            let item = items[index]
+            guard !Task.isCancelled, !self.entryTransferState.isCancellationRequested(importOperationID) else { return }
+            self.entryTransferState.update(
                 importOperationID,
-                detail: "Importing shared item \(index + 1) of \(items.count)",
-                progress: Double(index) / Double(items.count),
-                currentItemName: item.metadata.originalName,
+                detail: "Importing shared item \(completedCount + 1) of \(items.count)",
+                progress: Double(completedCount) / Double(items.count),
+                currentItemName: Self.operationDisplayName(for: item.metadata),
                 previewURL: item.dataURL
             )
             do {
                 let prepared = try await Task.detached(priority: .utility) {
-                    let data = try Data(contentsOf: item.dataURL)
-                    let declaredType = UTType(item.metadata.contentTypeIdentifier) ?? .data
-                    var effectiveData = data
-                    var type = SharedContentSniffer.infer(
-                        data: data,
-                        declaredType: declaredType,
+                    try SharedContentSniffer.prepareInboxFile(
+                        at: item.dataURL,
+                        declaredType: UTType(item.metadata.contentTypeIdentifier) ?? .data,
                         suggestedName: item.metadata.originalName
                     )
-                    if let unwrapped = SharedContentSniffer.unwrapArchivedMedia(data) {
-                        effectiveData = unwrapped.data
-                        type = unwrapped.type
-                    }
-                    return (effectiveData, type)
                 }.value
-                let effectiveData = prepared.0
-                let type = prepared.1
-                let payload: ImportPayload
-                if type.conforms(to: .url),
+                let effectiveData = prepared.data ?? Data()
+                let type = prepared.type
+                let requiresFileImport = prepared.data == nil
+                let sharedURL: URL? = if type.conforms(to: .url),
                    let string = String(data: effectiveData, encoding: .utf8),
-                   let url = URL(string: string),
-                   var resolved = await resolveSharedMedia(from: url) {
-                    resolved.capturedAt = item.metadata.createdAt
-                    resolved.sourceURL = item.metadata.sourceURL ?? url.absoluteString
-                    resolved.sourceApplication = item.metadata.sourceApplication
-                    payload = resolved
+                   let url = URL(string: string.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                    url
+                } else {
+                    nil
+                }
+                if let sharedURL, self.socialArchiveProvider(for: sharedURL) != nil,
+                   let archivedPayload = await self.resolveGatedSharedMedia(from: sharedURL) {
+                    let payloadWithSource: ImportPayload = {
+                        var patched = archivedPayload
+                        patched.capturedAt = patched.capturedAt ?? item.metadata.createdAt
+                        patched.sourceApplication = patched.sourceApplication ?? item.metadata.sourceApplication
+                        return patched
+                    }()
+                    let sourceDestination = VaultInputSourceClassifier.destination(
+                        sourceApplication: payloadWithSource.sourceApplication,
+                        sourceURL: payloadWithSource.sourceURL,
+                        originalName: payloadWithSource.originalName,
+                        kind: payloadWithSource.kind
+                    )
+                    let archivedDestination: UUID
+                    if let sourceDestination {
+                        if let existing = folders.first(where: {
+                            $0.parentID == inputFolder.id
+                                && $0.name.caseInsensitiveCompare(sourceDestination.name) == .orderedSame
+                        }) {
+                            archivedDestination = existing.id
+                        } else {
+                            let sourceFolder = VaultFolder(
+                                id: UUID(),
+                                name: sourceDestination.name,
+                                createdAt: Date(),
+                                iconName: sourceDestination.iconName,
+                                parentID: inputFolder.id
+                            )
+                            folders.append(sourceFolder)
+                            workingManifest.folders = folders
+                            archivedDestination = sourceFolder.id
+                        }
+                    } else {
+                        archivedDestination = inputFolder.id
+                    }
+                    await self.importGate.acquire(priority: .background)
+                    let previousEntryIDs = Set(self.manifest.entries.map(\.id))
+                    var archivedManifest: VaultManifest?
+                    var archivedFailed = false
+                    for _ in 0..<3 where archivedManifest == nil && !archivedFailed {
+                        var merged = self.manifest
+                        merged.folders = Self.mergingFolders(into: merged.folders ?? [], pending: folders)
+                        let current = merged
+                        do {
+                            archivedManifest = try await self.performPreparedImport(baseline: self.manifest, folderURL: folderURL, key: key, deferSave: true) {
+                                try VaultStore.importPayloads(
+                                    [payloadWithSource],
+                                    folderURL: folderURL,
+                                    key: key,
+                                    currentManifest: current,
+                                    destinationFolderID: archivedDestination,
+                                    persistManifest: false
+                                )
+                            }
+                        } catch {
+                            Self.recordSharedImportFailure(error, stage: "archive")
+                            archivedFailed = true
+                        }
+                    }
+                    await self.importGate.release()
+                    guard let archivedManifest else {
+                        failedNames.append(item.metadata.originalName)
+                        return
+                    }
+                    let newEntryIDs = Set(archivedManifest.entries.map(\.id)).subtracting(previousEntryIDs)
+                    workingManifest = self.manifest
+                    folders = self.manifest.folders ?? folders
+                    VaultShareInbox.remove(item)
+                    importedCount += 1
+                    completedCount += 1
+                    for entry in archivedManifest.entries where newEntryIDs.contains(entry.id) {
+                        self.scheduleDeferredLinkEnrichment(for: entry)
+                    }
+                    self.transferProgress = Double(completedCount) / Double(items.count)
+                    self.syncStatus = "Imported shared item \(completedCount) of \(items.count)"
+                    self.statusMessage = "Imported \(importedCount) of \(items.count) shared item\(items.count == 1 ? "" : "s")"
+                    return
+                }
+                let payload: ImportPayload
+                if let sharedURL {
+                    payload = Self.immediateLinkPayload(for: sharedURL, metadata: item.metadata)
                 } else {
                     let fallbackType: UTType = type.conforms(to: .url) ? .url : type
                     let linkURL = type.conforms(to: .url) ? String(data: effectiveData, encoding: .utf8).flatMap(URL.init(string:)) : nil
@@ -3568,6 +5979,8 @@ final class VaultViewModel: ObservableObject {
                         sourceApplication: item.metadata.sourceApplication
                     )
                 }
+                guard !Task.isCancelled,
+                      !self.entryTransferState.isCancellationRequested(importOperationID) else { return }
                 let sourceDestination = VaultInputSourceClassifier.destination(
                     sourceApplication: payload.sourceApplication,
                     sourceURL: payload.sourceURL,
@@ -3596,48 +6009,100 @@ final class VaultViewModel: ObservableObject {
                 } else {
                     destinationFolderID = inputFolder.id
                 }
+                let previousEntryIDs = Set(self.manifest.entries.map(\.id))
                 var savedManifest: VaultManifest?
                 var failed = false
+                var discardedProtectedFile = false
+                // Take the shared import slot per item, not for the whole
+                // backlog, so a photo the user just picked runs between two
+                // shared items rather than after all of them.
+                await self.importGate.acquire(priority: .background)
+                guard !Task.isCancelled,
+                      !self.entryTransferState.isCancellationRequested(importOperationID) else {
+                    await self.importGate.release()
+                    return
+                }
                 for _ in 0..<3 where savedManifest == nil && !failed {
-                    let current = workingManifest
-                    manifestGeneration += 1
-                    let generation = manifestGeneration
+                    // Re-read live state each attempt: a user import may have
+                    // committed while this item waited for the slot.
+                    var merged = self.manifest
+                    // Folders staged by earlier iterations are not persisted
+                    // yet, so carry them onto the live manifest rather than
+                    // discarding this item's destination.
+                    merged.folders = Self.mergingFolders(into: merged.folders ?? [], pending: folders)
+                    let current = merged
                     do {
-                        savedManifest = try await manifestWriter.perform(generation: generation) {
-                            try VaultStore.importPayloads(
+                        savedManifest = try await self.performPreparedImport(baseline: self.manifest, folderURL: folderURL, key: key, deferSave: true) {
+                            if requiresFileImport {
+                                return try VaultStore.importFile(
+                                    at: item.dataURL,
+                                    folderURL: folderURL,
+                                    key: key,
+                                    currentManifest: current,
+                                    destinationFolderID: destinationFolderID,
+                                    persistManifest: false,
+                                    originalName: item.metadata.originalName,
+                                    sourceApplication: item.metadata.sourceApplication,
+                                    capturedSourceURL: item.metadata.sourceURL,
+                                    contentType: type,
+                                    capturedAt: item.metadata.createdAt
+                                )
+                            }
+                            return try VaultStore.importPayloads(
                                 [payload],
                                 folderURL: folderURL,
                                 key: key,
                                 currentManifest: current,
-                                destinationFolderID: destinationFolderID
+                                destinationFolderID: destinationFolderID,
+                                persistManifest: false
                             )
                         }
                     } catch {
-                        failed = true
+                        Self.recordSharedImportFailure(error, stage: "file")
+                        if Self.isUnreadableLegacySharedFile(error) {
+                            VaultShareInbox.remove(item)
+                            discardedProtectedCount += 1
+                            discardedProtectedFile = true
+                            failed = true
+                        } else {
+                            failed = true
+                        }
                     }
                 }
+                await self.importGate.release()
+                if discardedProtectedFile { return }
                 guard let savedManifest else {
                     failedNames.append(item.metadata.originalName)
-                    continue
+                    return
                 }
 
-                workingManifest = savedManifest
-                manifest = savedManifest
+                let newEntryIDs = Set(savedManifest.entries.map(\.id)).subtracting(previousEntryIDs)
+                workingManifest = self.manifest
+                folders = self.manifest.folders ?? folders
                 VaultShareInbox.remove(item)
                 importedCount += 1
-                transferProgress = Double(index + 1) / Double(items.count)
-                syncStatus = "Imported shared item \(index + 1) of \(items.count)"
-                statusMessage = "Imported \(importedCount) of \(items.count) shared item\(items.count == 1 ? "" : "s")"
+                completedCount += 1
+                for entry in savedManifest.entries where newEntryIDs.contains(entry.id) {
+                    self.scheduleDeferredLinkEnrichment(for: entry)
+                }
+                self.transferProgress = Double(completedCount) / Double(items.count)
+                self.syncStatus = "Imported shared item \(completedCount) of \(items.count)"
+                self.statusMessage = "Imported \(importedCount) of \(items.count) shared item\(items.count == 1 ? "" : "s")"
             } catch {
+                Self.recordSharedImportFailure(error, stage: "prepare")
                 failedNames.append(item.metadata.originalName)
             }
         }
 
-        transferProgress = entryTransferState.isCancellationRequested(importOperationID)
+        // Batched intake deferred the encrypted index writes; land the last
+        // one before reporting completion so nothing is left pending.
+        flushPendingManifestPersistence()
+        let cancellationRequested = entryTransferState.isCancellationRequested(importOperationID)
+        transferProgress = cancellationRequested
             ? Double(importedCount) / Double(items.count)
             : 1
         syncStatus = localSaveStatus("Received \(importedCount) shared item\(importedCount == 1 ? "" : "s")")
-        if entryTransferState.isCancellationRequested(importOperationID) {
+        if cancellationRequested {
             syncStatus = localSaveStatus("Shared import stopped")
         } else if importedCount > 0 {
             entryTransferState.complete(
@@ -3645,18 +6110,280 @@ final class VaultViewModel: ObservableObject {
                 label: "Imported \(importedCount) shared item\(importedCount == 1 ? "" : "s")",
                 detail: "Items are available in Input as they finish"
             )
+        } else if discardedProtectedCount > 0 {
+            entryTransferState.complete(
+                importOperationID,
+                label: "Cleared \(discardedProtectedCount) unreadable queued item\(discardedProtectedCount == 1 ? "" : "s")",
+                detail: "Share the original files again to import them"
+            )
         } else {
-            entryTransferState.fail(importOperationID, error: URLError(.cannotWriteToFile))
+            entryTransferState.fail(importOperationID, error: VaultOperationError.importFailed(count: items.count))
         }
-        statusMessage = entryTransferState.isCancellationRequested(importOperationID)
-            ? "Shared import stopped after \(importedCount) of \(items.count) items."
-            : "Imported \(importedCount) item\(importedCount == 1 ? "" : "s") into Input sequentially."
-        if !failedNames.isEmpty {
+        statusMessage = if cancellationRequested {
+            "Shared import stopped after \(importedCount) of \(items.count) items."
+        } else if discardedProtectedCount > 0 {
+            "Cleared \(discardedProtectedCount) unreadable queued item\(discardedProtectedCount == 1 ? "" : "s"). Share the originals again."
+        } else {
+            "Imported \(importedCount) item\(importedCount == 1 ? "" : "s") into Input."
+        }
+        if cancellationRequested {
+            errorMessage = nil
+            entryTransferState.clearSuppression(key: Self.sharedInboxOperationKey)
+        } else if !failedNames.isEmpty {
             let sample = failedNames.prefix(3).joined(separator: ", ")
-            entryTransferState.fail("Input import failures", error: URLError(.cannotWriteToFile))
-            errorMessage = "\(failedNames.count) shared item\(failedNames.count == 1 ? "" : "s") could not be imported: \(sample)\(failedNames.count > 3 ? "…" : "")"
+            entryTransferState.fail(
+                "Input import failures",
+                error: VaultImportFailure(message: "\(failedNames.count) shared item\(failedNames.count == 1 ? "" : "s") could not be imported: \(sample)\(failedNames.count > 3 ? "…" : "")")
+            )
         }
         scheduleICloudUploadMonitoring()
+    }
+
+    @discardableResult
+    func queueLinkeeperImport(
+        _ bookmarks: [LinkeeperBookmark],
+        archivePages: Bool,
+        assignments: [String: LinkeeperFolderAssignment] = [:]
+    ) -> Bool {
+        guard isUnlocked, !bookmarks.isEmpty, linkeeperImportTask == nil else { return false }
+        if !(manifest.folders ?? []).contains(where: { $0.parentID == nil && $0.name.caseInsensitiveCompare("Import") == .orderedSame }) {
+            createFolder(named: "Import", iconName: "tray.full.fill")
+        }
+        guard let destination = (manifest.folders ?? []).first(where: { $0.parentID == nil && $0.name.caseInsensitiveCompare("Import") == .orderedSame }) else { return false }
+        openFolder(destination)
+        let operationID = entryTransferState.log(
+            "Importing Linkeeper bookmarks", detail: "Checking for duplicates", progress: 0,
+            systemImage: "square.and.arrow.down",
+            cancellation: { [weak self] in self?.linkeeperImportTask?.cancel() }
+        )
+        linkeeperImportTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if Task.isCancelled { self.entryTransferState.finishCancellation(operationID) }
+                self.linkeeperImportTask = nil
+            }
+            _ = await self.importLinkeeperBookmarks(
+                bookmarks,
+                archivePages: archivePages,
+                assignments: assignments,
+                operationID: operationID
+            ) { _ in }
+        }
+        return true
+    }
+
+    /// Runs one link fetch with a ceiling on how long it may take. A bulk
+    /// import is a long queue of independent network calls, and without this a
+    /// single host that never answers holds up every bookmark behind it.
+    private func withLinkImportTimeout<T: Sendable>(
+        seconds: Double,
+        _ work: @escaping @Sendable () async -> T?
+    ) async -> T? {
+        await withTaskGroup(of: T?.self) { group in
+            group.addTask { await work() }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(seconds))
+                return nil
+            }
+            let result = await group.next() ?? nil
+            group.cancelAll()
+            return result
+        }
+    }
+
+    /// Turns the mapping chosen in the import sheet into concrete folder IDs,
+    /// creating any new subfolders under Import up front so every bookmark in
+    /// a category lands in the same place.
+    private func resolveLinkeeperCategoryFolders(
+        _ assignments: [String: LinkeeperFolderAssignment],
+        importFolder: VaultFolder
+    ) -> [String: UUID] {
+        var resolved: [String: UUID] = [:]
+        var created: [String: UUID] = [:]
+        for (category, assignment) in assignments {
+            switch assignment {
+            case .importRoot:
+                continue
+            case .existing(let id):
+                guard (manifest.folders ?? []).contains(where: { $0.id == id }) else { continue }
+                resolved[category] = id
+            case .newFolder(let rawName):
+                let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty else { continue }
+                let lowered = name.lowercased()
+                if let reused = created[lowered] {
+                    resolved[category] = reused
+                    continue
+                }
+                if let existing = (manifest.folders ?? []).first(where: {
+                    $0.parentID == importFolder.id && $0.name.caseInsensitiveCompare(name) == .orderedSame
+                }) {
+                    created[lowered] = existing.id
+                    resolved[category] = existing.id
+                    continue
+                }
+                let id = UUID()
+                mutateManifestAndPersist(syncMessage: localSaveStatus("Folder saved")) { updated in
+                    var folders = updated.folders ?? []
+                    folders.append(VaultFolder(
+                        id: id,
+                        name: name,
+                        createdAt: Date(),
+                        iconName: "folder.fill",
+                        parentID: importFolder.id
+                    ))
+                    updated.folders = folders
+                }
+                created[lowered] = id
+                resolved[category] = id
+            }
+        }
+        return resolved
+    }
+
+    func importLinkeeperBookmarks(
+        _ bookmarks: [LinkeeperBookmark],
+        archivePages: Bool,
+        assignments: [String: LinkeeperFolderAssignment] = [:],
+        operationID: UUID? = nil,
+        progress: @escaping (String) -> Void
+    ) async -> String {
+        guard isUnlocked, folderURL != nil, key != nil else { return "Unlock Context before importing." }
+        let sessionID = vaultSessionID
+        let destination = (manifest.folders ?? []).first {
+            $0.parentID == nil && $0.name.caseInsensitiveCompare("Import") == .orderedSame
+        } ?? VaultFolder(id: UUID(), name: "Import", createdAt: Date(), iconName: "tray.full.fill")
+        let categoryFolders = resolveLinkeeperCategoryFolders(assignments, importFolder: destination)
+        var seen = Set<String>()
+        // Reading a link's address out of its blob decrypts the entry, and for
+        // one that is not downloaded yet it would also pull the file back from
+        // iCloud. Doing that for a whole library before the first bookmark is
+        // saved looks exactly like an import that never started, so the scan
+        // stays on what is already local and reports itself while it runs.
+        let existing = manifest.entries.filter { $0.deletedAt == nil }
+        for (index, entry) in existing.enumerated() {
+            guard !Task.isCancelled, vaultSessionID == sessionID else { break }
+            if let source = entry.sourceURL.flatMap(URL.init(string:)) {
+                seen.insert(LinkeeperImport.identity(for: source))
+            } else if entry.kind == .link,
+                      let folderURL,
+                      VaultStore.isEntryAvailableLocally(entry, folderURL: folderURL),
+                      let source = await storedLinkURL(for: entry) {
+                seen.insert(LinkeeperImport.identity(for: source))
+            }
+            if let operationID, index % 50 == 0 {
+                entryTransferState.update(
+                    operationID,
+                    detail: "Checking existing items \(index + 1) of \(existing.count)"
+                )
+                await Task.yield()
+            }
+        }
+        var archivedCount = 0
+        var savedCount = 0
+        var skippedCount = 0
+        var failedCount = 0
+        // Deduplicate the batch up front: with parallel lanes two copies of the
+        // same bookmark could otherwise race past the seen-set together.
+        var queue: [LinkeeperBookmark] = []
+        queue.reserveCapacity(bookmarks.count)
+        for bookmark in bookmarks {
+            let identity = LinkeeperImport.identity(for: bookmark.url)
+            let alreadySaved = manifest.entries.contains {
+                $0.deletedAt == nil && $0.sourceURL.flatMap(URL.init(string:)).map { LinkeeperImport.identity(for: $0) } == identity
+            }
+            guard !seen.contains(identity), !alreadySaved else {
+                skippedCount += 1
+                continue
+            }
+            seen.insert(identity)
+            queue.append(bookmark)
+        }
+        var completedCount = 0
+        await VaultLocalImportScheduler.run(count: queue.count, shouldContinue: {
+            !Task.isCancelled && self.vaultSessionID == sessionID && self.isUnlocked
+        }) { index in
+            let bookmark = queue[index]
+            let identity = LinkeeperImport.identity(for: bookmark.url)
+            if let operationID {
+                self.entryTransferState.update(operationID,
+                    detail: "\(completedCount + 1) of \(queue.count) · \(savedCount) saved · \(skippedCount) duplicates skipped",
+                    progress: Double(completedCount) / Double(queue.count), currentItemName: bookmark.title,
+                    previewURL: bookmark.url)
+            }
+            progress("\(completedCount + 1) of \(queue.count) · \(bookmark.title)")
+            // Hold this host's single fetch lane across the item so waiting
+            // for the lane never eats into the fetch's own timeout budget.
+            await VaultNetworkFetchGate.shared.acquire(for: bookmark.url)
+            defer { Task { await VaultNetworkFetchGate.shared.release(for: bookmark.url) } }
+            var payload = ImportPayload(
+                data: Data(bookmark.url.absoluteString.utf8),
+                originalName: bookmark.title,
+                contentType: .url,
+                kind: .link,
+                capturedAt: bookmark.savedAt,
+                sourceURL: bookmark.url.absoluteString,
+                sourceApplication: "Linkeeper",
+                displayTitle: bookmark.title
+            )
+            var archived = false
+            if archivePages {
+                if self.socialArchiveProvider(for: bookmark.url) != nil {
+                    // Social posts have to come in as archives here. Saved as a
+                    // bare bookmark they are later resolved as loose media, so
+                    // a reel arrives as a video file instead of a post. One
+                    // unreachable post must not stall the rest of the queue,
+                    // so a slow fetch gives up and the link stays a bookmark.
+                    if let post = await self.withLinkImportTimeout(seconds: 25, {
+                        await self.resolveSharedMedia(from: bookmark.url)
+                    }) {
+                        payload = post
+                        payload.capturedAt = post.capturedAt ?? bookmark.savedAt
+                        payload.sourceApplication = "Linkeeper"
+                        archived = true
+                    }
+                } else if let page = await self.withLinkImportTimeout(seconds: 25, {
+                    await WebPageArchiveService.archive(url: bookmark.url)
+                }) {
+                    payload = page.payload
+                    payload.capturedAt = bookmark.savedAt
+                    payload.displayTitle = bookmark.title
+                    payload.sourceApplication = "Linkeeper"
+                    archived = true
+                }
+            }
+            guard !Task.isCancelled, self.vaultSessionID == sessionID, self.isUnlocked else { return }
+            if self.manifest.entries.contains(where: {
+                $0.deletedAt == nil && $0.sourceURL.flatMap(URL.init(string:)).map { LinkeeperImport.identity(for: $0) } == identity
+            }) {
+                skippedCount += 1
+                return
+            }
+            let bookmarkDestination = bookmark.category.flatMap { categoryFolders[$0] } ?? destination.id
+            let restorationFolders = bookmarkDestination == destination.id
+                ? [destination]
+                : [destination] + (self.manifest.folders ?? []).filter { $0.id == bookmarkDestination }
+            if await self.importPayloads([payload], destinationFolderID: bookmarkDestination, restorationFolders: restorationFolders) {
+                savedCount += 1
+                if archived { archivedCount += 1 }
+            } else {
+                failedCount += 1
+            }
+            completedCount += 1
+        }
+        let stopped = Task.isCancelled || vaultSessionID != sessionID || !isUnlocked
+        let summary = "\(stopped ? "Stopped. " : "")Saved \(savedCount) to Import: \(archivedCount) archived, \(savedCount - archivedCount) bookmarks. \(skippedCount) already saved; \(failedCount) failed."
+        if let operationID {
+            if stopped {
+                entryTransferState.update(operationID, detail: summary)
+                entryTransferState.finishCancellation(operationID)
+            } else if failedCount > 0 {
+                entryTransferState.fail(operationID, error: VaultOperationError.importFailed(count: failedCount))
+            } else {
+                entryTransferState.complete(operationID, label: "Linkeeper import finished", detail: summary)
+            }
+        }
+        return summary
     }
 
     func saveLink(_ rawValue: String) async {
@@ -3665,6 +6392,18 @@ final class VaultViewModel: ObservableObject {
         if URL(string: value)?.scheme == nil { value = "https://" + value }
         guard let url = URL(string: value), let scheme = url.scheme, ["http", "https"].contains(scheme.lowercased()) else {
             errorMessage = "Enter a valid web address."
+            return
+        }
+        if socialArchiveProvider(for: url) != nil {
+            await importSocialLink(url, sourceApplication: "Context")
+            return
+        }
+        if BunkrMediaService.isBunkrURL(url) {
+            await importBunkrAlbumLink(url, sourceApplication: "Context")
+            return
+        }
+        if PixeldrainMediaService.isPixeldrainListURL(url) {
+            await importPixeldrainListLink(url, sourceApplication: "Context")
             return
         }
         let payload = ImportPayload(
@@ -3677,6 +6416,213 @@ final class VaultViewModel: ObservableObject {
             sourceApplication: "Context"
         )
         await importPayloads([payload])
+    }
+
+    /// A Bunkr album is archived as a real folder, not a bare link entry: the
+    /// folder shows up as a pill, renames, and re-icons exactly like every
+    /// other folder, and every downloaded item lands inside it. The link entry
+    /// lives inside the folder and still opens the album browser.
+    func importBunkrAlbumLink(_ url: URL, sourceApplication: String? = nil) async {
+        await importAlbumLink(
+            url,
+            fallbackName: "Bunkr",
+            progressLabel: "Adding Bunkr album",
+            savedDetail: "Album saved as a folder",
+            sourceApplication: sourceApplication
+        )
+    }
+
+    func importPixeldrainListLink(_ url: URL, sourceApplication: String? = nil) async {
+        await importAlbumLink(
+            url,
+            fallbackName: "Pixeldrain",
+            progressLabel: "Adding Pixeldrain list",
+            savedDetail: "List saved as a folder",
+            sourceApplication: sourceApplication
+        )
+    }
+
+    private func importAlbumLink(
+        _ url: URL,
+        fallbackName: String,
+        progressLabel: String,
+        savedDetail: String,
+        sourceApplication: String?
+    ) async {
+        let descriptor = Self.linkPathDescriptor(for: url) ?? url.absoluteString
+        let operationID = entryTransferState.log(
+            progressLabel,
+            detail: descriptor,
+            currentItemName: descriptor,
+            previewURL: url,
+            systemImage: "archivebox.fill"
+        )
+        let albumTitle = await BunkrDownloaderService.fetchLinkMetadata(for: url)?.title
+        guard !Task.isCancelled else { return }
+        let folderName = VaultStore.sanitizedFileName(albumTitle ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = folderName.isEmpty ? fallbackName : folderName
+        guard let folderID = createFolder(named: name, iconName: "archivebox.fill", parentID: selectedFolderID) else {
+            entryTransferState.fail(operationID, error: VaultOperationError.importFailed(count: 1))
+            return
+        }
+        let payload = ImportPayload(
+            data: Data(url.absoluteString.utf8),
+            originalName: name,
+            contentType: .url,
+            kind: .link,
+            capturedAt: Date(),
+            sourceURL: url.absoluteString,
+            sourceApplication: sourceApplication ?? "Context"
+        )
+        guard await importPayloads([payload], destinationFolderID: folderID) else {
+            entryTransferState.fail(operationID, error: VaultOperationError.importFailed(count: 1))
+            return
+        }
+        entryTransferState.complete(operationID, label: "Added \(name)", detail: savedDetail)
+        statusMessage = "Added \(name) as a folder."
+    }
+
+    func importSocialLink(_ url: URL, sourceApplication: String? = nil) async {
+        entryTransferState.clearSuppression(key: Self.socialLinkSweepOperationKey)
+        guard let provider = socialArchiveProvider(for: url) else {
+            await saveLink(url.absoluteString)
+            return
+        }
+        let archiveLabel = Self.linkPathDescriptor(for: url) ?? url.absoluteString
+        let operationID = entryTransferState.log(
+            "Archiving \(provider) post",
+            detail: archiveLabel,
+            currentItemName: archiveLabel,
+            previewURL: url,
+            systemImage: "archivebox.fill"
+        )
+        guard let payload = await resolveGatedSharedMedia(from: url) else {
+            entryTransferState.fail(operationID, error: VaultOperationError.linkUnreachable(provider))
+            return
+        }
+        var archived = payload
+        archived.capturedAt = archived.capturedAt ?? Date()
+        archived.sourceApplication = archived.sourceApplication ?? sourceApplication
+        let destination = selectedFolderID
+        guard await importPayloads([archived], destinationFolderID: destination) else {
+            entryTransferState.fail(operationID, error: VaultOperationError.importFailed(count: 1))
+            return
+        }
+        entryTransferState.complete(operationID, label: "Archived: \(archiveLabel)", detail: "Saved as a \(provider) post")
+    }
+
+
+    /// Converts a saved link into a whole-page archive: fetches the article,
+    /// extracts readable text plus the hero image, and rewrites the entry in
+    /// place while preserving its folder, tags, and favorites.
+    func repairWebPageArchive(entry: VaultEntry, html: String, sourceURL: URL, preservedImage: Data?) async -> WebPageArchiveDocument? {
+        guard isUnlocked, let folderURL, let key else { return nil }
+        let sessionID = vaultSessionID
+        var retainedImage = preservedImage
+        if retainedImage == nil, entry.thumbnailBlobName != nil, let url = await thumbnailURL(for: entry) {
+            retainedImage = try? Data(contentsOf: url)
+        }
+        guard let archive = await WebPageArchiveService.archive(html: html, url: sourceURL, pageURL: sourceURL, preservedImage: retainedImage),
+              !Task.isCancelled, vaultSessionID == sessionID else { return nil }
+        await importGate.acquire(priority: .background)
+        defer { Task { await importGate.release() } }
+        guard !Task.isCancelled, vaultSessionID == sessionID,
+              let current = manifest.entries.first(where: { $0.id == entry.id && $0.deletedAt == nil }),
+              current.blobName == entry.blobName else { return nil }
+        let operationID = entryTransferState.log("Recovering archived page", detail: archive.document.title, previewURL: sourceURL, systemImage: "doc.richtext")
+        do {
+            var replacement: VaultEntry?
+            while replacement == nil {
+                try Task.checkCancellation()
+                guard vaultSessionID == sessionID else { throw CancellationError() }
+                let snapshot = manifest
+                guard let latest = snapshot.entries.first(where: { $0.id == entry.id && $0.deletedAt == nil }), latest.blobName == entry.blobName else { throw CancellationError() }
+                manifestGeneration += 1
+                let generation = manifestGeneration
+                let saved = try await manifestWriter.perform(generation: generation) {
+                    try VaultStore.replaceEntryWithPayload(latest, with: archive.payload, folderURL: folderURL, key: key, currentManifest: snapshot)
+                }
+                replacement = saved?.entries.first(where: { $0.id == entry.id })
+            }
+            guard vaultSessionID == sessionID, let replacement else { return nil }
+            var updated = manifest
+            guard let index = updated.entries.firstIndex(where: { $0.id == entry.id }) else { return nil }
+            updated.entries[index].originalName = replacement.originalName
+            updated.entries[index].contentTypeIdentifier = replacement.contentTypeIdentifier
+            updated.entries[index].plainByteCount = replacement.plainByteCount
+            updated.entries[index].encryptedByteCount = replacement.encryptedByteCount
+            updated.entries[index].blobName = replacement.blobName
+            updated.entries[index].kind = replacement.kind
+            updated.entries[index].contentHash = replacement.contentHash
+            updated.entries[index].thumbnailBlobName = replacement.thumbnailBlobName
+            updated.entries[index].linkTitle = replacement.linkTitle
+            updated.entries[index].linkSubtitle = replacement.linkSubtitle
+            updated.entries[index].ocrText = WebPageArchiveService.searchableText(for: archive.document)
+            updated.entries[index].ocrIndexedAt = Date()
+            updated.entries[index].ocrVersion = VaultOCRService.currentVersion
+            manifest = updated
+            previewCache.removeValue(forKey: entry.id)
+            thumbnailCache.removeValue(forKey: entry.id)
+            while vaultSessionID == sessionID {
+                manifestGeneration += 1
+                let generation = manifestGeneration
+                let saved = try await manifestWriter.save(manifest, generation: generation, folderURL: folderURL, key: key)
+                if generation == manifestGeneration, let saved {
+                    manifest = saved
+                    scheduleICloudUploadMonitoring()
+                    entryTransferState.complete(operationID, label: "Archived page recovered", detail: archive.document.title)
+                    return archive.document
+                }
+            }
+        } catch {
+            entryTransferState.fail(operationID, error: error)
+        }
+        return nil
+    }
+
+    func archiveFullPage(for entry: VaultEntry) async {
+        guard entry.kind == .link, !entry.isWebPageArchive else { return }
+        guard let sourceURL = await storedLinkURL(for: entry) else {
+            statusMessage = "That entry has no reachable URL."
+            return
+        }
+        if socialArchiveProvider(for: sourceURL) != nil {
+            _ = await archiveLinkOnDemand(entry)
+            return
+        }
+        guard let folderURL, let key else { return }
+        statusMessage = "Archiving full page…"
+        await VaultNetworkFetchGate.shared.acquire(for: sourceURL)
+        let archived = await WebPageArchiveService.archive(url: sourceURL)
+        Task { await VaultNetworkFetchGate.shared.release(for: sourceURL) }
+        guard let archived else {
+            errorMessage = "Couldn't archive that page. It may be unreachable, or not an article."
+            return
+        }
+        let searchable = WebPageArchiveService.searchableText(for: archived.document)
+        do {
+            let snapshot = manifest
+            let updated = try await Task.detached(priority: .userInitiated) {
+                try VaultStore.replaceEntryWithPayload(
+                    entry,
+                    with: archived.payload,
+                    folderURL: folderURL,
+                    key: key,
+                    currentManifest: snapshot
+                )
+            }.value
+            manifest = updated
+            mutateManifestAndPersist(syncMessage: "Archived full page") { manifest in
+                guard let index = manifest.entries.firstIndex(where: { $0.id == entry.id }) else { return }
+                manifest.entries[index].ocrText = searchable
+                manifest.entries[index].ocrIndexedAt = Date()
+                manifest.entries[index].ocrVersion = VaultOCRService.currentVersion
+            }
+            statusMessage = "Archived: \(archived.document.title)"
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 
     func saveReadingState(entryID: UUID, page: Int? = nil, chapter: Int? = nil, pageCount: Int? = nil, highlights: [ReaderHighlight]? = nil) async {
@@ -3831,20 +6777,49 @@ final class VaultViewModel: ObservableObject {
         let extracted = await request.value
         comicPageRequestTasks[cacheKey] = nil
         await comicPageWorkGate.release()
-        if let extracted, let evicted = comicPageCache.insert(extracted, for: cacheKey), evicted != extracted {
-            try? FileManager.default.removeItem(at: evicted)
+        if let extracted {
+            let evicted = comicPageCache.insertEvicting(extracted, for: cacheKey).filter { $0 != extracted }
+            removeComicPageFiles(evicted)
         }
         return extracted
     }
 
+    func cachedComicPageURL(for entry: VaultEntry, pageIndex: Int) -> URL? {
+        guard let cached = comicPageCache.value(for: "\(entry.id.uuidString)-\(pageIndex)"),
+              FileManager.default.fileExists(atPath: cached.path) else { return nil }
+        return cached
+    }
+
+    func trimComicPages(for entry: VaultEntry, before page: Int) {
+        guard page > 0 else { return }
+        let prefix = "\(entry.id.uuidString)-"
+        let stale = comicPageCache.storage.filter { key, _ in
+            guard key.hasPrefix(prefix), let index = Int(key.dropFirst(prefix.count)) else { return false }
+            return index < page
+        }
+        guard !stale.isEmpty else { return }
+        for key in stale.keys { comicPageCache.removeValue(forKey: key) }
+        removeComicPageFiles(Array(stale.values))
+    }
+
+    private func removeComicPageFiles(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        Task.detached(priority: .background) {
+            for url in urls { try? FileManager.default.removeItem(at: url) }
+        }
+    }
+
     @discardableResult
-    func prefetchComicPages(for entry: VaultEntry, around page: Int, maxPixelSize: Int = 3_072) async -> Int {
+    func prefetchComicPages(
+        for entry: VaultEntry,
+        around page: Int,
+        maxPixelSize: Int = 3_072,
+        ahead: Int = 6,
+        behind: Int = 1
+    ) async -> Int {
         let total = entry.pageCount ?? 0
         var readyCount = 0
-        // Warm one bounded burst, then leave the CPU and storage idle until the
-        // reader crosses its refill threshold. Extraction remains sequential so
-        // background ZIP inflation never competes with the visible page.
-        let indexes = MangaReaderLogic.prefetchPageIndexes(around: page, pageCount: total)
+        let indexes = MangaReaderLogic.prefetchPageIndexes(around: page, pageCount: total, ahead: ahead, behind: behind)
         for index in indexes {
             guard !Task.isCancelled else { return readyCount }
             guard let url = await comicPageURL(for: entry, pageIndex: index, priority: .background) else { continue }
@@ -3857,6 +6832,18 @@ final class VaultViewModel: ObservableObject {
             }
         }
         return readyCount
+    }
+
+    func prefetchComicPageFiles(for entry: VaultEntry, around page: Int, ahead: Int = 40) async {
+        let indexes = MangaReaderLogic.extractedPrefetchPageIndexes(
+            around: page,
+            pageCount: entry.pageCount ?? 0,
+            ahead: ahead
+        )
+        for index in indexes {
+            guard !Task.isCancelled else { return }
+            _ = await comicPageURL(for: entry, pageIndex: index, priority: .background)
+        }
     }
 
     func refreshComicMetadata(for entry: VaultEntry, archiveURL: URL) async -> VaultEntry {
@@ -3905,93 +6892,152 @@ final class VaultViewModel: ObservableObject {
         } catch { errorMessage = error.localizedDescription }
     }
 
-    func delete(_ entry: VaultEntry) async {
-        guard let folderURL, let key else { return }
-        let currentManifest = manifest
-        manifestGeneration += 1
-        let generation = manifestGeneration
-        isBusy = true
-        defer { isBusy = false }
-        do {
-            guard let deleted = try await manifestWriter.perform(generation: generation, {
-                try VaultStore.deleteEntries(
-                    ids: [entry.id],
-                    folderURL: folderURL,
-                    key: key,
-                    currentManifest: currentManifest
-                )
-            }) else { return }
-            manifest = deleted
-            syncStatus = localSaveStatus("Deleted item")
-            statusMessage = "Deleted \(entry.originalName)."
-            scheduleICloudUploadMonitoring()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-    }
-
-    func moveToTrash(ids: Set<UUID>) {
-        guard !ids.isEmpty, let folderURL, let key else { return }
-        let currentManifest = manifest
-        manifestGeneration += 1
-        let generation = manifestGeneration
+    /// The single move-to-trash verb. Every removal outside the Trash view
+    /// goes through this — files, folders, and duplicate-review entries
+    /// alike. Trash holds all of them until they are restored or
+    /// permanently deleted from Trash.
+    func moveToTrash(entryIDs: Set<UUID> = [], folderIDs: Set<UUID> = []) {
+        guard !entryIDs.isEmpty || !folderIDs.isEmpty, let folderURL, let key else { return }
+        let targetFolderIDs = rawFolderDescendantIDs(of: folderIDs).intersection(
+            Set((manifest.folders ?? []).filter { $0.deletedAt == nil }.map(\.id))
+        )
+        // A trashed folder carries its live entries into Trash with it.
+        let targetEntryIDs = entryIDs.union(manifest.entries.lazy.filter {
+            $0.deletedAt == nil && $0.folderID.map(targetFolderIDs.contains) == true
+        }.map(\.id))
+        let rootFolderNames = (manifest.folders ?? []).filter { folderIDs.contains($0.id) }.map(\.name)
         Task {
             isBusy = true
             defer { isBusy = false }
             do {
-                guard let moved = try await manifestWriter.perform(generation: generation, {
-                    try VaultStore.moveToLocalTrash(ids: ids, folderURL: folderURL, key: key, currentManifest: currentManifest)
-                }) else { return }
-                manifest = moved
-                syncStatus = localSaveStatus("Moved to local Trash")
-                statusMessage = "Moved \(ids.count) item\(ids.count == 1 ? "" : "s") to Trash."
-                registerUndo(.trash(ids))
-                scheduleICloudUploadMonitoring()
+                while true {
+                    let snapshot = manifest
+                    manifestGeneration += 1
+                    let generation = manifestGeneration
+                    guard var moved = try await manifestWriter.perform(generation: generation, {
+                        var value = snapshot
+                        if !targetEntryIDs.isEmpty {
+                            value = try VaultStore.moveToTrash(
+                                ids: targetEntryIDs,
+                                folderURL: folderURL,
+                                key: key,
+                                currentManifest: value
+                            )
+                        }
+                        if !targetFolderIDs.isEmpty {
+                            // Entries keep their folderID so the folder can
+                            // still show its own contents when browsed from Trash.
+                            let deletedAt = Date()
+                            for index in (value.folders ?? []).indices where targetFolderIDs.contains(value.folders![index].id) {
+                                value.folders![index].deletedAt = deletedAt
+                            }
+                            value.updatedAt = Date()
+                            value = try VaultStore.saveManifest(value, folderURL: folderURL, key: key)
+                        }
+                        return value
+                    }) else { continue }
+                    manifest = moved
+                    unlockedFolderIDs.subtract(targetFolderIDs)
+                    if selectedFolderID.map(targetFolderIDs.contains) == true { selectedFolderID = nil }
+                    let total = targetEntryIDs.count + targetFolderIDs.count
+                    if entryIDs.isEmpty, targetFolderIDs.count == 1, let name = rootFolderNames.first {
+                        statusMessage = "Moved \(name) to Trash."
+                        syncStatus = localSaveStatus("Folder moved to Trash")
+                    } else {
+                        statusMessage = "Moved \(total) item\(total == 1 ? "" : "s") to Trash."
+                        syncStatus = localSaveStatus("Moved to local Trash")
+                    }
+                    if !targetEntryIDs.isEmpty { registerUndo(.trash(targetEntryIDs)) }
+                    scheduleICloudUploadMonitoring()
+                    break
+                }
             } catch {
                 errorMessage = error.localizedDescription
             }
         }
     }
 
-    func restoreFromTrash(ids: Set<UUID>) {
-        guard !ids.isEmpty, let folderURL, let key else { return }
-        let currentManifest = manifest
-        manifestGeneration += 1
-        let generation = manifestGeneration
+    /// The single trash-restore verb: undoes trashing for files, folders,
+    /// or a mixed Trash-view selection. Folder IDs expand to their subtree,
+    /// and only currently-trashed entries are touched.
+    func restoreFromTrash(entryIDs: Set<UUID> = [], folderIDs: Set<UUID> = []) {
+        let targetFolderIDs = rawFolderDescendantIDs(of: folderIDs)
+        let trashedEntryIDs = Set(manifest.entries.lazy.filter { $0.deletedAt != nil }.map { $0.id })
+        let targetEntryIDs = entryIDs.intersection(trashedEntryIDs).union(manifest.entries.lazy.filter {
+            $0.deletedAt != nil && $0.folderID.map(targetFolderIDs.contains) == true
+        }.map { $0.id })
+        guard !targetEntryIDs.isEmpty || !targetFolderIDs.isEmpty, let folderURL, let key else { return }
+        let total = entryIDs.count + folderIDs.count
         Task {
             isBusy = true
             defer { isBusy = false }
             do {
-                guard let restored = try await manifestWriter.perform(generation: generation, {
-                    try VaultStore.restoreFromLocalTrash(ids: ids, folderURL: folderURL, key: key, currentManifest: currentManifest)
-                }) else { return }
-                manifest = restored
-                syncStatus = localSaveStatus("Restored encrypted items")
-                scheduleICloudUploadMonitoring()
+                while true {
+                    let snapshot = manifest
+                    manifestGeneration += 1
+                    let generation = manifestGeneration
+                    guard let restored = try await manifestWriter.perform(generation: generation, {
+                        try VaultStore.restoreFromTrash(
+                            ids: targetEntryIDs,
+                            folderIDs: targetFolderIDs,
+                            folderURL: folderURL,
+                            key: key,
+                            currentManifest: snapshot
+                        )
+                    }) else { continue }
+                    manifest = restored
+                    syncStatus = localSaveStatus("Restored encrypted items")
+                    statusMessage = "Restored \(total) item\(total == 1 ? "" : "s")."
+                    scheduleICloudUploadMonitoring()
+                    break
+                }
             } catch {
                 errorMessage = error.localizedDescription
             }
         }
     }
 
-    func permanentlyDelete(ids: Set<UUID>) async {
-        guard !ids.isEmpty, let folderURL, let key else { return }
-        let currentManifest = manifest
-        manifestGeneration += 1
-        let generation = manifestGeneration
+    /// The single permanent-delete verb. Only the Trash view and the trash
+    /// retention purge may call it: entries must already be trashed and
+    /// folders must already be trashed subtrees, so nothing outside Trash
+    /// can destroy data outright.
+    func permanentlyDelete(entryIDs: Set<UUID> = [], folderIDs: Set<UUID> = []) async {
+        let targetFolderIDs = rawFolderDescendantIDs(of: folderIDs)
+        let trashedEntryIDs = Set(manifest.entries.lazy.filter { $0.deletedAt != nil }.map { $0.id })
+        let targetEntryIDs = entryIDs.intersection(trashedEntryIDs).union(manifest.entries.lazy.filter {
+            $0.deletedAt != nil && $0.folderID.map(targetFolderIDs.contains) == true
+        }.map { $0.id })
+        guard !targetEntryIDs.isEmpty || !targetFolderIDs.isEmpty, let folderURL, let key else { return }
+        let total = entryIDs.count + folderIDs.count
         isBusy = true
         defer { isBusy = false }
         do {
-            guard let deleted = try await manifestWriter.perform(generation: generation, {
-                try VaultStore.deleteEntries(
-                    ids: ids,
-                    folderURL: folderURL,
-                    key: key,
-                    currentManifest: currentManifest
-                )
-            }) else { return }
-            manifest = deleted
-            statusMessage = "Permanently deleted \(ids.count) item\(ids.count == 1 ? "" : "s")."
+            while true {
+                let snapshot = manifest
+                manifestGeneration += 1
+                let generation = manifestGeneration
+                guard var deleted = try await manifestWriter.perform(generation: generation, {
+                    var value = snapshot
+                    if !targetEntryIDs.isEmpty {
+                        value = try VaultStore.permanentlyDelete(
+                            ids: targetEntryIDs,
+                            folderURL: folderURL,
+                            key: key,
+                            currentManifest: value
+                        )
+                    }
+                    if !targetFolderIDs.isEmpty {
+                        value.folders?.removeAll { targetFolderIDs.contains($0.id) }
+                        value.deletedFolderIDs = Array(Set(value.deletedFolderIDs ?? []).union(targetFolderIDs))
+                        value.updatedAt = Date()
+                        value = try VaultStore.saveManifest(value, folderURL: folderURL, key: key)
+                    }
+                    return value
+                }) else { continue }
+                manifest = deleted
+                statusMessage = "Permanently deleted \(total) item\(total == 1 ? "" : "s")."
+                break
+            }
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -4061,9 +7107,10 @@ final class VaultViewModel: ObservableObject {
         } catch { errorMessage = error.localizedDescription }
     }
 
-    func createFolder(named rawName: String, iconName: String = "folder.fill", isPrivate: Bool = false, pin: String? = nil, isHidden: Bool = false, parentID: UUID? = nil, automaticNaming: Bool = false) {
+    @discardableResult
+    func createFolder(named rawName: String, iconName: String = "folder.fill", isPrivate: Bool = false, pin: String? = nil, isHidden: Bool = false, parentID: UUID? = nil, automaticNaming: Bool = false) -> UUID? {
         let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { return }
+        guard !name.isEmpty else { return nil }
         let id = UUID()
         let pinHash = pin.map { folderPINHash($0, folderID: id) }
         mutateManifestAndPersist(syncMessage: localSaveStatus("Folder saved")) { updated in
@@ -4071,11 +7118,15 @@ final class VaultViewModel: ObservableObject {
             folders.append(VaultFolder(id: id, name: name, createdAt: Date(), iconName: iconName, isPrivate: isPrivate, pinHash: pinHash, isHidden: isHidden, parentID: parentID, automaticNamingEnabled: automaticNaming))
             updated.folders = folders
         }
+        return id
     }
 
     func openFolder(_ folder: VaultFolder) { selectedFolderID = folder.id }
     func goHome() { selectedFolderID = nil }
-    func markFolderUnlocked(_ folder: VaultFolder) { unlockedFolderIDs.insert(folder.id) }
+    func markFolderUnlocked(_ folder: VaultFolder) {
+        guard folder.privateFolder || folder.requiresPIN, !unlockedFolderIDs.contains(folder.id) else { return }
+        unlockedFolderIDs.insert(folder.id)
+    }
 
     /// Selects the Input inbox if it exists. Used by the Shortcuts intent.
     func openInputFolder() {
@@ -4100,100 +7151,24 @@ final class VaultViewModel: ObservableObject {
             folder.requiresPIN && !unlockedFolderIDs.contains(folder.id)
         }
     }
-    func closeFolder() {
-        selectedFolderID = selectedFolderID.flatMap { selected in
-            currentFolders.first(where: { $0.id == selected })?.parentID
-        }
-    }
-
     func setFavorite(_ favorite: Bool, for entry: VaultEntry, registersUndo: Bool = true) {
-        let previous = entry.favorite
-        Task { [weak self] in
-            guard let self else { return }
-            await self.persistFavoriteChange(
-                favorite,
-                entryID: entry.id,
-                previous: previous,
-                registersUndo: registersUndo
-            )
+        guard let current = manifest.entries.first(where: { $0.id == entry.id }) else { return }
+        mutateManifestAndPersist { updated in
+            guard let index = updated.entries.firstIndex(where: { $0.id == entry.id }) else { return }
+            updated.entries[index].isFavorite = favorite
         }
+        statusMessage = favorite ? "Added to Favorites." : "Removed from Favorites."
+        if registersUndo { registerUndo(.favoriteEntry(entry.id, current.favorite)) }
     }
 
     func setFavorite(_ favorite: Bool, for folder: VaultFolder, registersUndo: Bool = true) {
-        let previous = folder.favorite
-        Task { [weak self] in
-            guard let self else { return }
-            await self.persistFavoriteChange(
-                favorite,
-                folderID: folder.id,
-                previous: previous,
-                registersUndo: registersUndo
-            )
+        guard let current = manifest.folders?.first(where: { $0.id == folder.id }) else { return }
+        mutateManifestAndPersist { updated in
+            guard let index = updated.folders?.firstIndex(where: { $0.id == folder.id }) else { return }
+            updated.folders?[index].isFavorite = favorite
         }
-    }
-
-    private func persistFavoriteChange(
-        _ favorite: Bool,
-        entryID: UUID,
-        previous: Bool,
-        registersUndo: Bool
-    ) async {
-        guard let folderURL, let key,
-              let index = manifest.entries.firstIndex(where: { $0.id == entryID }) else { return }
-        deferredManifestSaveTask?.cancel()
-        deferredManifestSaveTask = nil
-        var updated = manifest
-        updated.entries[index].isFavorite = favorite
-        updated.updatedAt = Date()
-        manifestGeneration += 1
-        let generation = manifestGeneration
-        do {
-            guard let saved = try await manifestWriter.save(
-                updated,
-                generation: generation,
-                folderURL: folderURL,
-                key: key
-            ), generation == manifestGeneration else { return }
-            manifest = saved
-            statusMessage = favorite ? "Added to Favorites." : "Removed from Favorites."
-            if registersUndo { registerUndo(.favoriteEntry(entryID, previous)) }
-            scheduleICloudUploadMonitoring()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-    }
-
-    private func persistFavoriteChange(
-        _ favorite: Bool,
-        folderID: UUID,
-        previous: Bool,
-        registersUndo: Bool
-    ) async {
-        guard let folderURL, let key,
-              var folders = manifest.folders,
-              let index = folders.firstIndex(where: { $0.id == folderID }) else { return }
-        deferredManifestSaveTask?.cancel()
-        deferredManifestSaveTask = nil
-        folders[index].isFavorite = favorite
-        var updated = manifest
-        updated.folders = folders
-        updated.updatedAt = Date()
-        manifestGeneration += 1
-        let generation = manifestGeneration
-        do {
-            guard let saved = try await manifestWriter.save(
-                updated,
-                generation: generation,
-                folderURL: folderURL,
-                key: key
-            ), generation == manifestGeneration else { return }
-            manifest = saved
-            statusMessage = favorite ? "Added manga to Favorites." : "Removed manga from Favorites."
-            if registersUndo { registerUndo(.favoriteFolder(folderID, previous)) }
-            scheduleICloudUploadMonitoring()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
+        statusMessage = favorite ? "Added manga to Favorites." : "Removed manga from Favorites."
+        if registersUndo { registerUndo(.favoriteFolder(folder.id, current.favorite)) }
     }
 
     func downloadFolder(_ folder: VaultFolder) async {
@@ -4211,62 +7186,335 @@ final class VaultViewModel: ObservableObject {
         }
     }
 
+    var compressiblePhotoEntries: [VaultEntry] {
+        manifest.entries.filter {
+            $0.deletedAt == nil
+                && (!entryIsInHiddenFolder($0) || $0.folderID == selectedFolderID)
+                && $0.plainByteCount >= LargeMediaCompressionService.photoReviewThreshold
+                && ($0.kind == .photo || $0.contentType.conforms(to: .image))
+        }
+    }
+
+    var compressibleMediaEntries: [VaultEntry] {
+        compressibleVideoEntries + compressiblePhotoEntries
+    }
+
     func recompressVideos(ids: Set<UUID>, choice: MediaCompressionChoice) async {
-        guard choice != .original, !ids.isEmpty, let folderURL, let key else { return }
-        isBusy = true
-        defer { isBusy = false }
-        let targets = manifest.entries.filter { ids.contains($0.id) }
-        var workingManifest = manifest
-        var compressedIDs = Set<UUID>()
-        var bytesSaved: Int64 = 0
-        var alreadyEfficient = 0
-        for (offset, entry) in targets.enumerated() {
-            transferProgress = Double(offset) / Double(max(1, targets.count))
-            syncStatus = "Compressing \(offset + 1) of \(targets.count)"
-            guard let source = await previewURL(for: entry),
-                  let candidate = LargeMediaCompressionService.compressionCandidate(for: source) else {
-                entryTransferState.log("Skip \(offset + 1)/\(targets.count): \(entry.originalName)", detail: "Not a compressible video")
-                continue
-            }
-            entryTransferState.log("Compressing \(offset + 1)/\(targets.count): \(entry.originalName)", detail: "\(choice.title) — \(ByteCountFormatter.string(fromByteCount: candidate.byteCount, countStyle: .file))")
-            do {
-                let result = try await LargeMediaCompressionService.compressedURL(for: candidate, choice: choice)
-                guard result.usesCompressedFile else {
-                    alreadyEfficient += 1
-                    entryTransferState.complete("Kept \(entry.originalName)", detail: "Already efficient")
-                    continue
-                }
-                let manifestForReplacement = workingManifest
-                workingManifest = try await Task.detached(priority: .userInitiated) {
-                    try VaultStore.replaceEntryFile(
-                        entry,
-                        with: result.url,
-                        folderURL: folderURL,
-                        key: key,
-                        currentManifest: manifestForReplacement
-                    )
-                }.value
-                try? FileManager.default.removeItem(at: result.url.deletingLastPathComponent())
-                if let cached = previewCache.removeValue(forKey: entry.id) { try? FileManager.default.removeItem(at: cached) }
-                if let cached = thumbnailCache.removeValue(forKey: entry.id) { try? FileManager.default.removeItem(at: cached) }
-                compressedIDs.insert(entry.id)
-                bytesSaved += result.bytesSaved
-                entryTransferState.complete("Compressed \(entry.originalName)", detail: "Saved \(ByteCountFormatter.string(fromByteCount: result.bytesSaved, countStyle: .file))")
-            } catch {
-                entryTransferState.fail("Compress \(entry.originalName)", error: error)
-                errorMessage = "Couldn’t compress \(entry.originalName): \(error.localizedDescription)"
+        await recompressMedia(ids: ids, choice: choice)
+    }
+
+    func recompressMedia(ids: Set<UUID>, choice: MediaCompressionChoice) async {
+        guard choice != .original, !ids.isEmpty else { return }
+        let eligibleIDs = Set(compressibleMediaEntries.map(\.id))
+        mutateManifestAndPersist { manifest in
+            for index in manifest.entries.indices where ids.contains(manifest.entries[index].id) && eligibleIDs.contains(manifest.entries[index].id) {
+                guard manifest.entries[index].deletedAt == nil, !manifest.entries[index].ephemeralDuplicate else { continue }
+                manifest.entries[index].pendingCompressionChoice = choice
+                manifest.entries[index].compressionRetryCount = nil
             }
         }
-        manifest = workingManifest
-        transferProgress = nil
-        if !compressedIDs.isEmpty {
-            entryTransferState.syncingEntryIDs.formUnion(compressedIDs)
-            scheduleEntryUploadMonitoring(compressedIDs)
-            syncStatus = localSaveStatus("Compressed replacements saved")
-            statusMessage = "Compressed \(compressedIDs.count) video\(compressedIDs.count == 1 ? "" : "s") • Saved \(ByteCountFormatter.string(fromByteCount: bytesSaved, countStyle: .file))."
-        } else if alreadyEfficient > 0 {
-            syncStatus = localSaveStatus()
-            statusMessage = "These videos are already as small as the selected setting can make them."
+        resumeDeferredCompression()
+        statusMessage = "Media compression queued. You can keep browsing."
+    }
+
+    func beginMediaImportBatch() {
+        mediaImportBatchCount += 1
+        deferredCompressionTask?.cancel()
+    }
+
+    func endMediaImportBatch() {
+        mediaImportBatchCount = max(0, mediaImportBatchCount - 1)
+        resumeDeferredCompression()
+        if mediaImportBatchCount == 0 {
+            startBackgroundCloudOffload()
+        }
+    }
+
+    func resumeDeferredCompression() {
+        guard deferredCompressionTask == nil, mediaImportBatchCount == 0,
+              isUnlocked, !requiresSessionAuthentication, !isHiddenFolderSelected,
+              UIApplication.shared.applicationState == .active,
+              manifest.entries.contains(where: { $0.pendingCompressionChoice != nil && $0.deletedAt == nil && !$0.ephemeralDuplicate }) else { return }
+        deferredCompressionTask = Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            await self.drainDeferredCompression()
+            let wasCancelled = Task.isCancelled
+            self.deferredCompressionTask = nil
+            self.endDeferredCompressionBackgroundTask()
+            if wasCancelled { self.resumeDeferredCompression() }
+        }
+    }
+
+    private func beginDeferredCompressionBackgroundTaskIfNeeded() {
+        guard deferredCompressionTask != nil,
+              deferredCompressionBackgroundTask == .invalid else { return }
+        deferredCompressionBackgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Finish media compression") { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                self.deferredCompressionTask?.cancel()
+                self.endDeferredCompressionBackgroundTask()
+            }
+        }
+    }
+
+    private func endDeferredCompressionBackgroundTask() {
+        guard deferredCompressionBackgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(deferredCompressionBackgroundTask)
+        deferredCompressionBackgroundTask = .invalid
+    }
+
+    private func drainDeferredCompression() async {
+        var attempted = Set<UUID>()
+        while !Task.isCancelled, mediaImportBatchCount == 0, isUnlocked, !requiresSessionAuthentication,
+              !isHiddenFolderSelected,
+              UIApplication.shared.applicationState == .active,
+              let folderURL, let key,
+              let entry = manifest.entries.first(where: {
+                  $0.pendingCompressionChoice != nil && $0.deletedAt == nil && !$0.ephemeralDuplicate && !attempted.contains($0.id)
+              }), let choice = entry.pendingCompressionChoice {
+            attempted.insert(entry.id)
+            if (entry.compressionRetryCount ?? 0) >= Self.maxDeferredCompressionAttempts {
+                mutateManifestAndPersist { manifest in
+                    guard let index = manifest.entries.firstIndex(where: { $0.id == entry.id }) else { return }
+                    manifest.entries[index].pendingCompressionChoice = nil
+                    manifest.entries[index].compressionRetryCount = nil
+                }
+                entryTransferState.fail(
+                    "Could not compress \(entry.originalName)",
+                    error: CompressionBlockedError(
+                        originalName: entry.originalName,
+                        choice: choice
+                    )
+                )
+                continue
+            }
+            let remainingUnattempted = manifest.entries.filter {
+                $0.pendingCompressionChoice != nil && $0.deletedAt == nil && !$0.ephemeralDuplicate && !attempted.contains($0.id)
+            }.count
+            let batchTotal = attempted.count + remainingUnattempted
+            let currentItemIndex = attempted.count
+
+            let operationID = entryTransferState.log(
+                "Compressing \(entry.originalName)",
+                detail: "\(choice.title) • \(compressionKindLabel(for: entry)) \(currentItemIndex) of \(batchTotal)",
+                progress: 0,
+                currentItemName: entry.originalName,
+                systemImage: compressionSystemImage(for: entry),
+                batchTotal: batchTotal,
+                cancellation: { [weak self] in self?.cancelDeferredCompression(entryID: entry.id) }
+            )
+            let itemTask = Task(priority: .utility) { [weak self] in
+                guard let self else { return }
+                await self.performDeferredCompression(
+                    entry: entry,
+                    choice: choice,
+                    folderURL: folderURL,
+                    key: key,
+                    operationID: operationID
+                )
+            }
+            deferredCompressionItemTasks[entry.id] = itemTask
+            await withTaskCancellationHandler {
+                await itemTask.value
+            } onCancel: {
+                itemTask.cancel()
+            }
+            deferredCompressionItemTasks[entry.id] = nil
+        }
+    }
+
+    private func compressionKindLabel(for entry: VaultEntry) -> String {
+        entry.kind == .photo || entry.contentType.conforms(to: .image) ? "Photo" : "Video"
+    }
+
+    private func compressionSystemImage(for entry: VaultEntry) -> String {
+        entry.kind == .photo || entry.contentType.conforms(to: .image) ? "photo.fill" : "video.fill"
+    }
+
+    /// Cancels one queued compression and reverts it: the entry keeps its
+    /// original file and leaves the compression queue instead of being retried
+    /// on the next drain pass.
+    private func cancelDeferredCompression(entryID: UUID) {
+        deferredCompressionItemTasks[entryID]?.cancel()
+        mutateManifestAndPersist { manifest in
+            guard let index = manifest.entries.firstIndex(where: { $0.id == entryID }) else { return }
+            manifest.entries[index].pendingCompressionChoice = nil
+            manifest.entries[index].compressionRetryCount = nil
+        }
+    }
+
+    func cancelAllDeferredCompression() {
+        deferredCompressionTask?.cancel()
+        deferredCompressionTask = nil
+        endDeferredCompressionBackgroundTask()
+        for (_, task) in deferredCompressionItemTasks { task.cancel() }
+        deferredCompressionItemTasks.removeAll()
+        mutateManifestAndPersist { manifest in
+            for index in manifest.entries.indices {
+                guard manifest.entries[index].pendingCompressionChoice != nil else { continue }
+                manifest.entries[index].pendingCompressionChoice = nil
+                manifest.entries[index].compressionRetryCount = nil
+            }
+        }
+    }
+
+    private func pauseAutomaticWorkForHiddenBrowsing() {
+        deferredCompressionTask?.cancel()
+        deferredCompressionItemTasks.values.forEach { $0.cancel() }
+        thumbnailBackfillTasks.values.forEach { $0.cancel() }
+        linkMetadataTasks.values.forEach { $0.cancel() }
+        autoDownloadTasks.values.forEach { $0.cancel() }
+        guard activeFolderHydrationTasks.isEmpty, let cloudRoot = cloudFolderURL else { return }
+        let explicitEntryIDs = Set(activeEntryHydrationTasks.keys)
+        let entries = manifest.entries.filter {
+            entryIsInHiddenFolder($0) && !explicitEntryIDs.contains($0.id)
+        }
+        Task.detached(priority: .utility) {
+            VaultSyncService.cancelCloudDownloads(for: entries, cloudRoot: cloudRoot)
+        }
+    }
+
+    private func performDeferredCompression(
+        entry: VaultEntry,
+        choice: MediaCompressionChoice,
+        folderURL: URL,
+        key: SymmetricKey,
+        operationID: UUID
+    ) async {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ContextCompressionInput", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        do {
+            let isAvailable = await Task.detached(priority: .utility) {
+                VaultStore.isEntryAvailableLocally(entry, folderURL: folderURL)
+            }.value
+            try Task.checkCancellation()
+            guard isAvailable else {
+                recordFailedCompressionAttempt(entry, choice: choice)
+                entryTransferState.complete(operationID, label: "Compression deferred", detail: "Waiting for a local copy of \(entry.originalName)")
+                return
+            }
+            let source = try await Task.detached(priority: .utility) {
+                try VaultStore.decryptedPreviewURL(for: entry, folderURL: folderURL, key: key, workingDirectory: directory)
+            }.value
+            entryTransferState.update(operationID, previewURL: source)
+            try Task.checkCancellation()
+            let result = try await LargeMediaCompressionService.compressedURL(
+                for: LargeMediaCandidate(url: source, byteCount: entry.plainByteCount),
+                choice: choice,
+                onProgress: operationProgressHandler(for: operationID)
+            )
+            defer { LargeMediaCompressionService.cleanup(result) }
+            try Task.checkCancellation()
+            var prepared = entry
+            if result.usesCompressedFile {
+                let snapshot = VaultManifest(version: manifest.version, updatedAt: Date(), entries: [entry], folders: [])
+                let staged = try await Task.detached(priority: .utility) {
+                    try VaultStore.replaceEntryFile(entry, with: result.url, folderURL: folderURL, key: key, currentManifest: snapshot, persistManifest: false)
+                }.value
+                guard let replacement = staged.entries.first else { return }
+                prepared = replacement
+            }
+            let didCommit = try await commitDeferredCompression(prepared, original: entry, folderURL: folderURL, key: key)
+            if didCommit {
+                clearFailedCompressionAttempt(entry)
+                let retainedDetail = switch result.retentionReason {
+                case .missingAudio:
+                    "Original retained because the encoded copy lost its audio track"
+                case .outputNotSmaller:
+                    "Original retained because the encoded copy was not smaller"
+                case .requestedOriginal, .none:
+                    "Original retained"
+                }
+                entryTransferState.complete(operationID, label: result.usesCompressedFile ? "Compressed \(entry.originalName)" : "Kept \(entry.originalName)", detail: result.usesCompressedFile ? "Saved \(ByteCountFormatter.string(fromByteCount: result.bytesSaved, countStyle: .file))" : retainedDetail)
+            } else {
+                recordFailedCompressionAttempt(entry, choice: choice)
+                entryTransferState.complete(operationID, label: "Compression deferred", detail: "Original retained")
+            }
+        } catch {
+            if Task.isCancelled {
+                entryTransferState.complete(operationID, label: "Compression paused", detail: "Original retained; resumes when Context is open")
+                return
+            }
+            recordFailedCompressionAttempt(entry, choice: choice)
+            entryTransferState.fail(operationID, error: error)
+        }
+    }
+
+    private static let maxDeferredCompressionAttempts = 3
+
+    /// Persist a consecutive-failure tally so an entry that cannot be
+    /// materialized or re-encoded stops being re-tried on every launch.
+    private func recordFailedCompressionAttempt(
+        _ entry: VaultEntry,
+        choice: MediaCompressionChoice
+    ) {
+        mutateManifestAndPersist { manifest in
+            guard let index = manifest.entries.firstIndex(where: {
+                $0.id == entry.id && $0.pendingCompressionChoice != nil
+            }) else { return }
+            manifest.entries[index].compressionRetryCount = (manifest.entries[index].compressionRetryCount ?? 0) + 1
+        }
+    }
+
+    private func clearFailedCompressionAttempt(_ entry: VaultEntry) {
+        mutateManifestAndPersist { manifest in
+            guard let index = manifest.entries.firstIndex(where: { $0.id == entry.id }) else { return }
+            manifest.entries[index].compressionRetryCount = nil
+        }
+    }
+
+    private struct CompressionBlockedError: LocalizedError {
+        let originalName: String
+        let choice: MediaCompressionChoice
+
+        var errorDescription: String? {
+            "\(originalName) could not be compressed to \(choice.title). The original is kept; try again after the file is fully downloaded."
+        }
+    }
+
+    private func commitDeferredCompression(_ prepared: VaultEntry, original: VaultEntry, folderURL: URL, key: SymmetricKey) async throws -> Bool {
+        await importGate.acquire()
+        defer { Task { await importGate.release() } }
+        guard !Task.isCancelled, self.folderURL == folderURL, isUnlocked,
+              let index = manifest.entries.firstIndex(where: { $0.id == original.id }),
+              manifest.entries[index].deletedAt == nil,
+              manifest.entries[index].blobName == original.blobName,
+              manifest.entries[index].pendingCompressionChoice == original.pendingCompressionChoice else {
+            if prepared.blobName != original.blobName {
+                VaultStore.discardUnreferencedReplacement(prepared, folderURL: folderURL, manifest: manifest)
+            }
+            return false
+        }
+        deferredManifestSaveTask?.cancel()
+        manifest.entries[index] = VaultStore.applyingCompressedFile(prepared, to: manifest.entries[index])
+        do {
+            while self.folderURL == folderURL, isUnlocked {
+                manifest.updatedAt = Date()
+                manifestGeneration += 1
+                let generation = manifestGeneration
+                let snapshot = manifest
+                let saved = try await manifestWriter.save(snapshot, generation: generation, folderURL: folderURL, key: key)
+                guard self.folderURL == folderURL, isUnlocked else { return false }
+                guard generation == manifestGeneration, let saved else { continue }
+                manifest = saved
+                if prepared.blobName != original.blobName {
+                    VaultStore.discardUnreferencedReplacement(original, folderURL: folderURL, manifest: saved)
+                    if let cached = previewCache.removeValue(forKey: original.id) { try? FileManager.default.removeItem(at: cached) }
+                    if let cached = thumbnailCache.removeValue(forKey: original.id) { try? FileManager.default.removeItem(at: cached) }
+                    scheduleEntryUploadMonitoring([original.id])
+                }
+                return true
+            }
+            return false
+        } catch {
+            if self.folderURL == folderURL, isUnlocked,
+               let currentIndex = manifest.entries.firstIndex(where: { $0.id == original.id && $0.blobName == prepared.blobName }) {
+                manifest.entries[currentIndex] = VaultStore.applyingCompressedFile(original, to: manifest.entries[currentIndex])
+                manifest.entries[currentIndex].pendingCompressionChoice = original.pendingCompressionChoice
+            }
+            throw error
         }
     }
     func goUpFolder() {
@@ -4297,10 +7545,6 @@ final class VaultViewModel: ObservableObject {
 
     func folderCanAppearInAggregate(_ folder: VaultFolder) -> Bool {
         aggregateVisibleFolderIDs.contains(folder.id)
-    }
-
-    func entryIsConcealedFromAll(_ entry: VaultEntry) -> Bool {
-        entry.folderID.map(concealedHierarchyFolderIDs.contains) == true
     }
 
     private func migrateMangaLibraryIfNeeded() {
@@ -4553,50 +7797,24 @@ final class VaultViewModel: ObservableObject {
         }
     }
 
-    func deleteFolder(_ folder: VaultFolder) {
-        guard let folderURL, let key else { return }
-        let folderIDs = folderDescendantIDs(of: folder)
-        let entryIDs = Set(manifest.entries.lazy.filter {
-            $0.deletedAt == nil && $0.folderID.map(folderIDs.contains) == true
-        }.map(\.id))
-        let currentManifest = manifest
-        manifestGeneration += 1
-        let generation = manifestGeneration
-        Task {
-            isBusy = true
-            defer { isBusy = false }
-            do {
-                guard var updated = try await manifestWriter.perform(generation: generation, {
-                    var value = currentManifest
-                    if !entryIDs.isEmpty {
-                        value = try VaultStore.moveToLocalTrash(
-                            ids: entryIDs,
-                            folderURL: folderURL,
-                            key: key,
-                            currentManifest: value
-                        )
-                    }
-                    for index in value.entries.indices where entryIDs.contains(value.entries[index].id) {
-                        value.entries[index].folderID = nil
-                    }
-                    value.folders?.removeAll { folderIDs.contains($0.id) }
-                    value.deletedFolderIDs = Array(Set(value.deletedFolderIDs ?? []).union(folderIDs))
-                    value.updatedAt = Date()
-                    return try VaultStore.saveManifest(value, folderURL: folderURL, key: key)
-                }) else { return }
-                updated.updatedAt = Date()
-                manifest = updated
-                unlockedFolderIDs.subtract(folderIDs)
-                if selectedFolderID.map(folderIDs.contains) == true { selectedFolderID = nil }
-                statusMessage = entryIDs.isEmpty
-                    ? "Deleted \(folder.name)."
-                    : "Moved \(entryIDs.count) item\(entryIDs.count == 1 ? "" : "s") to Trash and deleted \(folder.name)."
-                syncStatus = localSaveStatus("Folder removed")
-                scheduleICloudUploadMonitoring()
-            } catch {
-                errorMessage = error.localizedDescription
+    /// Descendant IDs computed over the raw manifest rather than the live
+    /// display index, which excludes trashed folders. Trash operations need
+    /// to walk an already-trashed subtree, so they can't use
+    /// `folderDescendantIDs(of:)`.
+    private func rawFolderDescendantIDs(of rootIDs: Set<UUID>) -> Set<UUID> {
+        var childIDsByParent: [UUID: [UUID]] = [:]
+        for folder in manifest.folders ?? [] {
+            guard let parentID = folder.parentID else { continue }
+            childIDsByParent[parentID, default: []].append(folder.id)
+        }
+        var result = rootIDs
+        var frontier = Array(rootIDs)
+        while let parentID = frontier.popLast() {
+            for childID in childIDsByParent[parentID, default: []] where result.insert(childID).inserted {
+                frontier.append(childID)
             }
         }
+        return result
     }
 
     private func folderPINHash(_ pin: String, folderID: UUID) -> String {
@@ -4689,26 +7907,53 @@ final class VaultViewModel: ObservableObject {
         let previousDestinations: [UUID: UUID?] = Dictionary(uniqueKeysWithValues: currentManifest.entries
             .filter { ids.contains($0.id) }
             .map { ($0.id, $0.folderID) })
-        manifestGeneration += 1
-        let generation = manifestGeneration
+        if !currentManifest.entries.contains(where: { ids.contains($0.id) && $0.ephemeralDuplicate }) {
+            mutateManifestAndPersist(syncMessage: localSaveStatus("Moved \(ids.count) items")) { updated in
+                for index in updated.entries.indices where ids.contains(updated.entries[index].id) {
+                    updated.entries[index].folderID = folderID
+                }
+            }
+            statusMessage = "Moved \(ids.count) item\(ids.count == 1 ? "" : "s")."
+            registerUndo(.move(previousDestinations))
+            return
+        }
+        let sessionID = vaultSessionID
         Task {
-            isBusy = true
-            defer { isBusy = false }
             do {
-                guard let moved = try await manifestWriter.perform(generation: generation, {
-                    try VaultStore.promoteEphemeralDuplicates(
-                        ids: ids,
-                        destinationFolderID: folderID,
-                        folderURL: folderURL,
-                        key: key,
-                        currentManifest: currentManifest
-                    )
-                }) else { return }
-                manifest = moved
-                syncStatus = localSaveStatus("Moved \(ids.count) item\(ids.count == 1 ? "" : "s")")
-                statusMessage = "Moved \(ids.count) item\(ids.count == 1 ? "" : "s")."
-                registerUndo(.move(previousDestinations))
-                scheduleICloudUploadMonitoring()
+                while vaultSessionID == sessionID {
+                    let snapshot = manifest
+                    manifestGeneration += 1
+                    let generation = manifestGeneration
+                    guard let moved = try await manifestWriter.perform(generation: generation, {
+                        try VaultStore.promoteEphemeralDuplicates(
+                            ids: ids,
+                            destinationFolderID: folderID,
+                            folderURL: folderURL,
+                            key: key,
+                            currentManifest: snapshot
+                        )
+                    }) else { continue }
+                    guard vaultSessionID == sessionID else { return }
+                    if generation == manifestGeneration {
+                        manifest = moved
+                    } else {
+                        let movedByID = Dictionary(uniqueKeysWithValues: moved.entries.filter { ids.contains($0.id) }.map { ($0.id, $0) })
+                        mutateManifestAndPersist { updated in
+                            for index in updated.entries.indices {
+                                guard let entry = movedByID[updated.entries[index].id] else { continue }
+                                if updated.entries[index].folderID == snapshot.entries.first(where: { $0.id == entry.id })?.folderID {
+                                    updated.entries[index].folderID = entry.folderID
+                                }
+                                updated.entries[index].isEphemeralDuplicate = entry.isEphemeralDuplicate
+                            }
+                        }
+                    }
+                    syncStatus = localSaveStatus("Moved \(ids.count) item\(ids.count == 1 ? "" : "s")")
+                    statusMessage = "Moved \(ids.count) item\(ids.count == 1 ? "" : "s")."
+                    registerUndo(.move(previousDestinations))
+                    scheduleICloudUploadMonitoring()
+                    return
+                }
             } catch {
                 errorMessage = error.localizedDescription
             }
@@ -4717,6 +7962,17 @@ final class VaultViewModel: ObservableObject {
 
     private func restoreMoveDestinations(_ destinations: [UUID: UUID?]) {
         guard let folderURL, let key else { return }
+        if !manifest.entries.contains(where: { destinations.keys.contains($0.id) && $0.ephemeralDuplicate }) {
+            mutateManifestAndPersist { updated in
+                for index in updated.entries.indices {
+                    if let destination = destinations[updated.entries[index].id] {
+                        updated.entries[index].folderID = destination
+                    }
+                }
+            }
+            statusMessage = "Move undone."
+            return
+        }
         let rootIDs = Set(destinations.compactMap { $0.value == nil ? $0.key : nil })
         let folderGroups = Dictionary(grouping: destinations.compactMap { item -> (UUID, UUID)? in
             item.value.map { (item.key, $0) }
@@ -4775,6 +8031,110 @@ final class VaultViewModel: ObservableObject {
         }
     }
 
+    private func performPreparedImport(
+        baseline: VaultManifest,
+        folderURL: URL,
+        key: SymmetricKey,
+        deferSave: Bool = false,
+        operation: @Sendable () throws -> VaultManifest
+    ) async throws -> VaultManifest {
+        try await prepareAndCommitImport(baseline: baseline, folderURL: folderURL, key: key, deferSave: deferSave, operation: operation).manifest
+    }
+
+    private func prepareAndCommitImport(
+        baseline: VaultManifest,
+        folderURL: URL,
+        key: SymmetricKey,
+        deferSave: Bool = false,
+        operation: @Sendable () throws -> VaultManifest
+    ) async throws -> VaultImportCommitResult {
+        let sessionID = vaultSessionID
+#if DEBUG
+        try await testBeforeImportPreparation?()
+#endif
+        let prepared = try await VaultStore.prepareImport(operation)
+        let saved = try await commitPreparedImport(prepared, baseline: baseline, folderURL: folderURL, key: key, sessionID: sessionID, deferSave: deferSave)
+        let newIDs = Set(prepared.entries.map(\.id)).subtracting(baseline.entries.map(\.id))
+        return VaultImportCommitResult(manifest: saved, entryIDs: newIDs.intersection(saved.entries.map(\.id)))
+    }
+
+    private func commitPreparedImport(
+        _ prepared: VaultManifest,
+        baseline: VaultManifest,
+        folderURL: URL,
+        key: SymmetricKey,
+        sessionID: UUID,
+        deferSave: Bool = false
+    ) async throws -> VaultManifest {
+        await preparedImportCommitGate.acquire()
+        defer { Task { await preparedImportCommitGate.release() } }
+        var prepared = prepared
+        let baselineIDs = Set(baseline.entries.map(\.id))
+        let imported = prepared.entries.filter { !baselineIDs.contains($0.id) }
+        var persisted = false
+        do {
+            try Task.checkCancellation()
+            guard self.folderURL == folderURL, vaultSessionID == sessionID else { throw CancellationError() }
+            let snapshot = manifest
+            let preparedSnapshot = prepared
+            prepared = try await VaultStore.prepareImport {
+                try VaultStore.reconcilePreparedImport(preparedSnapshot, baseline: baseline, current: snapshot, folderURL: folderURL)
+            }
+            try Task.checkCancellation()
+            while self.folderURL == folderURL && vaultSessionID == sessionID {
+                let updated = VaultStore.mergingPreparedImport(prepared, baseline: baseline, into: manifest)
+                manifestGeneration += 1
+                let generation = manifestGeneration
+                if deferSave {
+                    // Batched intake: fold into the in-memory manifest and let
+                    // the debounced writer persist, so a backlog of N shared
+                    // items costs one index rewrite instead of N.
+                    manifest = updated
+                    scheduleDeferredManifestPersistence()
+                    return updated
+                }
+                let saved = try await manifestWriter.save(updated, generation: generation, folderURL: folderURL, key: key)
+                persisted = persisted || saved != nil
+                guard vaultSessionID == sessionID else { throw CancellationError() }
+                if generation == manifestGeneration, let saved {
+                    manifest = saved
+                    return saved
+                }
+            }
+            throw CancellationError()
+        } catch {
+            if !persisted {
+                VaultStore.discardUncommittedEntries(imported, folderURL: folderURL)
+            } else if vaultSessionID == sessionID {
+                manifest = VaultStore.mergingPreparedImport(prepared, baseline: baseline, into: manifest)
+                scheduleDeferredManifestPersistence()
+            }
+            throw error
+        }
+    }
+
+#if DEBUG
+    var testBeforeImportPreparation: (@Sendable () async throws -> Void)?
+
+    init(
+        testFolderURL: URL,
+        key: SymmetricKey,
+        manifest: VaultManifest,
+        testCloudFolderURL: URL? = nil,
+        importResources: (@Sendable () async -> VaultLocalImportResources)? = nil
+    ) {
+        if let importResources { localImportLimiter = VaultLocalImportLimiter(resources: importResources) }
+        self.folderURL = testFolderURL
+        self.cloudFolderURL = testCloudFolderURL
+        self.key = key
+        self.manifest = manifest
+        self.hasVault = true
+        self.isUnlocked = true
+        self.isRestoringVault = false
+        self.isWaitingForAutomaticUnlock = false
+    }
+#endif
+
     private func mutateManifestAndPersist(
         syncMessage: String? = nil,
         _ mutation: (inout VaultManifest) throws -> Void
@@ -4792,6 +8152,7 @@ final class VaultViewModel: ObservableObject {
             manifest = updated
             manifestGeneration += 1
             let generation = manifestGeneration
+            let sessionID = vaultSessionID
             if let syncMessage { syncStatus = syncMessage }
 
             Task { [weak self] in
@@ -4803,6 +8164,7 @@ final class VaultViewModel: ObservableObject {
                         folderURL: folderURL,
                         key: key
                     )
+                    guard self.vaultSessionID == sessionID else { return }
                     if generation == self.manifestGeneration, let saved { self.manifest = saved }
                     self.scheduleICloudUploadMonitoring()
                 } catch {
@@ -4818,6 +8180,7 @@ final class VaultViewModel: ObservableObject {
         guard let folderURL, let key else { return }
         manifestGeneration += 1
         let generation = manifestGeneration
+        let sessionID = vaultSessionID
         let snapshot = manifest
         if let syncMessage { syncStatus = syncMessage }
         Task { [weak self] in
@@ -4829,6 +8192,7 @@ final class VaultViewModel: ObservableObject {
                     folderURL: folderURL,
                     key: key
                 )
+                guard self.vaultSessionID == sessionID else { return }
                 if generation == self.manifestGeneration, let saved { self.manifest = saved }
                 self.scheduleICloudUploadMonitoring()
             } catch {
@@ -4852,20 +8216,6 @@ final class VaultViewModel: ObservableObject {
         deferredManifestSaveTask?.cancel()
         deferredManifestSaveTask = nil
         persistCurrentManifestInBackground()
-    }
-
-    private func runBusy(_ operation: () throws -> Void) async {
-        isBusy = true
-        defer {
-            isBusy = false
-        }
-
-        do {
-            errorMessage = nil
-            try operation()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
     }
 
     private func runBusyReturning<T>(_ operation: () throws -> T) async -> T? {
@@ -4904,12 +8254,15 @@ final class VaultViewModel: ObservableObject {
             folders: manifest.folders ?? [],
             unlockedFolderIDs: unlockedFolderIDs
         )
+        if aggregateVisibleFolderIDs != visibility.aggregateVisibleFolderIDs { visibilityRevision &+= 1 }
         hiddenHierarchyFolderIDs = visibility.hiddenFolderIDs
         concealedHierarchyFolderIDs = visibility.concealedFolderIDs
         aggregateVisibleFolderIDs = visibility.aggregateVisibleFolderIDs
     }
 
     private func clearSearchIndex() {
+        searchReuseKeysByID.removeAll(keepingCapacity: false)
+        searchIndexedFolders.removeAll(keepingCapacity: false)
         searchDocumentsByID.removeAll(keepingCapacity: false)
         tagCounts.removeAll(keepingCapacity: false)
         isSearchIndexReady = false
@@ -4918,7 +8271,9 @@ final class VaultViewModel: ObservableObject {
     private func scheduleRebuildLibraryIndex() {
         libraryIndexGeneration &+= 1
         let generation = libraryIndexGeneration
-        isSearchIndexReady = false
+        let previousReuseKeys = searchReuseKeysByID
+        let previousFolders = searchIndexedFolders
+        let previousDocuments = searchDocumentsByID
         let manifestSnapshot = manifest
         let unlockedFolderSnapshot = unlockedFolderIDs
         libraryIndexTask?.cancel()
@@ -4943,7 +8298,10 @@ final class VaultViewModel: ObservableObject {
             guard !Task.isCancelled,
                   let searchIndex = VaultLibrarySearchIndexSnapshot.build(
                     manifest: manifestSnapshot,
-                    displayIndex: displayIndex
+                    displayIndex: displayIndex,
+                    previousReuseKeys: previousReuseKeys,
+                    previousFolders: previousFolders,
+                    previousDocuments: previousDocuments
                   ) else { return }
             await self?.applyLibrarySearchIndex(searchIndex, generation: generation)
         }
@@ -4996,8 +8354,10 @@ final class VaultViewModel: ObservableObject {
         guard generation == libraryIndexGeneration else { return }
         searchDocumentsByID = snapshot.searchDocumentsByID
         tagCounts = snapshot.visibleTagCounts
+        searchReuseKeysByID = snapshot.reuseKeysByID
+        searchIndexedFolders = manifest.folders ?? []
         isSearchIndexReady = true
-        libraryRevision &+= 1
+        searchRevision &+= 1
         libraryIndexTask = nil
     }
 
@@ -5092,6 +8452,7 @@ final class VaultViewModel: ObservableObject {
     }
 
     private func clearPreviewCache() {
+        Task { await VaultImageLoader.clearCaches() }
         ocrIndexTask?.cancel()
         ocrIndexTask = nil
         ocrEntryTasks.values.forEach { $0.cancel() }
@@ -5104,6 +8465,7 @@ final class VaultViewModel: ObservableObject {
         thumbnailBackfillCancellationTasks.removeAll()
         previewRequestTasks.values.forEach { $0.cancel() }
         previewRequestTasks.removeAll()
+        previewRequestConsumers.removeAll()
         let urls = previewCache.values + thumbnailCache.values + comicPageCache.values
         previewCache.removeAll()
         thumbnailCache.removeAll()
@@ -5182,16 +8544,26 @@ final class VaultViewModel: ObservableObject {
 
     private func performCloudSync(generation: Int) async {
         guard let localRoot = folderURL, let cloudRoot = cloudFolderURL else { return }
+        // Pruning the mirror requires knowing what the vault still retains, and
+        // that is only readable while unlocked. A locked pass still uploads.
+        let retainedBlobNames = isUnlocked ? VaultSyncService.mirrorBlobNames(for: manifest.entries) : nil
         let operationID = entryTransferState.log(
             "Syncing encrypted vault",
             detail: "Local import is already complete; copying to iCloud in background",
+            progress: 0,
             systemImage: "icloud.and.arrow.up.fill",
             cancellation: { [weak self] in self?.cloudSyncTask?.cancel() }
         )
         syncStatus = "Syncing encrypted vault to iCloud…"
+        let onProgress = operationProgressHandler(for: operationID)
         do {
             let result = try await Task.detached(priority: .utility) {
-                try VaultSyncService.synchronize(localRoot: localRoot, cloudRoot: cloudRoot)
+                try VaultSyncService.synchronize(
+                    localRoot: localRoot,
+                    cloudRoot: cloudRoot,
+                    retainedBlobNames: retainedBlobNames,
+                    onProgress: onProgress
+                )
             }.value
             try Task.checkCancellation()
             guard generation == cloudSyncGeneration else {
@@ -5202,16 +8574,14 @@ final class VaultViewModel: ObservableObject {
                 )
                 return
             }
-            if result.copiedFileCount > 0 {
+            if result.copiedFileCount > 0 || result.removedFileCount > 0 {
                 syncStatus = "Local vault saved • iCloud sync in progress"
             }
             await monitorICloudUpload(in: cloudRoot, generation: generation)
             entryTransferState.complete(
                 operationID,
                 label: "Cloud sync pass complete",
-                detail: result.copiedFileCount == 0
-                    ? "The encrypted mirror was already current"
-                    : "\(result.copiedFileCount) encrypted file\(result.copiedFileCount == 1 ? "" : "s") handed to iCloud"
+                detail: Self.cloudSyncDetail(for: result)
             )
         } catch is CancellationError {
             entryTransferState.complete(operationID, label: "Cloud sync deferred", detail: "The local vault remains available")
@@ -5243,6 +8613,17 @@ final class VaultViewModel: ObservableObject {
         }
     }
 
+    nonisolated private static func cloudSyncDetail(for result: VaultSyncService.SyncResult) -> String {
+        var parts: [String] = []
+        if result.copiedFileCount > 0 {
+            parts.append("\(result.copiedFileCount) encrypted file\(result.copiedFileCount == 1 ? "" : "s") handed to iCloud")
+        }
+        if result.removedFileCount > 0 {
+            parts.append("\(result.removedFileCount) removed from the mirror")
+        }
+        return parts.isEmpty ? "The encrypted mirror was already current" : parts.joined(separator: " • ")
+    }
+
     private func monitorICloudUpload(in cloudRoot: URL, generation: Int) async {
         guard storageKind == .iCloudContainer else {
             transferProgress = nil
@@ -5258,6 +8639,7 @@ final class VaultViewModel: ObservableObject {
             if state.pendingCount == 0 {
                 transferProgress = nil
                 syncStatus = "Synced to iCloud • Encrypted"
+                startBackgroundCloudOffload()
                 return
             }
             transferProgress = max(0.55, 0.55 + state.averageProgress * 0.45)
@@ -5309,11 +8691,29 @@ final class VaultViewModel: ObservableObject {
         return (pending, completedFraction)
     }
 
-    private func resolveSharedMedia(from url: URL) async -> ImportPayload? {
+    /// Fetches a post's media while holding the source host's single fetch
+    /// lane, so parallel import queues cannot fire colliding requests at the
+    /// same provider. The gate is acquired by callers, never by
+    /// `resolveSharedMedia` itself, so a lane can hold its host across a whole
+    /// item without self-deadlocking.
+    private func resolveGatedSharedMedia(
+        from url: URL,
+        requiresInstagramVideo: Bool = false
+    ) async -> ImportPayload? {
+        await VaultNetworkFetchGate.shared.acquire(for: url)
+        defer { Task { await VaultNetworkFetchGate.shared.release(for: url) } }
+        return await resolveSharedMedia(from: url, requiresInstagramVideo: requiresInstagramVideo)
+    }
+
+    private func resolveSharedMedia(
+        from url: URL,
+        requiresInstagramVideo: Bool = false
+    ) async -> ImportPayload? {
         // Bunkr album links are durable sources, not media attachments. Keep the
         // URL in Input so the user can browse and choose individual items later;
         // resolving the album here would eagerly pull media during share import.
         if BunkrMediaService.isBunkrURL(url) { return nil }
+        if PixeldrainMediaService.isPixeldrainListURL(url) { return nil }
 
         if TweetMetadataService.isTweetURL(url) {
             await xRequestLimiter.acquire()
@@ -5330,14 +8730,23 @@ final class VaultViewModel: ObservableObject {
                 return nil
             }
             guard let tweet = await TweetMetadataService.fetch(for: url) else { return nil }
-            return await SocialPostArchiveService.makeImportPayload(from: tweet, sourceURL: url)
+            if let payload = await SocialPostArchiveService.makeImportPayload(from: tweet, sourceURL: url) {
+                return payload
+            }
+            guard !Task.isCancelled,
+                  let fallback = await TweetMetadataService.fetchFallback(for: url),
+                  fallback != tweet else { return nil }
+            return await SocialPostArchiveService.makeImportPayload(from: fallback, sourceURL: url)
         }
 
         // Instagram's page HTML exposes the reel poster before the video. The generic
         // extractor below therefore imports a small JPEG instead of the complete post.
         // Archive the caption, author, and every carousel item together instead.
         if InstagramMediaService.isInstagramURL(url) {
-            guard let media = await InstagramMediaService.fetchMedia(for: url) else { return nil }
+            guard let media = await InstagramMediaService.fetchMedia(
+                for: url,
+                requiresVideo: requiresInstagramVideo
+            ) else { return nil }
             let canonicalURL = await InstagramMediaService.canonicalURL(for: url)
             let handle = media.author.caseInsensitiveCompare("Instagram") == .orderedSame
                 ? nil
@@ -5416,6 +8825,29 @@ final class VaultViewModel: ObservableObject {
             )
         }
 
+        if ThreadsMediaService.isThreadsURL(url) {
+            guard let media = await ThreadsMediaService.fetchPost(for: url) else { return nil }
+            let post = SocialPostMetadata(
+                platform: "Threads",
+                sourceURL: media.sourceURL,
+                postID: media.postID,
+                authorDisplayName: media.author,
+                authorHandle: media.handle,
+                authorProfileURL: media.handle.flatMap { URL(string: "https://www.threads.com/@\($0)") },
+                authorAvatarURL: media.authorAvatarURL,
+                text: media.text,
+                postedAt: media.postedAt,
+                media: media.media
+            )
+            return await SocialPostArchiveService.makeImportPayload(
+                from: post,
+                requestHeaders: [
+                    "Referer": "https://www.threads.com/",
+                    "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148"
+                ]
+            )
+        }
+
         var request = URLRequest(url: url)
         request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148", forHTTPHeaderField: "User-Agent")
         guard let (data, response) = try? await URLSession.shared.data(for: request),
@@ -5478,7 +8910,7 @@ final class VaultViewModel: ObservableObject {
 
     /// Downloads the resolved video URL for a link entry and converts it to a video entry.
     func downloadResolvedVideo(for entry: VaultEntry) async {
-        await mediaDownloadLimiter.acquire()
+        await mediaDownloadLimiter.acquire(priority: .userInitiated)
         defer { Task { await mediaDownloadLimiter.release() } }
         guard entry.kind == .link,
               let urlString = entry.linkResolvedVideoURL,
@@ -5488,14 +8920,57 @@ final class VaultViewModel: ObservableObject {
         isBusy = true
         defer { isBusy = false }
 
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.performResolvedVideoDownload(
+                entry: entry,
+                videoURL: videoURL,
+                folderURL: folderURL,
+                key: key
+            )
+        }
+        videoDownloadTasks[entry.id] = task
+        await task.value
+        videoDownloadTasks[entry.id] = nil
+    }
+
+    private func performResolvedVideoDownload(
+        entry: VaultEntry,
+        videoURL: URL,
+        folderURL: URL,
+        key: SymmetricKey
+    ) async {
+        let operationID = entryTransferState.log(
+            "Downloading video",
+            detail: entry.originalName,
+            progress: 0,
+            currentItemName: entry.originalName,
+            previewURL: videoURL,
+            systemImage: "arrow.down.circle",
+            cancellation: { [weak self] in self?.videoDownloadTasks[entry.id]?.cancel() }
+        )
+        let onProgress = operationProgressHandler(for: operationID)
+
         let downloaded: VaultDownloadedFile?
         if isInstagramLink(entry) {
-            downloaded = await downloadInstagramMedia(url: videoURL)
+            downloaded = await downloadInstagramMedia(url: videoURL, onProgress: onProgress)
+        } else if videoURL.host?.lowercased().contains("gofile") == true {
+            downloaded = await VaultMediaDownloadService.download(
+                from: videoURL,
+                headers: await GofileMediaService.downloadHeaders(),
+                maxAttempts: 3,
+                onProgress: onProgress
+            )
         } else {
-            downloaded = await downloadWithRetry(url: videoURL, maxAttempts: 3)
+            downloaded = await downloadWithRetry(url: videoURL, maxAttempts: 3, onProgress: onProgress)
         }
 
         guard let downloaded else {
+            if Task.isCancelled {
+                entryTransferState.finishCancellation(operationID)
+                return
+            }
+            entryTransferState.fail(operationID, error: VaultOperationError.downloadFailed(entry.originalName))
             errorMessage = "Couldn't download video. Try again."
             return
         }
@@ -5514,7 +8989,13 @@ final class VaultViewModel: ObservableObject {
             }.value
             thumbnailCache.removeValue(forKey: entry.id)
             previewCache.removeValue(forKey: entry.id)
+            entryTransferState.complete(
+                operationID,
+                label: "Downloaded video",
+                detail: ByteCountFormatter.string(fromByteCount: downloaded.byteCount, countStyle: .file)
+            )
         } catch {
+            entryTransferState.fail(operationID, error: error)
             errorMessage = "Download failed: \(error.localizedDescription)"
         }
     }
@@ -5530,8 +9011,16 @@ final class VaultViewModel: ObservableObject {
         return false
     }
 
-    func downloadWithRetry(url: URL, maxAttempts: Int = 3) async -> VaultDownloadedFile? {
-        await VaultMediaDownloadService.download(from: url, maxAttempts: maxAttempts)
+    func downloadWithRetry(
+        url: URL,
+        maxAttempts: Int = 3,
+        onProgress: (@Sendable (Double) -> Void)? = nil
+    ) async -> VaultDownloadedFile? {
+        await VaultMediaDownloadService.download(
+            from: url,
+            maxAttempts: maxAttempts,
+            onProgress: onProgress
+        )
     }
 
     /// Reads the saved link URL for a Bunkr link entry without downloading anything.
@@ -5540,16 +9029,73 @@ final class VaultViewModel: ObservableObject {
               let fileURL = await previewURL(for: entry),
               let value = try? String(contentsOf: fileURL, encoding: .utf8),
               let url = URL(string: value.trimmingCharacters(in: .whitespacesAndNewlines)),
-              BunkrMediaService.isBunkrURL(url) else { return nil }
+              BunkrMediaService.isBunkrURL(url) || PixeldrainMediaService.isPixeldrainListURL(url) else { return nil }
         return url
     }
 
     /// Downloads a single Bunkr album item into the folder that contains the link.
     /// The link entry itself is never replaced or removed.
     func downloadBunkrAlbumItem(_ item: BunkrAlbumItem, for entry: VaultEntry) async -> Bool {
+        await downloadBunkrAlbumItem(item, for: entry, into: entry.folderID)
+    }
+
+    /// Downloads a single Bunkr album item into a chosen folder. A `nil`
+    /// destination saves it at Storage home. Videos queue the given
+    /// compression choice during this same import, mirroring the Photos
+    /// pipeline, so an archived album is compressed as it is added.
+    func downloadBunkrAlbumItem(
+        _ item: BunkrAlbumItem,
+        for entry: VaultEntry,
+        into destinationFolderID: UUID?,
+        compressionChoice: MediaCompressionChoice? = .storageDefault
+    ) async -> Bool {
         guard entry.kind == .link,
               let sourceURL = await bunkrSourceURL(for: entry) else { return false }
-        await mediaDownloadLimiter.acquire()
+        let task = Task { [weak self] in
+            guard let self else { return false }
+            return await self.performBunkrAlbumItemDownload(
+                item: item,
+                sourceURL: sourceURL,
+                destinationFolderID: destinationFolderID,
+                compressionChoice: compressionChoice
+            )
+        }
+        bunkrDownloadTasks[item.id] = task
+        let success = await task.value
+        bunkrDownloadTasks[item.id] = nil
+        return success
+    }
+
+    func downloadBunkrAlbumItems(
+        _ items: [BunkrAlbumItem],
+        for entry: VaultEntry,
+        into destinationFolderID: UUID?,
+        progress: @escaping @MainActor (Int) -> Void
+    ) async -> Int {
+        guard !items.isEmpty else { return 0 }
+        let reporter = VaultProgressReporter()
+        var completed = 0
+        var succeeded = 0
+        await VaultLocalImportScheduler.run(count: items.count) { index in
+            guard !Task.isCancelled else { return }
+            if await self.downloadBunkrAlbumItem(items[index], for: entry, into: destinationFolderID) {
+                succeeded += 1
+            }
+            completed += 1
+            if completed == items.count || reporter.shouldReport() {
+                progress(completed)
+            }
+        }
+        return succeeded
+    }
+
+    private func performBunkrAlbumItemDownload(
+        item: BunkrAlbumItem,
+        sourceURL: URL,
+        destinationFolderID: UUID?,
+        compressionChoice: MediaCompressionChoice?
+    ) async -> Bool {
+        await mediaDownloadLimiter.acquire(priority: .userInitiated)
         defer { Task { await mediaDownloadLimiter.release() } }
         guard let resolved = await BunkrDownloaderService.resolveDownloadInfo(for: item, sourceURL: sourceURL) else {
             errorMessage = "Couldn’t resolve \(item.name)."
@@ -5563,7 +9109,7 @@ final class VaultViewModel: ObservableObject {
         }
         if manifest.entries.contains(where: {
             $0.deletedAt == nil
-                && $0.folderID == entry.folderID
+                && $0.folderID == destinationFolderID
                 && $0.originalName.caseInsensitiveCompare(filename) == .orderedSame
         }) {
             statusMessage = "Already saved \(filename)."
@@ -5572,14 +9118,23 @@ final class VaultViewModel: ObservableObject {
 
         let operationID = entryTransferState.log(
             "Downloading \(filename)",
-            detail: "Bunkr • " + (resolved.url.host ?? "media")
+            detail: "Bunkr • " + (resolved.url.host ?? "media"),
+            progress: 0,
+            systemImage: "arrow.down.circle",
+            cancellation: { [weak self] in self?.bunkrDownloadTasks[item.id]?.cancel() }
         )
+        let onProgress = operationProgressHandler(for: operationID)
         guard let downloaded = await VaultMediaDownloadService.download(
             from: resolved.url,
             headers: BunkrDownloaderService.downloadHeaders(sourceURL: sourceURL),
-            maxAttempts: 3
+            maxAttempts: 3,
+            onProgress: onProgress
         ) else {
-            let error = URLError(.cannotDecodeContentData)
+            if Task.isCancelled {
+                entryTransferState.finishCancellation(operationID)
+                return false
+            }
+            let error = VaultOperationError.downloadFailed(filename)
             entryTransferState.fail(operationID, error: error)
             errorMessage = "Couldn’t download \(filename)."
             return false
@@ -5590,8 +9145,9 @@ final class VaultViewModel: ObservableObject {
             guard try await importDownloadedBunkrFile(
                 downloadedURL: downloaded.url,
                 originalName: filename,
-                destinationFolderID: entry.folderID,
-                capturedSourceURL: item.pageURL.absoluteString
+                destinationFolderID: destinationFolderID,
+                capturedSourceURL: item.pageURL.absoluteString,
+                compressionChoice: compressionChoice
             ) else {
                 entryTransferState.complete(operationID, label: "Skipped \(filename)", detail: "Storage changed before the item was saved")
                 return false
@@ -5601,7 +9157,7 @@ final class VaultViewModel: ObservableObject {
                 label: "Downloaded \(filename)",
                 detail: ByteCountFormatter.string(fromByteCount: downloaded.byteCount, countStyle: .file)
             )
-            statusMessage = "Saved \(filename) next to the Bunkr link."
+            statusMessage = "Saved \(filename)."
             return true
         } catch {
             entryTransferState.fail(operationID, error: error)
@@ -5614,28 +9170,27 @@ final class VaultViewModel: ObservableObject {
         downloadedURL: URL,
         originalName: String,
         destinationFolderID: UUID?,
-        capturedSourceURL: String
+        capturedSourceURL: String,
+        compressionChoice: MediaCompressionChoice?
     ) async throws -> Bool {
         guard let folderURL, let key else { throw VaultError.missingKey }
-        await importGate.acquire()
+        await importGate.acquire(priority: .background)
         defer { Task { await importGate.release() } }
 
         let currentManifest = manifest
-        manifestGeneration += 1
-        let generation = manifestGeneration
-        let saved = try await manifestWriter.perform(generation: generation) {
+        let saved = try await performPreparedImport(baseline: currentManifest, folderURL: folderURL, key: key) {
             try VaultStore.importFile(
                 at: downloadedURL,
                 folderURL: folderURL,
                 key: key,
                 currentManifest: currentManifest,
                 destinationFolderID: destinationFolderID,
-                persistManifest: true,
+                persistManifest: false,
                 originalName: originalName,
-                capturedSourceURL: capturedSourceURL
+                capturedSourceURL: capturedSourceURL,
+                compressionChoice: compressionChoice
             )
         }
-        guard generation == manifestGeneration, let saved else { return false }
         manifest = saved
         scheduleICloudUploadMonitoring()
         return true
@@ -5643,11 +9198,18 @@ final class VaultViewModel: ObservableObject {
 
     /// Downloads Instagram media with Referer header (required for CDN access).
     /// Uses WKWebView's cookie store for URLs that need authentication.
-    private func downloadInstagramMedia(url: URL) async -> VaultDownloadedFile? {
-        await VaultMediaDownloadService.download(from: url, headers: [
-            "Referer": "https://www.instagram.com/",
-            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        ])
+    private func downloadInstagramMedia(
+        url: URL,
+        onProgress: (@Sendable (Double) -> Void)? = nil
+    ) async -> VaultDownloadedFile? {
+        await VaultMediaDownloadService.download(
+            from: url,
+            headers: [
+                "Referer": "https://www.instagram.com/",
+                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+            ],
+            onProgress: onProgress
+        )
     }
 
     private func mediaPayload(data: Data, response: URLResponse, sourceURL: URL) -> ImportPayload? {

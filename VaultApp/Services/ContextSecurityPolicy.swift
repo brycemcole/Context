@@ -2,10 +2,11 @@ import Foundation
 
 /// Controls when an unlocked session must be re-authenticated.
 ///
-/// Context historically kept a session unlocked indefinitely once opened. The
-/// duress PIN, hidden folders, and recovery codes all assume a session cannot
-/// simply be picked up by whoever holds the phone, so the runtime posture is
-/// brought in line with that threat model here.
+/// The lock screen never appears on a regular launch or foreground return
+/// unless an interval was explicitly chosen in Settings. Hidden content is
+/// guarded separately and always: opening a hidden folder asks for Face ID,
+/// and one that was open when the app backgrounded collapses after thirty
+/// seconds away.
 enum ContextAutoLockInterval: String, CaseIterable, Sendable, Identifiable {
     case immediately
     case oneMinute
@@ -47,11 +48,14 @@ enum ContextSecurityPolicy {
     static let idleLockDefaultsKey = "security.idleLockInterval"
     static let screenshotWarningDefaultsKey = "security.warnOnScreenshot"
     static let concealInSwitcherDefaultsKey = "security.concealInSwitcher"
+    static let faceIDOnLaunchDefaultsKey = "security.requireFaceIDOnLaunch"
 
-    /// Default posture: re-authenticate after five minutes away and never
-    /// interrupt an active foreground session such as a long reading run.
-    static let defaultAutoLock = ContextAutoLockInterval.fiveMinutes
+    static let defaultAutoLock = ContextAutoLockInterval.never
     static let defaultIdleLock = ContextAutoLockInterval.never
+
+    static func requiresFaceIDOnLaunch(defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: faceIDOnLaunchDefaultsKey) as? Bool ?? false
+    }
 
     static func interval(
         forKey key: String,
@@ -144,5 +148,112 @@ enum VaultTrashRetention: String, CaseIterable, Sendable, Identifiable {
                 }
                 .map(\.id)
         )
+    }
+}
+
+/// How long an encrypted body stays on this iPhone once a verified copy is
+/// already in the cloud mirror.
+///
+/// iCloud was written to as a backup, so nothing ever removed the local
+/// original: a vault that had fully uploaded still occupied its whole size on
+/// device. This window is what makes the mirror load-bearing. Anything not
+/// opened inside it is dropped locally and rehydrated the moment it is tapped,
+/// so the library can be larger than the phone.
+enum VaultCloudOffloadRetention: String, CaseIterable, Sendable, Identifiable {
+    case immediately
+    case sevenDays
+    case thirtyDays
+    case ninetyDays
+    case never
+
+    static let defaultsKey = "storage.cloudOffloadRetention"
+    static let `default` = VaultCloudOffloadRetention.immediately
+
+    var id: String { rawValue }
+
+    var days: Int? {
+        switch self {
+        case .immediately: 0
+        case .sevenDays: 7
+        case .thirtyDays: 30
+        case .ninetyDays: 90
+        case .never: nil
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .immediately: "Immediately"
+        case .sevenDays: "7 Days"
+        case .thirtyDays: "30 Days"
+        case .ninetyDays: "90 Days"
+        case .never: "Forever"
+        }
+    }
+
+    static func current(defaults: UserDefaults = .standard) -> VaultCloudOffloadRetention {
+        guard let raw = defaults.string(forKey: defaultsKey),
+              let value = VaultCloudOffloadRetention(rawValue: raw) else { return .default }
+        return value
+    }
+}
+
+/// Switch and thresholds for the local-storage reclaim layer. On by default,
+/// because a vault larger than the phone is the whole point of storing in
+/// iCloud; the pass only runs at all when iCloud is the chosen storage.
+enum VaultCloudOffload {
+    static let enabledDefaultsKey = "storage.cloudOffloadEnabled"
+
+    static func isEnabled(defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: enabledDefaultsKey) as? Bool ?? true
+    }
+
+    /// Bodies the user pinned by hand — an explicit download, a favorite, an
+    /// item still waiting on deferred compression — are never reclaimed.
+    static func isExemptFromOffload(_ entry: VaultEntry) -> Bool {
+        entry.favorite
+            || entry.pinnedLocally == true
+            || entry.pendingCompressionChoice != nil
+            || entry.ephemeralDuplicate
+            || entry.deletedAt != nil
+    }
+}
+
+/// How much local storage the app may hold for non-pinned bodies before the
+/// oldest ones are dropped in favor of the verified cloud copies. Pinned
+/// bodies are the user's explicit choice and are never counted or removed.
+enum VaultOffloadBudget: String, CaseIterable, Sendable, Identifiable {
+    case oneGB
+    case twoGB
+    case fiveGB
+    case unlimited
+
+    static let defaultsKey = "storage.offloadBudget"
+    static let `default` = VaultOffloadBudget.oneGB
+
+    var id: String { rawValue }
+
+    var byteCount: Int64? {
+        switch self {
+        case .oneGB: 1_000_000_000
+        case .twoGB: 2_000_000_000
+        case .fiveGB: 5_000_000_000
+        case .unlimited: nil
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .oneGB: "1 GB"
+        case .twoGB: "2 GB"
+        case .fiveGB: "5 GB"
+        case .unlimited: "Unlimited"
+        }
+    }
+
+    static func current(defaults: UserDefaults = .standard) -> VaultOffloadBudget {
+        guard let raw = defaults.string(forKey: defaultsKey),
+              let value = VaultOffloadBudget(rawValue: raw) else { return .default }
+        return value
     }
 }

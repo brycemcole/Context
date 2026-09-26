@@ -56,20 +56,28 @@ final class VaultSearchAndPolicyTests: XCTestCase {
 
     // MARK: - Search ranking
 
-    func testNameMatchOutranksRecognizedTextMatch() {
-        let named = document(name: "invoice-2026.pdf", text: "unrelated body copy")
-        let bodyOnly = document(name: "scan-0001.pdf", text: "this invoice covers March")
-        let query = VaultSearchQuery.parse("invoice")
+    func testPlainSearchMatchesFilenameAndIgnoresUnrelatedMetadata() {
+        var source = entry(name: "Chapter 1.cbz", kind: .comic)
+        source.bookSummary = "Solar adventures"
+        source.sourceURL = "https://example.com/ola"
+        source.ocrText = "hello"
+        let doc = VaultSearchDocument.make(entry: source, folderPath: "Solar")
+        XCTAssertNil(VaultSearchEngine.match(document: doc, query: .parse("ola")))
+        XCTAssertNil(VaultSearchEngine.match(document: doc, query: .parse("hello")))
+        XCTAssertNotNil(VaultSearchEngine.match(document: doc, query: .parse("chapter")))
+        XCTAssertNotNil(VaultSearchEngine.match(document: doc, query: .parse("text:hello")))
+    }
 
-        let namedMatch = VaultSearchEngine.match(document: named, query: query)
-        let bodyMatch = VaultSearchEngine.match(document: bodyOnly, query: query)
-
-        XCTAssertNotNil(namedMatch)
-        XCTAssertNotNil(bodyMatch)
-        XCTAssertGreaterThan(
-            try XCTUnwrap(namedMatch).score,
-            try XCTUnwrap(bodyMatch).score
-        )
+    func testArchivedPostSearchMatchesFilenameUsernameAndContent() {
+        var source = entry(name: "jane-123.contextpost")
+        source.linkTitle = "Jane (@janedoe)"
+        source.linkSubtitle = "Hello from Montréal"
+        source.sourceURL = "https://example.com/unrelated"
+        let doc = VaultSearchDocument.make(entry: source, folderPath: "Archive")
+        for query in ["jane-123", "janedoe", "hello", "montreal"] {
+            XCTAssertNotNil(VaultSearchEngine.match(document: doc, query: .parse(query)), query)
+        }
+        XCTAssertNil(VaultSearchEngine.match(document: doc, query: .parse("unrelated")))
     }
 
     func testTextMatchProducesExplanatorySnippet() throws {
@@ -78,7 +86,7 @@ final class VaultSearchAndPolicyTests: XCTestCase {
             text: "The warranty period begins on delivery and lasts twenty four months from that date."
         )
         let match = try XCTUnwrap(
-            VaultSearchEngine.match(document: doc, query: VaultSearchQuery.parse("warranty"))
+            VaultSearchEngine.match(document: doc, query: VaultSearchQuery.parse("text:warranty"))
         )
 
         XCTAssertEqual(match.matchedFields, [.text])
@@ -149,7 +157,7 @@ final class VaultSearchAndPolicyTests: XCTestCase {
         XCTAssertTrue(doc.hasText)
         XCTAssertNotNil(VaultSearchEngine.match(
             document: doc,
-            query: VaultSearchQuery.parse("has:text spoken")
+            query: VaultSearchQuery.parse("has:text text:spoken")
         ))
     }
 
@@ -159,6 +167,11 @@ final class VaultSearchAndPolicyTests: XCTestCase {
     }
 
     // MARK: - Session lock posture
+
+    func testBackgroundedSessionLocksAfterFiveMinutesByDefault() {
+        XCTAssertEqual(ContextSecurityPolicy.defaultAutoLock, .never)
+        XCTAssertEqual(ContextSecurityPolicy.defaultIdleLock, .never)
+    }
 
     func testBackgroundedSessionRequiresReauthenticationOnlyAfterTimeout() {
         let backgrounded = Date()

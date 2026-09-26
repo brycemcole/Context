@@ -53,11 +53,11 @@ enum VaultShareInbox {
         )
         try data.write(
             to: directory.appendingPathComponent("\(id.uuidString).data"),
-            options: [.atomic, .completeFileProtection]
+            options: [.atomic, .completeFileProtectionUnlessOpen]
         )
         try JSONEncoder().encode(metadata).write(
             to: directory.appendingPathComponent("\(id.uuidString).json"),
-            options: [.atomic, .completeFileProtection]
+            options: [.atomic, .completeFileProtectionUnlessOpen]
         )
     }
 
@@ -80,11 +80,14 @@ enum VaultShareInbox {
             sourceURL: provenanceURL,
             sourceApplication: sourceApplication
         )
-        try FileManager.default.copyItem(at: sourceURL, to: dataURL)
-        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: dataURL.path)
+        try copyFileContents(at: sourceURL, to: dataURL)
         do {
-            try JSONEncoder().encode(metadata).write(to: metadataURL, options: [.atomic, .completeFileProtection])
+            try JSONEncoder().encode(metadata).write(
+                to: metadataURL,
+                options: [.atomic, .completeFileProtectionUnlessOpen]
+            )
         } catch {
+            VaultPrivacyLog.failure("share inbox metadata write failed", error: error, category: "share-inbox")
             try? FileManager.default.removeItem(at: dataURL)
             throw error
         }
@@ -107,6 +110,31 @@ enum VaultShareInbox {
         try? FileManager.default.removeItem(at: item.metadataURL)
     }
 
+    @discardableResult
+    static func discardPendingItems() throws -> Int {
+        try discardPendingItems(in: inboxDirectory())
+    }
+
+    @discardableResult
+    static func discardPendingItems(in directory: URL) throws -> Int {
+        let fileManager = FileManager.default
+        let files = try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        guard !files.isEmpty else { return 0 }
+        let itemCount = Set(files.map { $0.deletingPathExtension().lastPathComponent }).count
+        let discardedDirectory = directory
+            .deletingLastPathComponent()
+            .appendingPathComponent("ShareInbox-Discarded-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.moveItem(at: directory, to: discardedDirectory)
+        do {
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        } catch {
+            try? fileManager.moveItem(at: discardedDirectory, to: directory)
+            throw error
+        }
+        try? fileManager.removeItem(at: discardedDirectory)
+        return itemCount
+    }
+
     private static func inboxDirectory() throws -> URL {
         guard let container = FileManager.default.containerURL(
             forSecurityApplicationGroupIdentifier: appGroupIdentifier
@@ -114,5 +142,38 @@ enum VaultShareInbox {
         let directory = container.appendingPathComponent("ShareInbox", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory
+    }
+
+    private static func copyFileContents(at sourceURL: URL, to destinationURL: URL) throws {
+        let temporaryURL = destinationURL.deletingLastPathComponent()
+            .appendingPathComponent(".\(destinationURL.lastPathComponent).partial-\(UUID().uuidString)")
+        FileManager.default.createFile(atPath: temporaryURL.path, contents: nil)
+        let input = try FileHandle(forReadingFrom: sourceURL)
+        let output = try FileHandle(forWritingTo: temporaryURL)
+        do {
+            // Pool drain per chunk: FileHandle.read returns autoreleased
+            // Data, so a bare loop pins the entire shared file (a 2 GB video
+            // share would be killed by iOS before it ever reached the inbox).
+            while true {
+                let chunk: Data? = try autoreleasepool {
+                    try input.read(upToCount: 4 * 1024 * 1024)
+                }
+                guard let chunk, !chunk.isEmpty else { break }
+                try output.write(contentsOf: chunk)
+            }
+            try input.close()
+            try output.synchronize()
+            try output.close()
+            try FileManager.default.setAttributes(
+                [.protectionKey: FileProtectionType.completeUnlessOpen],
+                ofItemAtPath: temporaryURL.path
+            )
+            try FileManager.default.moveItem(at: temporaryURL, to: destinationURL)
+        } catch {
+            try? input.close()
+            try? output.close()
+            try? FileManager.default.removeItem(at: temporaryURL)
+            throw error
+        }
     }
 }

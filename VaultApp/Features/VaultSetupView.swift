@@ -1,13 +1,12 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct VaultSetupView: View {
     @ObservedObject var model: VaultViewModel
     @Binding var isChoosingFolder: Bool
-    @State private var pin = ""
-    @State private var firstPIN: String?
-    @State private var isSubmitting = false
-
-    private var isConfirming: Bool { firstPIN != nil }
+    @State private var code = ""
+    @State private var isEnteringCode = false
+    @FocusState private var codeFocused: Bool
 
     var body: some View {
         ZStack {
@@ -16,7 +15,7 @@ struct VaultSetupView: View {
             VStack(spacing: 0) {
                 Spacer(minLength: 30)
 
-                Image(systemName: model.hasVault ? "lock.fill" : "lock.badge.clock.fill")
+                Image(systemName: model.hasVault ? "faceid" : "lock.badge.clock.fill")
                     .font(.system(size: 48, weight: .semibold))
                     .foregroundStyle(.tint)
                     .frame(height: 70)
@@ -72,23 +71,24 @@ struct VaultSetupView: View {
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                         .padding(.top, 8)
-                } else {
-                    HStack(spacing: 14) {
-                        ForEach(0..<6, id: \.self) { index in
-                            Circle()
-                                .fill(index < pin.count ? Color.primary : Color.clear)
-                                .overlay(Circle().stroke(.secondary, lineWidth: 1.5))
-                                .frame(width: 14, height: 14)
-                        }
-                    }
-                    .padding(.top, 34)
-                    .accessibilityLabel("\(pin.count) of 6 digits entered")
-
-                    Spacer(minLength: 24)
-
-                    keypad
+                } else if model.hasVault {
+                    unlockControls
                         .frame(maxWidth: 360)
+                        .padding(.top, 34)
+                } else {
+                    Button {
+                        model.createVault()
+                    } label: {
+                        Label("Create Encrypted Storage", systemImage: "lock.shield")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.glassProminent)
+                    .disabled(model.isBusy)
+                    .frame(maxWidth: 360)
+                    .padding(.top, 34)
                 }
+
+                Spacer(minLength: 24)
 
                 Text(storageFooter)
                     .font(.footnote)
@@ -98,29 +98,27 @@ struct VaultSetupView: View {
             }
             .padding(.horizontal, 28)
 
-            if isSubmitting {
+            if model.isBusy {
                 Color.black.opacity(0.08).ignoresSafeArea()
                 ProgressView().controlSize(.large)
             }
         }
         .toolbar(.hidden, for: .navigationBar)
         .onChange(of: model.errorMessage) { _, error in
-            if error != nil { pin = "" }
+            if error != nil { code = "" }
         }
     }
 
     private var title: String {
         if model.folderURL == nil { return "Connecting to iCloud" }
-        if model.hasVault { return "Enter Storage PIN" }
-        return isConfirming ? "Confirm Your PIN" : "Create a Storage PIN"
+        if model.hasVault { return "Unlock Context" }
+        return "Create Encrypted Storage"
     }
 
     private var subtitle: String {
         if model.folderURL == nil { return "Your encrypted storage needs iCloud Drive." }
-        if model.hasVault { return "Enter your six-digit PIN to unlock." }
-        return isConfirming
-            ? "Enter the same six digits again."
-            : "This PIN protects your encrypted files."
+        if model.hasVault { return "Use Face ID, or enter your recovery code." }
+        return "Face ID will unlock it. You’ll get a recovery code as the backup way in."
     }
 
     private var storageFooter: String {
@@ -132,70 +130,155 @@ struct VaultSetupView: View {
         }
     }
 
-    private var keypad: some View {
-        Grid(horizontalSpacing: 28, verticalSpacing: 14) {
-            ForEach(0..<3) { row in
-                GridRow {
-                    ForEach(1...3, id: \.self) { column in
-                        digitButton(row * 3 + column)
-                    }
-                }
+    private var unlockControls: some View {
+        VStack(spacing: 14) {
+            Button {
+                Task { await model.unlockWithFaceID() }
+            } label: {
+                Label("Unlock with Face ID", systemImage: "faceid")
+                    .frame(maxWidth: .infinity)
             }
-            GridRow {
-                Color.clear.frame(width: 74, height: 74)
-                digitButton(0)
-                Button { if !pin.isEmpty { pin.removeLast() } } label: {
-                    Image(systemName: "delete.backward.fill").font(.title2)
+            .buttonStyle(.glassProminent)
+            .disabled(model.isBusy)
+
+            if isEnteringCode {
+                TextField("Recovery code", text: $code)
+                    .font(.system(.body, design: .monospaced))
+                    .textInputAutocapitalization(.characters)
+                    .autocorrectionDisabled()
+                    .privacySensitive()
+                    .focused($codeFocused)
+                    .submitLabel(.go)
+                    .onSubmit(submitCode)
+                    .padding(12)
+                    .background(Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 12))
+                    .accessibilityIdentifier("setup.recoveryCode")
+                Button("Unlock", action: submitCode)
+                    .disabled(code.isEmpty || model.isBusy)
+            } else {
+                Button("Use Recovery Code") {
+                    isEnteringCode = true
+                    codeFocused = true
                 }
-                .buttonStyle(PasscodeKeyStyle(isUtility: true))
-                .accessibilityLabel("Delete digit")
             }
         }
     }
 
-    private func digitButton(_ digit: Int) -> some View {
-        Button {
-            guard pin.count < 6 else { return }
-            pin.append(String(digit))
-            if pin.count == 6 { submitPIN() }
-        } label: {
-            Text(String(digit)).font(.system(size: 30, weight: .medium, design: .rounded))
-        }
-        .buttonStyle(PasscodeKeyStyle())
-    }
-
-    private func submitPIN() {
-        let submitted = pin
-        if model.hasVault {
-            isSubmitting = true
-            model.unlock(passphrase: submitted)
-            isSubmitting = false
-            if !model.isUnlocked { pin = "" }
-        } else if let firstPIN {
-            isSubmitting = true
-            model.createVault(passphrase: firstPIN, confirmation: submitted)
-            isSubmitting = false
-            if !model.isUnlocked {
-                self.firstPIN = nil
-                pin = ""
-            }
-        } else {
-            firstPIN = submitted
-            pin = ""
-        }
+    private func submitCode() {
+        let submitted = code
+        code = ""
+        model.unlock(code: submitted)
     }
 }
 
-private struct PasscodeKeyStyle: ButtonStyle {
-    var isUtility = false
+/// Makes the user prove they hold the recovery code before Context relies on
+/// it. For a vault that still stores a PIN-wrapped key, confirming is what
+/// deletes that key.
+struct RecoveryCodeCheckView: View {
+    @ObservedObject var model: VaultViewModel
+    let finished: () -> Void
+    @State private var typedCode = ""
+    @State private var isWorking = false
+    @State private var failureMessage: String?
 
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .foregroundStyle(.primary)
-            .frame(width: 74, height: 74)
-            .background(isUtility ? Color.clear : Color(.secondarySystemFill), in: Circle())
-            .scaleEffect(configuration.isPressed ? 0.9 : 1)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Text(explanation)
+                        .font(.subheadline)
+                }
+
+                if let code = model.recoveryCode {
+                    Section {
+                        Text(code)
+                            .font(.system(.body, design: .monospaced, weight: .semibold))
+                            .textSelection(.enabled)
+                            .privacySensitive()
+                            .accessibilityLabel("Recovery code \(code)")
+                        Button {
+                            UIPasteboard.general.setItems(
+                                [[UTType.plainText.identifier: code]],
+                                options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)]
+                            )
+                        } label: {
+                            Label("Copy for 2 Minutes", systemImage: "doc.on.doc")
+                        }
+                    } header: {
+                        Text("Your Recovery Code")
+                    } footer: {
+                        Text("Write it down or store it in a password manager. Context shows it only now.")
+                    }
+                } else {
+                    Section {
+                        Button {
+                            Task {
+                                isWorking = true
+                                failureMessage = nil
+                                _ = await model.generateRecoveryCode()
+                                isWorking = false
+                            }
+                        } label: {
+                            Label("Create a New Recovery Code", systemImage: "key.horizontal")
+                        }
+                        .disabled(isWorking)
+                    } footer: {
+                        Text("Lost your code? A new one replaces it, and the old code stops working.")
+                    }
+                }
+
+                Section("Type It to Confirm") {
+                    TextField("XXXXX-XXXXX-XXXXX-XXXXX", text: $typedCode)
+                        .font(.system(.body, design: .monospaced))
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+                        .privacySensitive()
+                        .accessibilityIdentifier("security.recoveryCode.confirm")
+                }
+
+                if let failureMessage {
+                    Section {
+                        Text(failureMessage).foregroundStyle(.red)
+                    }
+                }
+            }
+            .navigationTitle("Recovery Code")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if model.hasRetirablePIN {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Later") {
+                            model.postponeRecoveryCodeCheck()
+                            finished()
+                        }
+                        .disabled(isWorking)
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Confirm") {
+                        Task {
+                            isWorking = true
+                            failureMessage = nil
+                            if await model.confirmRecoveryCode(typedCode) {
+                                finished()
+                            } else {
+                                failureMessage = model.takeErrorMessage()
+                            }
+                            isWorking = false
+                        }
+                    }
+                    .disabled(typedCode.filter { $0.isLetter || $0.isNumber }.count != 20 || isWorking)
+                }
+            }
+        }
+        .interactiveDismissDisabled()
+    }
+
+    private var explanation: String {
+        if model.hasRetirablePIN {
+            return "Face ID now unlocks Context. Your old six-digit PIN is still stored next to your encrypted files, where anyone who copies them could guess it within hours. Confirm your recovery code to delete it."
+        }
+        return "Face ID unlocks Context on this iPhone. The recovery code is the only other way in: after reinstalling, on a new device, on your Mac, or if your Face ID changes. Context cannot recover it for you."
     }
 }
 

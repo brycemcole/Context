@@ -6,23 +6,219 @@ import CoreTransferable
 import SafariServices
 import SwiftUI
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 import UniformTypeIdentifiers
 import AVKit
 
-private enum StorageViewMode: String {
+private enum StorageViewMode: String, Equatable {
     case grid
     case list
 }
 
-private enum StorageSortOrder: String {
+enum StorageSortOrder: String, Equatable, Sendable {
     case newest
     case oldest
+    case recentlyOpened
     case name
     case size
 }
 
-private struct FilterSnapshotKey: Equatable {
+struct VaultLibraryQueryResult: Sendable {
+    let entries: [VaultEntry]
+    let orderedEntries: [VaultEntry]
+    let dashboard: [AllDashboardItem]
+    let groups: [StorageEntryGroup]
+}
+
+struct VaultLibraryQuerySnapshot: Sendable {
+    let manifest: VaultManifest
+    let foldersByID: [UUID: VaultFolder]
+    let activeEntriesByFolderID: [UUID: [VaultEntry]]
+    let childFolderIDsByParent: [UUID: [UUID]]
+    let visibleFolderIDs: Set<UUID>
+    let searchDocuments: [UUID: VaultSearchDocument]
+    let searchReuseKeys: [UUID: VaultSearchReuseKey]
+
+    func build(folderID: UUID?, favorites: Bool, mediaFilter: StorageMediaFilter,
+               sortOrder: StorageSortOrder, search: String, grouping: StorageGrouping = .none) -> VaultLibraryQueryResult {
+        let query = VaultSearchQuery.parse(search)
+        let isSearching = !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let folders = (manifest.folders ?? []).filter { $0.deletedAt == nil }
+        let coverIDs = Set(folders.compactMap(\.coverEntryID))
+        let candidates: [VaultEntry]
+        if !favorites, let folderID {
+            // A selected folder that is not in the index — it was just deleted,
+            // or the snapshot is mid-rebuild — must not fall back to the whole
+            // manifest. The folder branch below applies no visibility filter
+            // because its candidates are already scoped to one folder, so
+            // widening it here would list hidden and locked folders' items.
+            guard let folder = foldersByID[folderID] else {
+                return VaultLibraryQueryResult(entries: [], orderedEntries: [], dashboard: [], groups: [])
+            }
+            candidates = VaultFolderDisplayEntries.entries(for: folder,
+                activeEntriesByFolderID: activeEntriesByFolderID,
+                childFolderIDsByParent: childFolderIDsByParent,
+                aggregateVisibleFolderIDs: visibleFolderIDs)
+        } else {
+            candidates = manifest.entries
+        }
+        var entries: [VaultEntry] = []
+        var scores: [UUID: Double] = [:]
+        for (offset, entry) in candidates.enumerated() {
+            if offset.isMultiple(of: 64), Task.isCancelled { break }
+            guard entry.deletedAt == nil, mediaFilter.matches(entry) else { continue }
+            let visible = entry.folderID.map(visibleFolderIDs.contains) ?? true
+            if isSearching {
+                guard visible || (entry.folderID == folderID && folderID != nil),
+                      !entry.ephemeralDuplicate else { continue }
+                let document: VaultSearchDocument
+                var names: [String] = []
+                var cursor = entry.folderID
+                var visited: Set<UUID> = []
+                while let id = cursor, visited.insert(id).inserted, let folder = foldersByID[id] {
+                    names.append(folder.name)
+                    cursor = folder.parentID
+                }
+                let folderPath = names.reversed().joined(separator: " ")
+                let reuseKey = VaultSearchReuseKey(entry: entry, folderPath: folderPath)
+                if searchReuseKeys[entry.id] == reuseKey, let cached = searchDocuments[entry.id] {
+                    document = cached
+                } else {
+                    document = VaultSearchDocument.make(entry: entry, folderPath: folderPath)
+                }
+                guard let match = VaultSearchEngine.match(document: document, query: query) else { continue }
+                scores[entry.id] = match.score
+            } else if favorites {
+                guard entry.favorite, visible || (folderID != nil && entry.folderID == folderID) else { continue }
+            } else if let folderID {
+                // Opening a hidden folder shows what is inside it; nothing
+                // outside that folder may ride along on this query.
+                guard visible || entry.folderID == folderID else { continue }
+            } else {
+                guard visible, !coverIDs.contains(entry.id) else { continue }
+                if let id = entry.folderID, let folder = foldersByID[id] {
+                    if folder.name == "Input" { continue }
+                    if entry.kind == .comic, let parent = folder.parentID,
+                       foldersByID[parent]?.name.caseInsensitiveCompare("Manga") == .orderedSame { continue }
+                }
+            }
+            entries.append(entry)
+        }
+        let comics = !entries.isEmpty && entries.allSatisfy { $0.kind == .comic }
+        entries.sort { lhs, rhs in
+            if isSearching {
+                let left = scores[lhs.id, default: 0], right = scores[rhs.id, default: 0]
+                if left != right { return left > right }
+                if lhs.importedAt != rhs.importedAt { return lhs.importedAt > rhs.importedAt }
+            } else if comics {
+                let left = lhs.bookChapter ?? lhs.bookVolume ?? .greatestFiniteMagnitude
+                let right = rhs.bookChapter ?? rhs.bookVolume ?? .greatestFiniteMagnitude
+                if left != right { return left < right }
+                let comparison = lhs.originalName.localizedStandardCompare(rhs.originalName)
+                if comparison != .orderedSame { return comparison == .orderedAscending }
+            } else {
+                switch sortOrder {
+                case .newest: if lhs.importedAt != rhs.importedAt { return lhs.importedAt > rhs.importedAt }
+                case .oldest: if lhs.importedAt != rhs.importedAt { return lhs.importedAt < rhs.importedAt }
+                case .recentlyOpened: if lhs.lastAccessDate != rhs.lastAccessDate { return lhs.lastAccessDate > rhs.lastAccessDate }
+                case .name:
+                    let comparison = lhs.originalName.localizedStandardCompare(rhs.originalName)
+                    if comparison != .orderedSame { return comparison == .orderedAscending }
+                case .size: if lhs.plainByteCount != rhs.plainByteCount { return lhs.plainByteCount > rhs.plainByteCount }
+                }
+            }
+            return lhs.id.uuidString < rhs.id.uuidString
+        }
+        var dashboard = entries.map(AllDashboardItem.entry)
+        if !isSearching, !favorites, folderID == nil, mediaFilter == .all || mediaFilter == .documents,
+           let root = folders.first(where: { $0.parentID == nil && $0.name.caseInsensitiveCompare("Manga") == .orderedSame }) {
+            dashboard += folders.filter { $0.parentID == root.id && visibleFolderIDs.contains($0.id) }.map(AllDashboardItem.manga)
+            let bytes = activeEntriesByFolderID.mapValues { $0.reduce(Int64(0)) { $0 + $1.plainByteCount } }
+            let lastOpened = activeEntriesByFolderID.compactMapValues { $0.map { max($0.lastReadAt ?? .distantPast, $0.lastAccessDate) }.max() }
+            dashboard.sort { lhs, rhs in
+                func values(_ item: AllDashboardItem) -> (Date, String, Int64) {
+                    switch item {
+                    case .entry(let entry): (sortOrder == .recentlyOpened ? entry.lastAccessDate : entry.importedAt, entry.originalName, entry.plainByteCount)
+                    case .manga(let folder):
+                        (sortOrder == .recentlyOpened ? lastOpened[folder.id] ?? folder.createdAt : folder.createdAt,
+                         folder.name, bytes[folder.id, default: 0])
+                    }
+                }
+                let left = values(lhs), right = values(rhs)
+                switch sortOrder {
+                case .newest: if left.0 != right.0 { return left.0 > right.0 }
+                case .oldest: if left.0 != right.0 { return left.0 < right.0 }
+                case .recentlyOpened: if left.0 != right.0 { return left.0 > right.0 }
+                case .name:
+                    let comparison = left.1.localizedStandardCompare(right.1)
+                    if comparison != .orderedSame { return comparison == .orderedAscending }
+                case .size: if left.2 != right.2 { return left.2 > right.2 }
+                }
+                return lhs.id < rhs.id
+            }
+        }
+        return VaultLibraryQueryResult(entries: entries, orderedEntries: entries, dashboard: dashboard,
+                                       groups: makeGroups(entries, grouping: grouping))
+    }
+
+    private func makeGroups(_ entries: [VaultEntry], grouping: StorageGrouping) -> [StorageEntryGroup] {
+        guard grouping != .none else { return [] }
+        var order: [String] = []
+        var titles: [String: String] = [:]
+        var values: [String: [VaultEntry]] = [:]
+        for entry in entries {
+            let group = groupIdentity(for: entry, grouping: grouping)
+            if values[group.id] == nil { order.append(group.id); titles[group.id] = group.title }
+            values[group.id, default: []].append(entry)
+        }
+        return order.map { StorageEntryGroup(id: $0, title: titles[$0] ?? $0, entries: values[$0] ?? []) }
+    }
+
+    private func groupIdentity(for entry: VaultEntry, grouping: StorageGrouping) -> (id: String, title: String) {
+        switch grouping {
+        case .none:
+            return ("all", "All Items")
+        case .date:
+            let calendar = Calendar.autoupdatingCurrent
+            let day = calendar.startOfDay(for: entry.importedAt)
+            let id = day.formatted(.iso8601.year().month().day())
+            if calendar.isDateInToday(day) { return (id, "Today") }
+            if calendar.isDateInYesterday(day) { return (id, "Yesterday") }
+            return (id, day.formatted(date: .abbreviated, time: .omitted))
+        case .type:
+            switch entry.kind {
+            case .photo: return ("images", "Images")
+            case .video: return ("videos", "Videos")
+            case .link: return ("links", "Links")
+            case .comic: return ("manga", "Manga")
+            case .ebook: return ("books", "Books")
+            case .document: return ("documents", "Documents")
+            case .audio: return ("audio", "Audio")
+            case .wallet: return ("wallets", "Wallets")
+            case .note: return ("notes", "Notes")
+            case .other: return ("other", "Other")
+            }
+        case .name:
+            let first = entry.originalName.trimmingCharacters(in: .whitespacesAndNewlines).first
+            let title = first.map { String($0).uppercased() } ?? "#"
+            return (title, title)
+        case .size:
+            switch entry.plainByteCount {
+            case ..<(1_000_000): return ("0-small", "Under 1 MB")
+            case ..<(10_000_000): return ("1-medium", "1–10 MB")
+            case ..<(100_000_000): return ("2-large", "10–100 MB")
+            default: return ("3-very-large", "100 MB and Larger")
+            }
+        }
+    }
+}
+
+private struct FilterSnapshotKey: Hashable {
     let libraryRevision: Int
+    let searchRevision: Int
+    let visibilityRevision: Int
+    let sortOrder: String
+    let grouping: String
     let folderID: UUID?
     let favorites: Bool
     let mediaFilter: String
@@ -34,9 +230,18 @@ private struct SelectionScopeKey: Equatable {
     let favorites: Bool
     let mediaFilter: String
     let searchQuery: String
+    let viewingTrash: Bool
+    let trashFolderID: UUID?
 }
 
-private struct FolderPillBarHeightKey: PreferenceKey {
+private extension UTType {
+    static let vaultEntryBatch = UTType(exportedAs: "com.bryce.vault.entry-batch")
+}
+
+/// Measured height of a single folder pill, used to keep the horizontal pill
+/// rows at their content height instead of expanding into the navigation bar's
+/// hit-testing band.
+private struct FolderPillHeightKey: PreferenceKey {
     static let defaultValue: CGFloat = 0
 
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
@@ -44,8 +249,205 @@ private struct FolderPillBarHeightKey: PreferenceKey {
     }
 }
 
-private extension UTType {
-    static let vaultEntryBatch = UTType(exportedAs: "com.bryce.vault.entry-batch")
+private struct VaultCellVisibility: ViewModifier {
+    @Binding var isVisible: Bool
+
+    func body(content: Content) -> some View {
+        content.onScrollVisibilityChange(threshold: 0.01) { next in
+            if isVisible != next { isVisible = next }
+        }
+        .onDisappear {
+            isVisible = false
+        }
+    }
+}
+
+private extension View {
+    func vaultTrackOnScreen(_ isVisible: Binding<Bool>) -> some View {
+        modifier(VaultCellVisibility(isVisible: isVisible))
+    }
+}
+
+struct VaultSelectionRange {
+    let order: [UUID]
+    let anchor: UUID
+    let original: Set<UUID>
+
+    func selection(through endpoint: UUID) -> Set<UUID> {
+        guard let start = order.firstIndex(of: anchor), let end = order.firstIndex(of: endpoint) else { return original }
+        let range = Set(order[min(start, end)...max(start, end)])
+        return original.contains(anchor) ? original.subtracting(range) : original.union(range)
+    }
+}
+
+private struct VaultSelectionMarker: UIViewRepresentable {
+    let id: UUID
+
+    final class Marker: UIView {
+        var entryID: UUID?
+    }
+
+    func makeUIView(context: Context) -> Marker {
+        let view = Marker()
+        view.isUserInteractionEnabled = false
+        view.entryID = id
+        return view
+    }
+
+    func updateUIView(_ view: Marker, context: Context) { view.entryID = id }
+}
+
+private struct VaultRangeSelectionGesture: UIViewRepresentable {
+    let enabled: Bool
+    let begin: (UUID) -> Bool
+    let change: (UUID) -> Void
+    let end: () -> Void
+
+    final class Host: UIView {
+        let recognizer = Recognizer()
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            guard window != nil else {
+                recognizer.view?.removeGestureRecognizer(recognizer)
+                return
+            }
+            var ancestor = superview
+            while let view = ancestor {
+                if let scroll = view as? UIScrollView {
+                    if recognizer.view !== scroll { scroll.addGestureRecognizer(recognizer) }
+                    break
+                }
+                ancestor = view.superview
+            }
+        }
+    }
+
+    final class Recognizer: UIGestureRecognizer {
+        var beginSelection: ((UUID) -> Bool)?
+        var changeSelection: ((UUID) -> Void)?
+        var endSelection: (() -> Void)?
+        private var anchorTouch: UITouch?
+        private var scrollTouch: UITouch?
+        private var startPoint = CGPoint.zero
+        private var scrollPoint = CGPoint.zero
+        private var hold: Timer?
+        private var displayLink: CADisplayLink?
+        private var lastID: UUID?
+        private var selecting = false
+
+        private func entry(at point: CGPoint, in root: UIView) -> UUID? {
+            if let marker = root as? VaultSelectionMarker.Marker,
+               marker.bounds.contains(marker.convert(point, from: view)) { return marker.entryID }
+            for child in root.subviews where !child.isHidden && child.alpha > 0 {
+                if let id = entry(at: point, in: child) { return id }
+            }
+            return nil
+        }
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+            if anchorTouch == nil, let touch = touches.first, let view {
+                anchorTouch = touch
+                startPoint = touch.location(in: view)
+                guard entry(at: startPoint, in: view) != nil else { state = .failed; return }
+                hold = Timer.scheduledTimer(timeInterval: 0.3, target: self, selector: #selector(activate), userInfo: nil, repeats: false)
+            } else if selecting, scrollTouch == nil, let touch = touches.first {
+                scrollTouch = touch
+                scrollPoint = touch.location(in: view?.window)
+            } else if !selecting {
+                state = .failed
+            }
+        }
+
+        @objc private func activate() {
+            guard state == .possible, let view, let touch = anchorTouch,
+                  let id = entry(at: touch.location(in: view), in: view), beginSelection?(id) == true else {
+                state = .failed
+                return
+            }
+            selecting = true
+            lastID = id
+            state = .began
+            displayLink = CADisplayLink(target: self, selector: #selector(updateSelection))
+            displayLink?.add(to: .main, forMode: .common)
+        }
+
+        override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+            guard let touch = anchorTouch, let view else { return }
+            if !selecting {
+                let point = touch.location(in: view)
+                if hypot(point.x - startPoint.x, point.y - startPoint.y) > 10 { state = .failed }
+                return
+            }
+            if let scrollTouch, touches.contains(scrollTouch), let scroll = view as? UIScrollView {
+                let point = scrollTouch.location(in: scroll.window)
+                let minimum = -scroll.adjustedContentInset.top
+                let maximum = max(minimum, scroll.contentSize.height - scroll.bounds.height + scroll.adjustedContentInset.bottom)
+                let y = min(maximum, max(minimum, scroll.contentOffset.y + scrollPoint.y - point.y))
+                scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: y), animated: false)
+                scrollPoint = point
+            }
+            state = .changed
+            updateSelection()
+        }
+
+        @objc private func updateSelection() {
+            guard selecting, let view, let touch = anchorTouch,
+                  let id = entry(at: touch.location(in: view), in: view), id != lastID else { return }
+            lastID = id
+            changeSelection?(id)
+        }
+
+        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+            if let anchorTouch, touches.contains(anchorTouch) {
+                state = selecting ? .ended : .failed
+                finish()
+            } else if let scrollTouch, touches.contains(scrollTouch) {
+                self.scrollTouch = nil
+            }
+        }
+
+        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+            state = selecting ? .cancelled : .failed
+            finish()
+        }
+
+        private func finish() {
+            hold?.invalidate()
+            hold = nil
+            displayLink?.invalidate()
+            displayLink = nil
+            if selecting { endSelection?() }
+            selecting = false
+            anchorTouch = nil
+            scrollTouch = nil
+            lastID = nil
+        }
+
+        override func reset() {
+            finish()
+            super.reset()
+        }
+    }
+
+    func makeUIView(context: Context) -> Host {
+        let view = Host()
+        view.isUserInteractionEnabled = false
+        updateUIView(view, context: context)
+        return view
+    }
+
+    func updateUIView(_ view: Host, context: Context) {
+        view.recognizer.beginSelection = begin
+        view.recognizer.changeSelection = change
+        view.recognizer.endSelection = end
+        view.recognizer.isEnabled = enabled
+    }
+
+    static func dismantleUIView(_ view: Host, coordinator: ()) {
+        view.recognizer.isEnabled = false
+        view.recognizer.view?.removeGestureRecognizer(view.recognizer)
+    }
 }
 
 private struct VaultEntryDragPayload: Codable, Transferable {
@@ -110,7 +512,7 @@ private enum RecentDashboardItem: Identifiable {
     }
 }
 
-private enum AllDashboardItem: Identifiable {
+enum AllDashboardItem: Identifiable, Equatable, Sendable {
     case entry(VaultEntry)
     case manga(VaultFolder)
 
@@ -122,11 +524,26 @@ private enum AllDashboardItem: Identifiable {
     }
 }
 
-private enum StorageMediaFilter: String {
-    case all, images, videos, links, documents
+enum StorageMediaFilter: String, Equatable, Sendable {
+    case all, images, videos, links, documents, wallets, audio, notes
 }
 
-private enum StorageGrouping: String, CaseIterable {
+extension StorageMediaFilter {
+    func matches(_ entry: VaultEntry) -> Bool {
+        switch self {
+        case .all: true
+        case .images: entry.kind == .photo
+        case .videos: entry.kind == .video
+        case .links: entry.kind == .link
+        case .documents: entry.kind == .document || entry.kind == .other || entry.kind == .comic || entry.kind == .ebook
+        case .wallets: entry.isBitcoinWallet
+        case .audio: entry.kind == .audio || (entry.kind == .other && entry.contentType.conforms(to: .audio))
+        case .notes: entry.isSecureNote
+        }
+    }
+}
+
+enum StorageGrouping: String, CaseIterable, Equatable, Sendable {
     case none, date, type, name, size
 }
 
@@ -134,9 +551,30 @@ private struct StorageScopePreferences: Codable {
     var viewMode: String
     var sortOrder: String
     var grouping: String
+    var mediaFilter: String
+
+    init(
+        viewMode: String,
+        sortOrder: String,
+        grouping: String,
+        mediaFilter: String = StorageMediaFilter.all.rawValue
+    ) {
+        self.viewMode = viewMode
+        self.sortOrder = sortOrder
+        self.grouping = grouping
+        self.mediaFilter = mediaFilter
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        viewMode = try container.decodeIfPresent(String.self, forKey: .viewMode) ?? StorageViewMode.grid.rawValue
+        sortOrder = try container.decodeIfPresent(String.self, forKey: .sortOrder) ?? StorageSortOrder.newest.rawValue
+        grouping = try container.decodeIfPresent(String.self, forKey: .grouping) ?? StorageGrouping.none.rawValue
+        mediaFilter = try container.decodeIfPresent(String.self, forKey: .mediaFilter) ?? StorageMediaFilter.all.rawValue
+    }
 }
 
-private struct StorageEntryGroup: Identifiable {
+struct StorageEntryGroup: Identifiable, Equatable, Sendable {
     let id: String
     let title: String
     let entries: [VaultEntry]
@@ -163,6 +601,10 @@ struct VaultEntryContextMenuSnapshot: Equatable {
     let isHidden: Bool
     let canMove: Bool
     let hasRemoveFromRecent: Bool
+    let supportsVideoCompression: Bool
+    let isSocialPostArchive: Bool
+    let isArchivableSocialPost: Bool
+    let pinnedLocally: Bool
 
     init(entry: VaultEntry, isHidden: Bool, canMove: Bool, hasRemoveFromRecent: Bool = false) {
         entryID = entry.id
@@ -178,10 +620,15 @@ struct VaultEntryContextMenuSnapshot: Equatable {
         self.isHidden = isHidden
         self.canMove = canMove
         self.hasRemoveFromRecent = hasRemoveFromRecent
+        supportsVideoCompression = entry.supportsVideoCompression
+        isSocialPostArchive = entry.isSocialPostArchive
+        isArchivableSocialPost = entry.isArchivableSocialPost
+        pinnedLocally = entry.pinnedLocally == true
     }
 }
 
-private struct StableVaultEntryContextMenu: View, Equatable {
+@MainActor
+private struct StableVaultEntryContextMenu {
     let snapshot: VaultEntryContextMenuSnapshot
     let entry: VaultEntry
     let markComicReadThrough: () -> Void
@@ -192,85 +639,89 @@ private struct StableVaultEntryContextMenu: View, Equatable {
     let share: () -> Void
     let showDetails: () -> Void
     let downloadOriginal: () -> Void
+    let removeDownload: () -> Void
     let downloadResolvedVideo: () -> Void
+    let archiveFullPage: (() -> Void)?
+    let retryArchive: (() -> Void)?
     let compress: (MediaCompressionChoice) -> Void
     let move: () -> Void
-    let moveToTrash: () -> Void
+    let moveToTrash: (() -> Void)?
+    let restore: (() -> Void)?
+    let deletePermanently: (() -> Void)?
     let removeFromRecent: (() -> Void)?
 
-    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.snapshot == rhs.snapshot
-    }
-
-    var body: some View {
-        Section {
-            Label(snapshot.originalName, systemImage: snapshot.kind.systemImage)
-            Label(typeLabel, systemImage: "doc.badge.ellipsis")
-            Label(ByteCountFormatter.string(fromByteCount: snapshot.plainByteCount, countStyle: .file), systemImage: "internaldrive")
-            Label(snapshot.importedAt.formatted(date: .abbreviated, time: .shortened), systemImage: "calendar")
+    func makeMenu() -> UIMenu {
+        @MainActor func action(_ title: String, _ image: String, destructive: Bool = false, perform: @escaping () -> Void) -> UIAction {
+            UIAction(title: title, image: UIImage(systemName: image), attributes: destructive ? .destructive : []) { _ in perform() }
         }
-        if snapshot.kind == .comic {
-            Section("Reading Status") {
-                Button(action: markComicReadThrough) {
-                    Label("Mark This Chapter and All Previous Chapters Read", systemImage: "checkmark.circle.fill")
-                }
-                Button(action: toggleComicRead) {
-                    Label(
-                        snapshot.completedAt == nil ? "Mark Chapter Read" : "Mark Chapter Unread",
-                        systemImage: snapshot.completedAt == nil ? "checkmark.circle" : "circle"
-                    )
-                }
-            }
+        @MainActor func section(_ title: String = "", _ children: [UIMenuElement]) -> UIMenu {
+            UIMenu(title: title, options: .displayInline, children: children)
         }
-        Section {
-            Button(action: toggleFavorite) {
-                Label(snapshot.favorite ? "Remove from Favorites" : "Add to Favorites", systemImage: snapshot.favorite ? "star.slash" : "star")
-            }
-            Button(action: toggleHidden) {
-                Label(snapshot.isHidden ? "Unhide" : "Hide", systemImage: snapshot.isHidden ? "eye" : "eye.slash")
-            }
-            Button(action: open) {
-                Label("Open", systemImage: "arrow.up.forward.app")
-            }
-            Button(action: share) {
-                Label("Share", systemImage: "square.and.arrow.up")
-            }
-            Button(action: showDetails) {
-                Label("Details", systemImage: "info.circle")
-            }
-            Button(action: downloadOriginal) {
-                Label("Download Original", systemImage: "icloud.and.arrow.down")
-            }
+        @MainActor func metadata(_ title: String, _ image: String) -> UIAction {
+            UIAction(title: title, image: UIImage(systemName: image), attributes: .disabled) { _ in }
         }
-        if snapshot.kind == .link, let urlString = snapshot.linkResolvedVideoURL {
-            Section("Link") {
-                Button(action: downloadResolvedVideo) {
-                    Label("Download Video", systemImage: "arrow.down.circle")
-                }
-                Button {
-                    UIPasteboard.general.string = urlString
-                } label: {
-                    Label("Copy Video URL", systemImage: "doc.on.doc")
-                }
-            }
-        }
-        if entry.supportsVideoCompression {
-            VideoCompressionMenu(entry: entry, compress: compress)
-        }
+        let quickActions = section("", [
+            action(snapshot.favorite ? "Undo Favorite" : "Favorite", snapshot.favorite ? "star.slash" : "star", perform: toggleFavorite),
+            action("Share", "square.and.arrow.up", perform: share)
+        ])
+        quickActions.preferredElementSize = .medium
+        var fileActions: [UIMenuElement] = []
         if snapshot.canMove {
-            Button(action: move) {
-                Label("Move to Folder", systemImage: "folder")
+            fileActions.append(action("Move", "folder", perform: move))
+        }
+        fileActions.append(action(snapshot.isHidden ? "Unhide" : "Hide", snapshot.isHidden ? "eye" : "eye.slash", perform: toggleHidden))
+        if let moveToTrash {
+            fileActions.append(action("Trash", "trash", destructive: true, perform: moveToTrash))
+        }
+        var children: [UIMenuElement] = [quickActions, section("", fileActions)]
+        children.append(section("", [
+            metadata(snapshot.originalName, snapshot.kind.systemImage),
+            metadata(typeLabel, "doc.badge.ellipsis"),
+            metadata(ByteCountFormatter.string(fromByteCount: snapshot.plainByteCount, countStyle: .file), "internaldrive"),
+            metadata(snapshot.importedAt.formatted(date: .abbreviated, time: .shortened), "calendar")
+        ]))
+        if snapshot.kind == .comic {
+            children.append(section("Reading Status", [
+                action("Mark This Chapter and All Previous Chapters Read", "checkmark.circle.fill", perform: markComicReadThrough),
+                action(snapshot.completedAt == nil ? "Mark Chapter Read" : "Mark Chapter Unread", snapshot.completedAt == nil ? "checkmark.circle" : "circle", perform: toggleComicRead)
+            ]))
+        }
+        children.append(section("", [
+            action("Open", "arrow.up.forward.app", perform: open),
+            action("Details", "info.circle", perform: showDetails),
+        ]))
+        children.append(section("Storage", [
+            snapshot.pinnedLocally
+                ? action("Remove Download", "icloud.slash", perform: removeDownload)
+                : action("Download", "icloud.and.arrow.down", perform: downloadOriginal)
+        ]))
+        if snapshot.kind == .link {
+            var links: [UIMenuElement] = []
+            if let archiveFullPage, !snapshot.isArchivableSocialPost {
+                links.append(action("Archive Full Page", "doc.richtext", perform: archiveFullPage))
             }
-        }
-        Button(role: .destructive, action: moveToTrash) {
-            Label("Move to Trash", systemImage: "trash")
-        }
-        if let removeFromRecent {
-            Divider()
-            Button(action: removeFromRecent) {
-                Label("Remove from Recent", systemImage: "clock.badge.xmark")
+            if let urlString = snapshot.linkResolvedVideoURL {
+                links.append(action("Download Video", "arrow.down.circle", perform: downloadResolvedVideo))
+                links.append(action("Copy Video URL", "doc.on.doc") { UIPasteboard.general.string = urlString })
             }
+            if !links.isEmpty { children.append(section("Link", links)) }
         }
+        if (snapshot.isSocialPostArchive || snapshot.isArchivableSocialPost), let retryArchive {
+            children.append(section("Archive", [
+                action("Retry Archive", "arrow.clockwise", perform: retryArchive)
+            ]))
+        }
+        if snapshot.supportsVideoCompression {
+            let choices: [(MediaCompressionChoice, String)] = [(.fullHD, "rectangle.ratio.16.to.9"), (.HD, "rectangle.compress.vertical")]
+            children.append(UIMenu(title: "Compress", image: UIImage(systemName: "arrow.down.right.and.arrow.up.left"), children: choices.map { choice, icon in
+                let savings = ByteCountFormatter.string(fromByteCount: choice.estimatedSavingsBytes(from: snapshot.plainByteCount), countStyle: .file)
+                return action("\(choice.title) — Save about \(savings)", icon) { compress(choice) }
+            }))
+        }
+        if let restore { children.append(action("Restore", "arrow.uturn.backward", perform: restore)) }
+        if let deletePermanently { children.append(action("Delete Permanently", "trash.slash", destructive: true, perform: deletePermanently)) }
+        if let removeFromRecent { children.append(section("", [action("Remove from Recent", "clock.badge.xmark", perform: removeFromRecent)])) }
+        return UIMenu(children: children)
     }
 
     private var typeLabel: String {
@@ -280,15 +731,70 @@ private struct StableVaultEntryContextMenu: View, Equatable {
     }
 }
 
+final class VaultContextMenuCoordinator: NSObject, UIContextMenuInteractionDelegate {
+    var menuProvider: () -> UIMenu?
+    private var configuration: UIContextMenuConfiguration?
+
+    init(menuProvider: @escaping () -> UIMenu?) {
+        self.menuProvider = menuProvider
+    }
+
+    func contextMenuInteraction(_ interaction: UIContextMenuInteraction, configurationForMenuAtLocation location: CGPoint) -> UIContextMenuConfiguration? {
+        if let configuration { return configuration }
+        guard let menu = menuProvider() else { return nil }
+        let snapshot = menu
+        let configuration = UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in snapshot }
+        self.configuration = configuration
+        return configuration
+    }
+
+    func contextMenuInteraction(_ interaction: UIContextMenuInteraction, willEndFor configuration: UIContextMenuConfiguration, animator: (any UIContextMenuInteractionAnimating)?) {
+        self.configuration = nil
+    }
+}
+
+private struct VaultItemContextMenuHost<Content: View>: UIViewControllerRepresentable {
+    let content: Content
+    let menuProvider: () -> UIMenu?
+
+    func makeCoordinator() -> VaultContextMenuCoordinator {
+        VaultContextMenuCoordinator(menuProvider: menuProvider)
+    }
+
+    func makeUIViewController(context: Context) -> UIHostingController<Content> {
+        let controller = UIHostingController(rootView: content)
+        controller.view.backgroundColor = .clear
+        controller.safeAreaRegions = []
+        controller.view.addInteraction(UIContextMenuInteraction(delegate: context.coordinator))
+        return controller
+    }
+
+    func updateUIViewController(_ controller: UIHostingController<Content>, context: Context) {
+        context.coordinator.menuProvider = menuProvider
+        controller.rootView = content
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiViewController: UIHostingController<Content>, context: Context) -> CGSize? {
+        uiViewController.sizeThatFits(in: CGSize(width: proposal.width ?? 320, height: proposal.height ?? UIView.layoutFittingExpandedSize.height))
+    }
+}
+
+private extension View {
+    func vaultItemContextMenu(_ menu: @autoclosure @escaping () -> UIMenu) -> some View {
+        VaultItemContextMenuHost(content: self, menuProvider: menu)
+    }
+
+    func vaultItemContextMenu<SelectionMenu: View>(isSelecting: Bool, menu: @escaping () -> UIMenu, @ViewBuilder selectionMenu: () -> SelectionMenu) -> some View {
+        VaultItemContextMenuHost(content: self, menuProvider: { isSelecting ? nil : menu() })
+            .contextMenu {
+                if isSelecting { selectionMenu() }
+            }
+    }
+}
+
 private struct SafariRequest: Identifiable {
     let id = UUID()
     let url: URL
-}
-
-private struct BunkrViewerRequest: Identifiable {
-    let id = UUID()
-    let entry: VaultEntry
-    let sourceURL: URL
 }
 
 private struct MoveFolderDestination: Identifiable {
@@ -300,6 +806,7 @@ private struct MoveFolderDestination: Identifiable {
 
 struct VaultHomeView: View {
     @ObservedObject var model: VaultViewModel
+    @AppStorage(ContextHighlightColor.defaultsKey) private var highlightColor: ContextHighlightColor = .blue
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Binding var isImportingDocuments: Bool
@@ -311,14 +818,22 @@ struct VaultHomeView: View {
     @State private var pendingPhotoDeletionIDs: [String] = []
     @State private var confirmPhotoDeletion = false
     @State private var previewURL: URL?
+    @State private var openingSelection = VaultOpeningSelection()
     @State private var imagePreview: ImagePreviewRequest?
-    @State private var videoPreview: VideoPreviewRequest?
+    @State private var mediaPlayback: MediaPlaybackRequest?
     @State private var pdfReader: ReaderRequest?
     @State private var comicReader: ReaderRequest?
     @State private var epubReader: ReaderRequest?
     @State private var socialPostArchive: SocialPostArchiveRequest?
     @State private var safariRequest: SafariRequest?
-    @State private var bunkrViewerRequest: BunkrViewerRequest?
+    @State private var bunkrLocation: BunkrBrowserRequest?
+    @State private var bunkrAlbumURLs: [UUID: URL] = [:]
+    @State private var showBitcoinWalletImport = false
+    @State private var bitcoinWallet: BitcoinWalletRequest?
+    @State private var noteEditor: SecureNoteEditorRequest?
+    @State private var webPageArchive: WebPageArchiveRequest?
+    @State private var showLinkRotReport = false
+    @State private var showVoiceMemoRecorder = false
     @State private var showNewFolderPrompt = false
     @State private var newFolderName = ""
     @State private var newFolderIcon = "folder.fill"
@@ -340,11 +855,18 @@ struct VaultHomeView: View {
     @State private var isSelecting = false
     @State private var selectedIDs: Set<UUID> = []
     @State private var lastSelectedID: UUID?
-    @State private var showTrash = false
+    @State private var viewingTrash = false
+    @State private var selectedTrashFolderID: UUID?
+    @State private var isSelectingTrash = false
+    @State private var selectedTrashEntryIDs: Set<UUID> = []
+    @State private var selectedTrashSubfolderIDs: Set<UUID> = []
+    @State private var confirmDeleteTrashSelection = false
     @State private var showSaveLink = false
+    @State private var showLinkeeperImport = false
     @State private var linkText = ""
     @State private var confirmMoveAllToTrash = false
     @State private var showHiddenFolders = false
+    @State private var hiddenFolderAuthenticationID: UUID?
     @State private var folderToUnlock: VaultFolder?
     @State private var folderAfterUnlock: VaultFolder?
     @State private var folderUnlockPIN = ""
@@ -353,8 +875,10 @@ struct VaultHomeView: View {
     @State private var editingMangaFolder: VaultFolder?
     @State private var mangaDetailsFolder: VaultFolder?
     @State private var viewingFavorites = false
+    @State private var viewingFolderFavorites = false
     @State private var showLargeFileReview = false
     @State private var showMangaReadingManager = false
+    @State private var showMangaSourceBrowser = false
     @State private var showOperationsLog = false
     @State private var showStatusTooltip = false
     @State private var showSettings = false
@@ -362,29 +886,34 @@ struct VaultHomeView: View {
     @State private var showSelectedItems = false
     @State private var moveItemsRequest: MoveItemsRequest?
     @State private var selectionOrder: [UUID] = []
+    @State private var dragSelectionRange: VaultSelectionRange?
     @State private var scopePreferences: [String: StorageScopePreferences] = [:]
-    @State private var filteredEntrySnapshot: [VaultEntry] = []
+    @State private var renderedQueryResult: VaultLibraryQueryResult?
+    @State private var filterTask: Task<Void, Never>?
+    @State private var requestedFilterKey: FilterSnapshotKey?
+    @State private var displayedFilterKey: FilterSnapshotKey?
+    @State private var filterGeneration = 0
+    @State private var filterCache = BoundedCache<FilterSnapshotKey, VaultLibraryQueryResult>(limit: 12)
     @State private var recentEntryIDs: [UUID] = []
     @State private var editingSMBMount: SMBMount?
     @State private var showNewSMBMount = false
     @State private var smbMountPendingRemoval: SMBMount?
     @State private var searchText = ""
-    @State private var folderPillBarHeight: CGFloat = 0
-    @AppStorage("storage.mediaFilter") private var mediaFilterRaw = StorageMediaFilter.all.rawValue
-
-    private var gridMinimumCardWidth: CGFloat {
-        dynamicTypeSize.isAccessibilitySize ? 164 : 104
+    @State private var searchAllFiles = false
+    @AppStorage("storage.gridColumnCount") private var gridColumnCount = 3
+    private var recentCardMinimumWidth: CGFloat {
+        dynamicTypeSize.isAccessibilitySize ? 180 : 172
+    }
+    private var recentColumns: [GridItem] {
+        [GridItem(.adaptive(minimum: recentCardMinimumWidth), spacing: 12)]
     }
     private var columns: [GridItem] {
-        [GridItem(.adaptive(minimum: gridMinimumCardWidth), spacing: StorageGridMetrics.spacing)]
+        Array(repeating: GridItem(.flexible(minimum: 0), spacing: StorageGridMetrics.spacing), count: min(4, max(2, gridColumnCount)))
     }
 
     private var isBrowsingSMB: Bool { smbController.selectedMount != nil }
     private var hasSearchQuery: Bool {
         !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-    private var isPreparingSearch: Bool {
-        !isBrowsingSMB && hasSearchQuery && !model.isSearchIndexReady
     }
     private var isConfirmingSMBRemoval: Binding<Bool> {
         Binding(
@@ -417,181 +946,176 @@ struct VaultHomeView: View {
     private var folderUnlockTitle: String { "Unlock \(folderToUnlock?.name ?? "Folder")" }
     private var folderDeletionTitle: String { "Delete \(folderPendingDeletion?.name ?? "Folder")?" }
 
-    private var filteredEntries: [VaultEntry] {
-        guard isSelecting, !selectionOrder.isEmpty else { return filteredEntrySnapshot }
-        let entriesByID = Dictionary(uniqueKeysWithValues: filteredEntrySnapshot.map { ($0.id, $0) })
-        return selectionOrder.compactMap { entriesByID[$0] }
-    }
-
-    private func makeFilteredEntries() -> [VaultEntry] {
-        // Use pre-computed activeEntriesByFolderID from ViewModel instead of scanning all entries
-        let allEntries: [VaultEntry]
-        let normalizedSearch = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !normalizedSearch.isEmpty {
-            // Search preparation runs after the display index so opening a large
-            // vault is never held behind OCR/transcript normalization. Avoid
-            // rebuilding those documents entry-by-entry on the UI actor while
-            // the background projection is still finishing.
-            guard model.isSearchIndexReady else { return [] }
-            // Search results are ranked by relevance rather than the scope's
-            // sort order: a name hit should outrank a match buried in OCR text.
-            let query = VaultSearchQuery.parse(normalizedSearch)
-            var scored: [(entry: VaultEntry, score: Double)] = []
-            for entry in model.manifest.entries {
-                guard entry.deletedAt == nil, model.entryCanAppearInAggregate(entry) else { continue }
-                guard let match = model.searchMatch(for: entry, query: query) else { continue }
-                scored.append((entry, match.score))
-            }
-            return scored
-                .sorted {
-                    $0.score != $1.score
-                        ? $0.score > $1.score
-                        : $0.entry.importedAt > $1.entry.importedAt
-                }
-                .map(\.entry)
-                .filter { entry in
-                    switch mediaFilter {
-                    case .all: true
-                    case .images: entry.kind == .photo
-                    case .videos: entry.kind == .video
-                    case .links: entry.kind == .link
-                    case .documents: entry.kind == .document || entry.kind == .other || entry.kind == .comic || entry.kind == .ebook
-                    }
-                }
-        } else if viewingFavorites {
-            allEntries = model.manifest.entries.filter { $0.deletedAt == nil && $0.favorite && favoriteIsVisible($0) }
-        } else if let folderID = model.selectedFolderID {
-            allEntries = model.activeEntriesForDisplay(in: folderID)
-        } else {
-            // Home view — all non-deleted entries not in folders with cover entries, not comics in series folders
-            let coverEntryIDs = Set(model.currentFolders.compactMap(\.coverEntryID))
-            let foldersByID = model.foldersByIDForView
-            allEntries = model.manifest.entries.filter { entry in
-                guard entry.deletedAt == nil, !coverEntryIDs.contains(entry.id) else { return false }
-                if entry.kind == .comic, mangaSeriesFolder(for: entry) != nil { return false }
-                guard let folderID = entry.folderID else { return true }
-                // The privacy index is updated synchronously while the heavier
-                // folder/search index rebuilds in the background. Unknown folders
-                // therefore fail through the privacy policy instead of flashing
-                // hidden content during launch or a manifest update.
-                guard let folder = foldersByID[folderID] else {
-                    return model.entryCanAppearInAggregate(entry)
-                }
-                return favoriteIsVisible(entry) && folder.name != "Input"
-            }
-        }
-        let entries = allEntries.filter { entry in
-            switch mediaFilter {
-            case .all: true
-            case .images: entry.kind == .photo
-            case .videos: entry.kind == .video
-            case .links: entry.kind == .link
-            case .documents: entry.kind == .document || entry.kind == .other || entry.kind == .comic || entry.kind == .ebook
-            }
-        }
-        let sorted: [VaultEntry]
-        if !entries.isEmpty, entries.allSatisfy({ $0.kind == .comic }) {
-            sorted = entries.sorted {
-                let lhs = $0.bookChapter ?? $0.bookVolume ?? .greatestFiniteMagnitude
-                let rhs = $1.bookChapter ?? $1.bookVolume ?? .greatestFiniteMagnitude
-                if lhs != rhs { return lhs < rhs }
-                return $0.originalName.localizedStandardCompare($1.originalName) == .orderedAscending
-            }
-        } else {
-            sorted = switch sortOrder {
-            case .newest: entries.sorted { $0.importedAt > $1.importedAt }
-            case .oldest: entries.sorted { $0.importedAt < $1.importedAt }
-            case .name: entries.sorted { $0.originalName.localizedStandardCompare($1.originalName) == .orderedAscending }
-            case .size: entries.sorted { $0.plainByteCount > $1.plainByteCount }
-            }
-        }
-
-        return sorted
-    }
+    private var filteredEntries: [VaultEntry] { renderedQueryResult?.entries ?? [] }
 
     private func rebuildFilteredEntrySnapshot() {
+        let key = filterSnapshotKey
+        if let displayedFilterKey, displayedFilterKey.visibilityRevision != key.visibilityRevision {
+            isSelecting = false
+            selectedIDs.removeAll()
+            selectionOrder.removeAll()
+        }
         guard !isSelecting else { return }
-        let rebuilt = makeFilteredEntries()
-        // Background completions (thumbnail backfills especially) advance
-        // `libraryRevision` without changing what this scope displays. Only
-        // publish a genuinely different collection so the grid is not rebuilt
-        // underneath an open context menu or a scroll in progress.
-        guard rebuilt != filteredEntrySnapshot else { return }
-        filteredEntrySnapshot = rebuilt
-    }
-
-    /// Suggestions teach the scoped-token syntax and expose tags, which were
-    /// previously writable but not browsable anywhere in the app.
-    @ViewBuilder
-    private var searchSuggestionContent: some View {
-        let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            Section("Filters") {
-                ForEach(Self.searchFilterHints, id: \.token) { hint in
-                    Label("\(hint.token)  \(hint.detail)", systemImage: hint.symbol)
-                        .searchCompletion(hint.token)
-                }
+        guard requestedFilterKey != key else { return }
+        let previousKey = displayedFilterKey
+        requestedFilterKey = key
+        filterTask?.cancel()
+        filterGeneration &+= 1
+        let generation = filterGeneration
+        if let previousKey, previousKey.libraryRevision != key.libraryRevision
+            || previousKey.visibilityRevision != key.visibilityRevision
+            || previousKey.searchRevision != key.searchRevision {
+            filterCache.removeAll()
+        }
+        if let previousKey, previousKey.visibilityRevision != key.visibilityRevision {
+            renderedQueryResult = nil
+        }
+        if let cached = filterCache.value(for: key) {
+            applyFilteredSnapshot(cached, key: key)
+            return
+        }
+        let snapshot = model.libraryQuerySnapshot
+        let media = mediaFilter
+        let order = sortOrder
+        let group = grouping
+        let worker = Task.detached(priority: .userInitiated) {
+            #if DEBUG
+            if ProcessInfo.processInfo.arguments.contains("-ui-testing-content"),
+               ProcessInfo.processInfo.environment["UI_TEST_FOLDER_QUERY_DELAY"] == "1" {
+                do { try await Task.sleep(for: .milliseconds(600)) }
+                catch { return nil as VaultLibraryQueryResult? }
             }
-            let tags = Array(model.visibleTagCounts.prefix(8))
-            if !tags.isEmpty {
-                Section("Tags") {
-                    ForEach(tags, id: \.tag) { entry in
-                        Label("\(entry.tag)  ·  \(entry.count)", systemImage: "tag")
-                            .searchCompletion("tag:\(entry.tag)")
-                    }
-                }
+            #endif
+            if !key.searchQuery.isEmpty {
+                do { try await Task.sleep(for: .milliseconds(120)) }
+                catch { return nil as VaultLibraryQueryResult? }
             }
-        } else {
-            let lowered = trimmed.localizedLowercase
-            let matchingTags = model.visibleTagCounts
-                .filter { $0.tag.localizedLowercase.contains(lowered) }
-                .prefix(6)
-            if !matchingTags.isEmpty {
-                Section("Tags") {
-                    ForEach(Array(matchingTags), id: \.tag) { entry in
-                        Label("\(entry.tag)  ·  \(entry.count)", systemImage: "tag")
-                            .searchCompletion("tag:\(entry.tag)")
-                    }
-                }
+            guard !Task.isCancelled else { return nil }
+            let result = snapshot.build(folderID: key.folderID, favorites: key.favorites,
+                                        mediaFilter: media, sortOrder: order, search: key.searchQuery, grouping: group)
+            guard !Task.isCancelled else { return nil }
+            return result
+        }
+        filterTask = Task {
+            let result = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
             }
+            guard !Task.isCancelled, generation == filterGeneration, !isSelecting,
+                  let result else { return }
+            filterCache.insert(result, for: key)
+            applyFilteredSnapshot(result, key: key)
         }
     }
 
-    private static let searchFilterHints: [(token: String, detail: String, symbol: String)] = [
-        ("kind:video", "only videos", "play.rectangle"),
-        ("kind:photo", "only images", "photo"),
-        ("kind:audio", "only audio", "waveform"),
-        ("kind:link", "only saved links", "link"),
-        ("is:favorite", "favorites only", "star"),
-        ("is:text", "items with recognized text", "text.viewfinder"),
-        ("tag:", "match a tag", "tag"),
-        ("author:", "match a book author", "person"),
-        ("folder:", "match a folder path", "folder"),
-        ("text:", "search recognized text only", "doc.text.magnifyingglass")
+    private func applyFilteredSnapshot(_ result: VaultLibraryQueryResult, key: FilterSnapshotKey) {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            displayedFilterKey = key
+            renderedQueryResult = result
+        }
+    }
+
+    private var isFolderSnapshotReady: Bool {
+        guard let displayedFilterKey else { return false }
+        let key = filterSnapshotKey
+        return displayedFilterKey.folderID == key.folderID
+            && displayedFilterKey.favorites == key.favorites
+            && displayedFilterKey.visibilityRevision == key.visibilityRevision
+    }
+
+    private var searchFilterPills: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                Menu {
+                    ForEach(Self.searchFilters, id: \.filter) { item in
+                        Button {
+                            changeMediaFilter(item.filter)
+                        } label: {
+                            Label(item.title, systemImage: mediaFilter == item.filter ? "checkmark" : item.icon)
+                        }
+                        .accessibilityIdentifier("SearchFilter-\(item.filter.rawValue)")
+                    }
+                } label: {
+                    Label("Filter", systemImage: "line.3.horizontal.decrease")
+                        .font(.subheadline.weight(.semibold))
+                        .vaultCompactPillLabel()
+                }
+                .buttonStyle(.glass)
+                .tint(mediaFilter == .all ? .primary : highlightColor.color)
+                .accessibilityIdentifier("SearchFilterMenu")
+                Menu {
+                    if model.selectedFolderID != nil {
+                        Button {
+                            searchAllFiles = false
+                        } label: {
+                            Label("This Folder", systemImage: searchAllFiles ? "folder" : "checkmark")
+                        }
+                    }
+                    Button {
+                        searchAllFiles = true
+                    } label: {
+                        Label("All Files", systemImage: searchAllFiles || model.selectedFolderID == nil ? "checkmark" : "square.grid.2x2")
+                    }
+                } label: {
+                    Label("Search", systemImage: "magnifyingglass")
+                        .font(.subheadline.weight(.semibold))
+                        .vaultCompactPillLabel()
+                }
+                .buttonStyle(.glass)
+                .accessibilityIdentifier("SearchScopeMenu")
+
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+        }
+        .accessibilityIdentifier("SearchFilterPills")
+    }
+
+    private static let searchFilters: [(filter: StorageMediaFilter, title: String, icon: String)] = [
+        (.all, "All", "square.grid.2x2"),
+        (.images, "Images", "photo"),
+        (.videos, "Videos", "video"),
+        (.links, "Links", "link"),
+        (.documents, "Documents", "doc"),
+        (.audio, "Audio", "waveform"),
+        (.notes, "Notes", "note.text"),
+        (.wallets, "Wallets", "bitcoinsign.circle")
     ]
 
     private var viewMode: StorageViewMode {
-        StorageViewMode(rawValue: scopePreferences[preferenceScopeKey]?.viewMode ?? "") ?? .grid
+        StorageViewMode(rawValue: scopePreferences[renderedPreferenceScopeKey]?.viewMode ?? "") ?? .grid
     }
     private var sortOrder: StorageSortOrder {
         StorageSortOrder(rawValue: scopePreferences[preferenceScopeKey]?.sortOrder ?? "") ?? .newest
     }
-    private var mediaFilter: StorageMediaFilter { StorageMediaFilter(rawValue: mediaFilterRaw) ?? .all }
+    private var mediaFilter: StorageMediaFilter {
+        StorageMediaFilter(rawValue: scopePreferences[preferenceScopeKey]?.mediaFilter ?? "") ?? .all
+    }
+
     private var filterSnapshotKey: FilterSnapshotKey {
         FilterSnapshotKey(
             libraryRevision: model.libraryRevision,
-            folderID: model.selectedFolderID,
-            favorites: viewingFavorites,
-            mediaFilter: mediaFilterRaw,
+            searchRevision: hasSearchQuery ? model.searchRevision : 0,
+            visibilityRevision: model.visibilityRevision,
+            sortOrder: sortOrder.rawValue,
+            grouping: grouping.rawValue,
+            folderID: hasSearchQuery && searchAllFiles ? nil : model.selectedFolderID,
+            favorites: viewingFavorites || viewingFolderFavorites,
+            mediaFilter: mediaFilter.rawValue,
             searchQuery: searchText
         )
     }
     private var selectionScopeKey: SelectionScopeKey {
         SelectionScopeKey(
             folderID: model.selectedFolderID,
-            favorites: viewingFavorites,
-            mediaFilter: mediaFilterRaw,
-            searchQuery: searchText
+            favorites: viewingFavorites || viewingFolderFavorites,
+            mediaFilter: mediaFilter.rawValue,
+            searchQuery: searchText,
+            viewingTrash: viewingTrash,
+            trashFolderID: selectedTrashFolderID
         )
     }
     private var libraryLocationID: String {
@@ -603,9 +1127,36 @@ struct VaultHomeView: View {
     private var grouping: StorageGrouping {
         StorageGrouping(rawValue: scopePreferences[preferenceScopeKey]?.grouping ?? "") ?? .none
     }
-    private var favoriteEntries: [VaultEntry] { filteredEntries.filter(\.favorite) }
-    private var regularEntries: [VaultEntry] { filteredEntries.filter { !$0.favorite } }
+    private var renderedPreferenceScopeKey: String {
+        guard let displayedFilterKey else { return preferenceScopeKey }
+        if displayedFilterKey.favorites && displayedFilterKey.folderID == nil { return "favorites" }
+        return displayedFilterKey.folderID.map { "folder:" + $0.uuidString } ?? "all"
+    }
+    private var renderedGrouping: StorageGrouping {
+        StorageGrouping(rawValue: displayedFilterKey?.grouping ?? "") ?? .none
+    }
+    private var orderedEntries: [VaultEntry] { renderedQueryResult?.orderedEntries ?? [] }
+    private var dashboardItems: [AllDashboardItem] { renderedQueryResult?.dashboard ?? [] }
     private var selectedEntries: [VaultEntry] { filteredEntries.filter { selectedIDs.contains($0.id) } }
+    private var trashSelectionEntryIDs: [VaultEntry] { currentTrashEntries.filter { selectedTrashEntryIDs.contains($0.id) } }
+    private var trashSelectionCount: Int { selectedTrashEntryIDs.count + selectedTrashSubfolderIDs.count }
+    private var allTrashVisibleSelected: Bool {
+        let allFolderIDs = Set(currentTrashFolders.map(\.id))
+        let allEntryIDs = Set(currentTrashEntries.map(\.id))
+        return !allFolderIDs.isEmpty || !allEntryIDs.isEmpty
+            ? (selectedTrashSubfolderIDs == allFolderIDs && selectedTrashEntryIDs == allEntryIDs)
+            : false
+    }
+    private var trashSelectionScopeKey: SelectionScopeKey {
+        SelectionScopeKey(
+            folderID: nil,
+            favorites: false,
+            mediaFilter: "trash",
+            searchQuery: "",
+            viewingTrash: true,
+            trashFolderID: selectedTrashFolderID
+        )
+    }
     private var selectedEntriesAreAllHidden: Bool {
         !selectedEntries.isEmpty && selectedEntries.allSatisfy(model.entryIsInHiddenFolder)
     }
@@ -638,62 +1189,10 @@ struct VaultHomeView: View {
     }
 
     private var allDashboardItems: [AllDashboardItem] {
-        let mangaItems: [AllDashboardItem]
-        switch mediaFilter {
-        case .all, .documents:
-            mangaItems = allMangaFolders.map(AllDashboardItem.manga)
-        case .images, .videos, .links:
-            mangaItems = []
-        }
-        let items = filteredEntries.map(AllDashboardItem.entry) + mangaItems
-        return items.sorted { lhs, rhs in
-            switch sortOrder {
-            case .newest:
-                return dashboardDate(lhs) > dashboardDate(rhs)
-            case .oldest:
-                return dashboardDate(lhs) < dashboardDate(rhs)
-            case .name:
-                return dashboardName(lhs).localizedStandardCompare(dashboardName(rhs)) == .orderedAscending
-            case .size:
-                let lhsSize: Int64 = switch lhs {
-                case .entry(let entry): entry.plainByteCount
-                case .manga(let folder): model.plainByteCount(in: folder)
-                }
-                let rhsSize: Int64 = switch rhs {
-                case .entry(let entry): entry.plainByteCount
-                case .manga(let folder): model.plainByteCount(in: folder)
-                }
-                return lhsSize > rhsSize
-            }
-        }
+        return dashboardItems
     }
 
-    private func dashboardDate(_ item: AllDashboardItem) -> Date {
-        switch item {
-        case .entry(let entry): entry.importedAt
-        case .manga(let folder): folder.createdAt
-        }
-    }
-
-    private func dashboardName(_ item: AllDashboardItem) -> String {
-        switch item {
-        case .entry(let entry): entry.originalName
-        case .manga(let folder): folder.name
-        }
-    }
-
-    private var entryGroups: [StorageEntryGroup] {
-        guard grouping != .none else { return [] }
-        var order: [String] = []
-        var titles: [String: String] = [:]
-        var values: [String: [VaultEntry]] = [:]
-        for entry in filteredEntries {
-            let group = groupIdentity(for: entry)
-            if values[group.id] == nil { order.append(group.id); titles[group.id] = group.title }
-            values[group.id, default: []].append(entry)
-        }
-        return order.map { StorageEntryGroup(id: $0, title: titles[$0] ?? $0, entries: values[$0] ?? []) }
-    }
+    private var entryGroups: [StorageEntryGroup] { renderedQueryResult?.groups ?? [] }
 
     private func favoriteIsVisible(_ entry: VaultEntry) -> Bool {
         model.entryCanAppearInAggregate(entry)
@@ -714,7 +1213,7 @@ struct VaultHomeView: View {
     }
     private var visibleFolders: [VaultFolder] {
         let accessible = model.currentFolders.filter {
-            !model.folderIsInHiddenHierarchy($0) || showHiddenFolders || $0.id == model.selectedFolderID
+            !model.folderIsInHiddenHierarchy($0)
         }
         // The primary pill row is a stable top-level directory row. Nested folders
         // are rendered by FolderPillBar in separate rows and are never promoted here.
@@ -724,13 +1223,13 @@ struct VaultHomeView: View {
         return accessible.filter { model.folder($0, matchesSearch: query) }.sortedByUserOrder()
     }
 
-    /// The folder navigator is rendered as a sibling above the library scroll
-    /// view. Keeping it outside the vertical scroll view's gesture hierarchy
-    /// prevents an in-progress or displaced vertical pan from cancelling a pill
-    /// button's release action.
     private var folderPillBar: some View {
         FolderPillBar(
             folders: visibleFolders,
+            hiddenFolders: showHiddenFolders ? model.currentFolders.filter { folder in
+                folder.hiddenFolder && !model.currentFolders.contains { $0.id == folder.parentID && model.folderIsInHiddenHierarchy($0) }
+            }.sortedByUserOrder() : [],
+            revealHiddenFolders: toggleHiddenFolderVisibility,
             allFolders: model.currentFolders.filter {
                 showHiddenFolders || !model.folderIsInHiddenHierarchy($0)
             },
@@ -738,14 +1237,60 @@ struct VaultHomeView: View {
             smbMounts: smbController.mounts,
             selectedSMBMountID: smbController.selectedMountID,
             viewingFavorites: viewingFavorites,
+            isViewingFolderFavorites: viewingFolderFavorites,
+            showsFavoritesPill: favoritesAvailableInScope,
+            exitFolderFavorites: {
+                withAnimation(.snappy) { viewingFolderFavorites = false }
+            },
+            mediaFilter: mediaFilter,
+            viewingTrash: viewingTrash,
             trashCount: model.trashedEntries.count,
             folderCounts: model.folderItemCounts,
-            selectHome: { withAnimation(.snappy) { smbController.deselect(); viewingFavorites = false; model.goHome() } },
-            selectFavorites: { withAnimation(.snappy) { smbController.deselect(); viewingFavorites = true; model.goHome() } },
-            selectFolder: { smbController.deselect(); viewingFavorites = false; requestOpenFolder($0) },
+            bunkrAlbums: bunkrAlbumPills,
+            selectedBunkrAlbumID: bunkrLocation?.entry.id,
+            selectBunkrAlbum: { album in
+                if bunkrLocation?.entry.id == album.id {
+                    closeBunkrAlbum()
+                } else if let entry = model.entry(withID: album.id) {
+                    openBunkrAlbum(entry: entry, url: album.url)
+                }
+            },
+            selectHome: {
+                closeBunkrAlbum()
+                withAnimation(.snappy) { smbController.deselect(); viewingFavorites = false; viewingTrash = false; model.goHome(); changeMediaFilter(.all) }
+                endTrashSelection()
+            },
+            selectFavorites: {
+                closeBunkrAlbum()
+                smbController.deselect()
+                endTrashSelection()
+                if model.selectedFolderID != nil {
+                    withAnimation(.snappy) {
+                        viewingFavorites = false
+                        viewingFolderFavorites.toggle()
+                    }
+                } else {
+                    withAnimation(.snappy) {
+                        viewingFolderFavorites = false
+                        viewingFavorites = true
+                        viewingTrash = false
+                        model.goHome()
+                    }
+                }
+            },
+            selectFolder: {
+                closeBunkrAlbum()
+                smbController.deselect()
+                viewingFavorites = false
+                viewingTrash = false
+                endTrashSelection()
+                requestOpenFolder($0)
+            },
             selectSMBMount: { mount in
+                closeBunkrAlbum()
                 withAnimation(.snappy) {
                     viewingFavorites = false
+                    viewingTrash = false
                     model.goHome()
                     smbController.select(mount)
                 }
@@ -753,7 +1298,18 @@ struct VaultHomeView: View {
             refreshSMBMount: { mount in Task { await smbController.refresh(mountID: mount.id, path: mount.rootPath) } },
             editSMBMount: { editingSMBMount = $0 },
             removeSMBMount: { smbMountPendingRemoval = $0 },
-            openTrash: { showTrash = true },
+            openTrash: {
+                closeBunkrAlbum()
+                withAnimation(.snappy) {
+                    smbController.deselect()
+                    viewingFavorites = false
+                    viewingTrash = true
+                    selectedTrashFolderID = nil
+                    model.goHome()
+                }
+                endSelection()
+                endTrashSelection()
+            },
             changeIcon: model.changeFolderIcon,
             showingHiddenFolders: showHiddenFolders,
             reorderFolders: applyFolderReorder,
@@ -761,7 +1317,7 @@ struct VaultHomeView: View {
             moveFolder: model.moveFolder,
             canMoveFolder: model.canMoveFolder,
             organizeInput: { _ in Task { await model.organizeInputBySource() } },
-            deleteFolder: { folderPendingDeletion = $0 },
+            moveFolderToTrash: { folderPendingDeletion = $0 },
             dropEntries: { entryIDs, destinationFolderID in
                 if model.currentFolders.first(where: { $0.id == destinationFolderID })?.hiddenFolder == true {
                     Task {
@@ -779,40 +1335,25 @@ struct VaultHomeView: View {
             }
         )
         .frame(maxWidth: .infinity)
-        .background {
-            GeometryReader { proxy in
-                Color.clear.preference(key: FolderPillBarHeightKey.self, value: proxy.size.height)
-                    .allowsHitTesting(false)
-            }
-        }
         .allowsHitTesting(true)
-        .zIndex(10)
+    }
+
+    private var rootAndFolderPillBars: some View {
+        folderPillBar
     }
 
     private var emptyStateDescription: String {
         if mediaFilter == .all {
-            return "Add photos, videos, links, or documents. They are saved locally first, then synced to iCloud."
+            return "Add photos, videos, links, documents, or a Bitcoin wallet. They are saved locally first, then synced to iCloud."
         }
         return "There aren’t any \(mediaFilterTitle.lowercased()) in this location."
     }
 
-    private var hasActivityErrors: Bool {
-        model.entryTransferState.operations.contains(where: { $0.isError })
-    }
-
     private var activityToolbarButton: some View {
-        Button {
-            withAnimation(.snappy) { showStatusTooltip.toggle() }
-        } label: {
-            HStack(spacing: 4) {
-                if model.entryTransferState.activeOperationCount > 0 {
-                    ProgressView().controlSize(.mini)
-                }
-                Image(systemName: hasActivityErrors ? "exclamationmark.triangle.fill" : "clock.arrow.circlepath")
-                    .foregroundStyle(hasActivityErrors ? Color.orange : Color.secondary)
-            }
+        NotificationsButton(transferState: model.entryTransferState) {
+            showStatusTooltip = false
+            showOperationsLog = true
         }
-        .accessibilityLabel("Activity Log")
     }
 
     private var selectionOptionsMenu: some View {
@@ -825,19 +1366,17 @@ struct VaultHomeView: View {
         .accessibilityLabel("Selected item options")
     }
 
-    private var editToolbarButton: some View {
-        Button {
-            if !shelfFolders.isEmpty {
-                showMangaReadingManager = true
-            } else {
-                beginSelection()
-            }
-        } label: {
-            Image(systemName: "checkmark.circle")
+    private func selectItems() {
+        if viewingTrash {
+            beginTrashSelection()
+        } else if !shelfFolders.isEmpty {
+            showMangaReadingManager = true
+        } else {
+            beginSelection()
         }
-        .accessibilityLabel("Edit")
-        .disabled(filteredEntries.isEmpty && shelfFolders.isEmpty)
     }
+
+    private var isTrashSelectAllDisabled: Bool { currentTrashFolders.isEmpty && currentTrashEntries.isEmpty }
 
     @ViewBuilder
     private var scrollBodyContent: some View {
@@ -847,18 +1386,15 @@ struct VaultHomeView: View {
                     if let url = await smbController.download(item) { previewURL = url }
                 }
             }
-        } else if isPreparingSearch {
-            VStack(spacing: 12) {
-                ProgressView()
-                Text("Preparing private search…")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.top, 90)
-        } else if viewingFavorites {
+        } else if viewingTrash {
+            trashContent
+        } else if renderedQueryResult == nil || (!isFolderSnapshotReady && filteredEntries.isEmpty && dashboardItems.isEmpty) {
+            ProgressView()
+                .frame(maxWidth: .infinity)
+                .padding(.top, 80)
+        } else if displayedFilterKey?.favorites == true {
             favoritesCombinedContent
-        } else if model.selectedFolderID == nil {
+        } else if displayedFilterKey?.folderID == nil {
             allDashboardContent
         } else if !shelfFolders.isEmpty {
             mangaShelfContent
@@ -885,9 +1421,10 @@ struct VaultHomeView: View {
                     Label("Add Items", systemImage: "plus")
                 }
                 .buttonStyle(.glassProminent)
+                .tint(highlightColor.color)
             } else {
                 Button("Show All") {
-                    withAnimation(.snappy) { mediaFilterRaw = StorageMediaFilter.all.rawValue }
+                    withAnimation(.snappy) { changeMediaFilter(.all) }
                 }
                 .buttonStyle(.glass)
             }
@@ -957,11 +1494,12 @@ struct VaultHomeView: View {
     }
 
     private var shelfFolders: [VaultFolder] {
-        if viewingFavorites {
+        if displayedFilterKey?.favorites == true, displayedFilterKey?.folderID != nil { return [] }
+        if displayedFilterKey?.favorites == true {
             return model.currentFolders.filter { $0.favorite && folderIsVisibleInDashboard($0) }
                 .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         }
-        guard let selected = model.selectedFolderID,
+        guard let selected = displayedFilterKey?.folderID,
               model.currentFolders.first(where: { $0.id == selected })?.name.caseInsensitiveCompare("Manga") == .orderedSame else { return [] }
         return model.currentFolders
             .filter { $0.parentID == selected && folderIsVisibleInDashboard($0) }
@@ -1026,86 +1564,169 @@ struct VaultHomeView: View {
             }
     }
 
-    private var librarySurface: some View {
-        ScrollViewReader { proxy in
-            ZStack(alignment: .top) {
-                ScrollView {
-                    Color.clear
-                        .frame(height: 0)
-                        .id("library-scroll-top")
-                    scrollBodyContent
-                }
-                .safeAreaPadding(.top, folderPillBarHeight + 8)
-                .sensoryFeedback(.selection, trigger: selectedIDs)
-                .background(Color(.systemBackground))
+    private var bunkrAlbumScanKey: String {
+        [model.isUnlocked.description, model.libraryRevision.description, model.selectedFolderID?.uuidString ?? "root", String(bunkrAlbumCandidates.count)].joined(separator: "-")
+    }
 
-                // This must remain a sibling of the vertical ScrollView. An
-                // overlay modifier on ScrollView still participates in that
-                // scroll view's gesture arena and can receive a press animation
-                // while its Button action is cancelled before release.
-                folderPillBar
-            }
-            .onChange(of: libraryLocationID) { _, _ in
-                Task { @MainActor in
-                    // Wait for the newly selected folder's content snapshot to
-                    // enter the scroll view before resetting its position.
-                    await Task.yield()
-                    proxy.scrollTo("library-scroll-top", anchor: .top)
-                }
+    private var bunkrAlbumCandidates: [VaultEntry] {
+        guard !isBrowsingSMB, !viewingFavorites, !viewingTrash else { return [] }
+        return model.manifest.entries.filter {
+            $0.deletedAt == nil && $0.kind == .link && $0.folderID == model.selectedFolderID
+        }
+    }
+
+    private var bunkrAlbumPills: [BunkrAlbumPill] {
+        bunkrAlbumCandidates.compactMap { entry in
+            guard let url = bunkrAlbumURLs[entry.id] else { return nil }
+            let name = [entry.linkTitle, entry.originalName]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first(where: { !$0.isEmpty }) ?? "Bunkr"
+            return BunkrAlbumPill(id: entry.id, name: name, url: url)
+        }
+    }
+
+    private func refreshBunkrAlbumLinks() async {
+        var resolved: [UUID: URL] = [:]
+        for entry in bunkrAlbumCandidates {
+            if let url = await model.bunkrSourceURL(for: entry) {
+                resolved[entry.id] = url
             }
         }
-        .onPreferenceChange(FolderPillBarHeightKey.self) { height in
-            guard abs(folderPillBarHeight - height) > 0.5 else { return }
-            folderPillBarHeight = height
+        bunkrAlbumURLs = resolved
+    }
+
+    private func openBunkrAlbum(entry: VaultEntry, url: URL) {
+        guard bunkrLocation?.entry.id != entry.id else { return }
+        withAnimation(.snappy) {
+            bunkrLocation = BunkrBrowserRequest(entry: entry, sourceURL: url)
+        }
+    }
+
+    private func closeBunkrAlbum() {
+        guard bunkrLocation != nil else { return }
+        withAnimation(.snappy) { bunkrLocation = nil }
+    }
+
+    @ViewBuilder
+    private var librarySurface: some View {
+        if let request = bunkrLocation {
+            AnyView(
+                VStack(spacing: 0) {
+                    if !hasSearchQuery { rootAndFolderPillBars }
+                    BunkrBrowserView(model: model, request: request)
+                }
+                .background(Color(.systemBackground))
+            )
+        } else {
+        ScrollViewReader { proxy in
+            ScrollView {
+                Color.clear
+                    .frame(height: 0)
+                    .id("library-scroll-top")
+                if !hasSearchQuery { rootAndFolderPillBars }
+                scrollBodyContent
+                    .allowsHitTesting(isBrowsingSMB || viewingTrash || isFolderSnapshotReady)
+                    .transaction { $0.animation = nil }
+                    .background(VaultRangeSelectionGesture(
+                        enabled: isSelecting && model.selectedFolderID != nil,
+                        begin: beginRangeSelection,
+                        change: updateRangeSelection,
+                        end: finishRangeSelection
+                    ))
+            }
+            .sensoryFeedback(.selection, trigger: selectedIDs)
+            .background(Color(.systemBackground))
+            .scrollEdgeEffectHidden(true, for: .top)
+            .onChange(of: libraryLocationID) { _, _ in searchAllFiles = false }
+            .onChange(of: displayedFilterKey?.folderID) { _, _ in
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { proxy.scrollTo("library-scroll-top", anchor: .top) }
+            }
+            }
         }
     }
 
     var body: some View {
         librarySurface
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if hasSearchQuery {
+                searchFilterPills
+            }
+        }
         .quickLookPreview($previewURL)
         .fullScreenCover(item: $imagePreview) { request in
             ImageViewer(model: model, request: request)
         }
-        .fullScreenCover(item: $videoPreview) { request in
-            FullScreenVideoViewer(model: model, request: request)
+        .fullScreenCover(item: $mediaPlayback) { request in
+            MediaPlaybackLoadingView(model: model, request: request)
         }
         .fullScreenCover(item: $pdfReader) { PDFReaderView(model: model, request: $0) }
         .fullScreenCover(item: $comicReader) { ComicReaderView(model: model, request: $0) }
         .fullScreenCover(item: $epubReader) { EPUBReaderView(model: model, request: $0) }
-        .fullScreenCover(item: $socialPostArchive) { SocialPostArchiveView(request: $0) }
-        .navigationTitle(isBrowsingSMB ? smbController.currentTitle : (viewingFavorites ? "Favorites" : (model.currentFolderName ?? "Context")))
+        .fullScreenCover(item: $socialPostArchive) { SocialPostArchiveView(model: model, request: $0) }
+        .fullScreenCover(item: $bitcoinWallet) { BitcoinWalletView(request: $0) }
+        .fullScreenCover(item: $webPageArchive) { WebPageArchiveReaderView(model: model, request: $0) }
+        .task {
+            #if DEBUG
+            if ProcessInfo.processInfo.arguments.contains("-ui-testing"),
+               ProcessInfo.processInfo.environment["UI_TEST_ARCHIVED_WEB_PREVIEW"] == "1" {
+                let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+                let document = WebPageArchiveDocument(version: 1, title: "Saved article", sourceURL: "https://example.com/article", fetchedAt: Date(), paragraphs: ["This is the archived content. It remains above the live website preview."])
+                let entry = VaultEntry(id: UUID(), originalName: "article.contextpage", contentTypeIdentifier: "com.bryce.context.page", importedAt: Date(), plainByteCount: 1, encryptedByteCount: 1, blobName: "fixture", kind: .document)
+                webPageArchive = WebPageArchiveRequest(entry: entry, page: LoadedWebPage(document: document, heroURL: nil, extractionRoot: root))
+            }
+            #endif
+        }
+        .task(id: bunkrAlbumScanKey) {
+            await refreshBunkrAlbumLinks()
+        }
+        .navigationTitle(libraryNavigationTitle)
         .navigationBarTitleDisplayMode(.large)
         .searchable(
             text: $searchText,
-            placement: .navigationBarDrawer(displayMode: .always),
+            placement: .navigationBarDrawer(displayMode: .automatic),
             prompt: "Search files, links, books, and folders"
         )
-        .searchSuggestions {
-            searchSuggestionContent
-        }
         .toolbarBackgroundVisibility(.hidden, for: .navigationBar)
         .toolbar {
-            if (model.selectedFolderID != nil || isBrowsingSMB) && !isSelecting {
+            if (model.selectedFolderID != nil || isBrowsingSMB || bunkrLocation != nil) && !isSelecting {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
-                        withAnimation(.snappy) {
-                            if isBrowsingSMB { smbController.goUp() }
-                            else { model.goUpFolder() }
+                        if bunkrLocation != nil {
+                            closeBunkrAlbum()
+                        } else {
+                            withAnimation(.snappy) {
+                                if isBrowsingSMB { smbController.goUp() }
+                                else if viewingFolderFavorites { viewingFolderFavorites = false }
+                                else { model.goUpFolder() }
+                            }
                         }
                     } label: { Image(systemName: "chevron.left") }
                         .accessibilityLabel("Back")
                 }
             }
 
-            if isSelecting {
+            if isSelectingTrash && viewingTrash {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button(allTrashVisibleSelected ? "Deselect All" : "Select All") {
+                        toggleTrashSelectAll()
+                    }
+                    .disabled(isTrashSelectAllDisabled)
+                    Button("Done") {
+                        endTrashSelection()
+                    }
+                    .fontWeight(.semibold)
+                    .accessibilityLabel("Done Editing Trash")
+                }
+            } else if isSelecting {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button(allVisibleEntriesAreSelected ? "Deselect All" : "Select All") {
                         toggleSelectAll()
                     }
                     .disabled(filteredEntries.isEmpty)
-
                     selectionOptionsMenu
-
                     Button("Done") {
                         endSelection()
                     }
@@ -1113,30 +1734,14 @@ struct VaultHomeView: View {
                     .accessibilityLabel("Done Editing")
                 }
             } else {
-                if model.entryTransferState.activeOperationCount > 0 || !model.entryTransferState.operations.isEmpty {
+                if bunkrLocation == nil {
                     ToolbarItem(placement: .topBarTrailing) {
                         activityToolbarButton
                     }
-                }
-
-                if !isBrowsingSMB {
+                    ToolbarSpacer(.fixed, placement: .topBarTrailing)
                     ToolbarItem(placement: .topBarTrailing) {
-                        Button {
-                            showNewFolderPrompt = true
-                        } label: {
-                            Image(systemName: "folder.badge.plus")
-                        }
-                        .vaultIconActionTarget()
-                        .accessibilityLabel("New Folder")
+                        optionsMenu
                     }
-
-                    ToolbarItem(placement: .topBarTrailing) {
-                        editToolbarButton
-                    }
-                }
-
-                ToolbarItem(placement: .topBarTrailing) {
-                    optionsMenu
                 }
             }
 
@@ -1144,8 +1749,8 @@ struct VaultHomeView: View {
         .photosPicker(
             isPresented: $showPhotoPicker,
             selection: $selectedPhotos,
-            maxSelectionCount: 100,
-            selectionBehavior: .ordered,
+            maxSelectionCount: nil,
+            selectionBehavior: .default,
             matching: .any(of: [.images, .videos]),
             preferredItemEncoding: .current,
             photoLibrary: .shared()
@@ -1185,6 +1790,15 @@ struct VaultHomeView: View {
             rebuildFilteredEntrySnapshot()
             smbController.scheduleAutomaticRefresh()
         }
+        .onChange(of: model.selectedFolderID) { _, _ in viewingFolderFavorites = false }
+        .onChange(of: viewingFavorites) { _, _ in viewingFolderFavorites = false }
+        .onChange(of: viewingTrash) { _, _ in viewingFolderFavorites = false }
+        .onChange(of: smbController.selectedMountID) { _, _ in viewingFolderFavorites = false }
+        .onChange(of: folderFavoritesAvailable) { _, available in
+            if viewingFolderFavorites && !available {
+                withAnimation(.snappy) { viewingFolderFavorites = false }
+            }
+        }
         .onChange(of: model.pendingSearchQuery) { _, query in
             guard let query else { return }
             model.pendingSearchQuery = nil
@@ -1192,9 +1806,19 @@ struct VaultHomeView: View {
             viewingFavorites = false
             searchText = query
         }
+        .onChange(of: model.pendingMangaResume, initial: true) { _, resume in
+            guard let resume else { return }
+            model.pendingMangaResume = nil
+            guard comicReader == nil, var entry = model.entry(withID: resume.entryID), entry.deletedAt == nil else { return }
+            entry.lastPageIndex = resume.page
+            openEntry(entry)
+        }
         .onChange(of: selectionScopeKey) { _, _ in
             endSelection()
             rebuildFilteredEntrySnapshot()
+        }
+        .onChange(of: trashSelectionScopeKey) { _, _ in
+            endTrashSelection()
         }
         .onChange(of: filterSnapshotKey) { _, _ in
             // Background metadata/download completions advance libraryRevision.
@@ -1202,12 +1826,25 @@ struct VaultHomeView: View {
             // dismiss selection or move cells underneath the user's finger.
             rebuildFilteredEntrySnapshot()
         }
+        .onDisappear {
+            openingSelection.invalidate()
+            filterTask?.cancel()
+            requestedFilterKey = nil
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { smbController.scheduleAutomaticRefresh() }
-            if phase == .background || phase == .inactive {
-                if showHiddenFolders { showHiddenFolders = false }
+            if phase == .background || (phase == .inactive && !VaultBiometrics.promptInFlight) {
+                if phase == .background { hiddenFolderAuthenticationID = nil }
+                hideHiddenFolders()
             }
         }
+        .modifier(HomeAlertsModifier(host: self))
+        .modifier(HomeSheetsModifier(host: self))
+    }
+
+    /// The home screen alert stack, split out of body so the Swift type-checker handles each chain independently.
+    fileprivate func applyHomeAlerts<Content: View>(to content: Content) -> some View {
+        content
         .alert("Save Link", isPresented: $showSaveLink) {
             TextField("https://example.com", text: $linkText)
                 .textInputAutocapitalization(.never)
@@ -1224,11 +1861,22 @@ struct VaultHomeView: View {
         .alert("Move Selected Items to Trash?", isPresented: $confirmMoveAllToTrash) {
             Button("Cancel", role: .cancel) {}
             Button("Move to Trash", role: .destructive) {
-                model.moveToTrash(ids: selectedIDs)
+                model.moveToTrash(entryIDs: selectedIDs)
                 endSelection()
             }
         } message: {
             Text("This moves \(selectedIDs.count) selected item\(selectedIDs.count == 1 ? "" : "s") to Trash. Nothing will be permanently deleted.")
+        }
+        .alert("Delete Selected Trash Items?", isPresented: $confirmDeleteTrashSelection) {
+            Button("Cancel", role: .cancel) {}
+            Button("Delete Permanently", role: .destructive) {
+                let entryIDs = selectedTrashEntryIDs
+                let folderIDs = selectedTrashSubfolderIDs
+                endTrashSelection()
+                Task { await model.permanentlyDelete(entryIDs: entryIDs, folderIDs: folderIDs) }
+            }
+        } message: {
+            Text("This permanently deletes \(trashSelectionCount) selected item\(trashSelectionCount == 1 ? "" : "s"). This cannot be undone.")
         }
         .alert(folderUnlockTitle, isPresented: isFolderUnlockPresented) {
             SecureField("6-digit folder PIN", text: $folderUnlockPIN)
@@ -1253,12 +1901,10 @@ struct VaultHomeView: View {
         } message: {
             Text("Enter this folder’s PIN to view its contents.")
         }
-        .modifier(HomeSheetsModifier(host: self))
     }
 
     /// The home screen's sheet/dialog stack, split out of `body` so the Swift
     /// type-checker can handle each chain independently.
-    @ViewBuilder
     fileprivate func applyHomeSheets<Content: View>(to content: Content) -> some View {
         let folderManagement = content
         .sheet(isPresented: $showNewFolderPrompt) {
@@ -1303,18 +1949,40 @@ struct VaultHomeView: View {
             Button("Move Contents to Trash", role: .destructive) {
                 guard let folder = folderPendingDeletion else { return }
                 folderPendingDeletion = nil
-                model.deleteFolder(folder)
+                model.moveToTrash(folderIDs: [folder.id])
             }
         } message: {
             Text("The folder and its subfolders will be removed. Their files will move to Trash and can still be restored.")
         }
 
         let librarySheets = folderManagement
-        .sheet(isPresented: $showTrash) {
-            TrashView(model: model)
-        }
         .sheet(isPresented: $showSettings) {
-            ContextSettingsView(model: model)
+            ContextSettingsView(model: model) {
+                searchText = ""
+                changeMediaFilter(.all)
+                viewingFavorites = false
+                viewingTrash = false
+                smbController.deselect()
+                endTrashSelection()
+                showSettings = false
+            }
+        }
+        .sheet(isPresented: $showBitcoinWalletImport) {
+            BitcoinWalletImportSheet(model: model)
+        }
+        .sheet(item: $noteEditor) { request in
+            SecureNoteEditorView(model: model, request: request)
+        }
+        .sheet(isPresented: $showLinkRotReport) {
+            LinkRotReportView(model: model) { url in
+                safariRequest = SafariRequest(url: url)
+            }
+        }
+        .sheet(isPresented: $showVoiceMemoRecorder) {
+            VoiceMemoRecorderView(model: model)
+        }
+        .sheet(isPresented: $showLinkeeperImport) {
+            LinkeeperImportView(model: model)
         }
         .sheet(isPresented: $showDuplicateReview) {
             DuplicateReviewView(model: model)
@@ -1327,9 +1995,6 @@ struct VaultHomeView: View {
         }
 
         let mediaSheets = librarySheets
-        .sheet(item: $bunkrViewerRequest) { request in
-            BunkrAlbumViewer(model: model, request: request)
-        }
         .sheet(item: $editingMangaFolder) { folder in
             MangaMetadataEditor(folder: folder) { name, data, type in
                 await model.updateMangaMetadata(folder: folder, name: name, coverData: data, contentType: type)
@@ -1343,6 +2008,9 @@ struct VaultHomeView: View {
         }
         .sheet(isPresented: $showMangaReadingManager) {
             MangaLibraryReadingManager(model: model, folders: shelfFolders)
+        }
+        .sheet(isPresented: $showMangaSourceBrowser) {
+            MangaSourceBrowserView(model: model)
         }
         .sheet(isPresented: $showOperationsLog) {
             OperationsLogSheet(transferState: model.entryTransferState)
@@ -1383,8 +2051,18 @@ struct VaultHomeView: View {
             Text("This removes the saved connection and Keychain password. It does not delete anything from the SMB server.")
         }
         let barsAndOverlays = movementSheets
-        .safeAreaBar(edge: .bottom, spacing: 8) {
-            if isSelecting {
+        .safeAreaInset(edge: .bottom, spacing: 8) {
+            if isSelectingTrash && viewingTrash {
+                TrashSelectionActionBar(
+                    selectedCount: trashSelectionCount,
+                    selectAll: { toggleTrashSelectAll() },
+                    restore: {
+                        model.restoreFromTrash(entryIDs: selectedTrashEntryIDs, folderIDs: selectedTrashSubfolderIDs)
+                        endTrashSelection()
+                    },
+                    delete: { confirmDeleteTrashSelection = true }
+                )
+            } else if isSelecting {
                 SelectionActionBar(
                     selectedCount: selectedIDs.count,
                     review: { showSelectedItems = true },
@@ -1404,11 +2082,14 @@ struct VaultHomeView: View {
                         addActions
                     } label: {
                         Image(systemName: "plus")
-                            .vaultIconActionLabel()
+                            .font(.title2.weight(.semibold))
+                            .frame(width: 40, height: 40)
                     }
                     .buttonStyle(.glassProminent)
+                    .tint(highlightColor.color)
                     .buttonBorderShape(.circle)
-                    .vaultIconActionTarget()
+                    .frame(width: 56, height: 56)
+                    .contentShape(Rectangle())
                     .accessibilityLabel("Add")
                 }
                 .padding(.horizontal, 16)
@@ -1435,7 +2116,7 @@ struct VaultHomeView: View {
     }
 
     private var optionsMenu: some View {
-        let editAction: (() -> Void)? = model.selectedFolderID == nil || viewingFavorites
+        let editAction: (() -> Void)? = model.selectedFolderID == nil || viewingFavorites || viewingFolderFavorites
             ? nil
             : { beginEditingCurrentFolder() }
         let createFolderAction: (() -> Void)? = isBrowsingSMB
@@ -1453,38 +2134,48 @@ struct VaultHomeView: View {
         } else {
             organizeInputAction = nil
         }
-        return VaultOptionsMenu(
-            isEditing: false,
-            transferStatus: model.entryTransferState.status,
-            hasTransferProgress: model.entryTransferState.progress != nil,
-            viewMode: viewMode,
-            sortOrder: sortOrder,
-            grouping: grouping,
-            mediaFilter: mediaFilter,
-            selectAll: toggleSelectAll,
-            setViewMode: changeViewMode,
-            setSortOrder: changeSortOrder,
-            setGrouping: changeGrouping,
-            setMediaFilter: changeMediaFilter,
-            createFolder: createFolderAction,
-            editFolder: editAction,
-            hasHiddenFolders: model.currentFolders.contains(where: \.hiddenFolder),
-            showingHiddenFolders: showHiddenFolders,
-            toggleHiddenFolders: toggleHiddenFolderVisibility,
-            downloadFolder: downloadCurrentFolder,
-            processInput: processInputQueue,
-            organizeInput: organizeInputAction,
-            reviewLargeFiles: reviewLargeFiles,
-            refreshSMB: refreshAction,
-            duplicateCount: model.duplicateReviewEntries.count,
-            reviewDuplicates: { showDuplicateReview = true },
-            openSettings: { showSettings = true },
-            lockStorage: model.lock
+        return StableOptionsMenuButton(
+            state: VaultOptionsMenuState(
+                canSelect: viewingTrash ? !isTrashSelectAllDisabled : (!filteredEntries.isEmpty || !shelfFolders.isEmpty),
+                viewMode: viewMode,
+                gridColumnCount: gridColumnCount,
+                sortOrder: sortOrder,
+                grouping: grouping,
+                mediaFilter: mediaFilter,
+                hasCreateFolder: createFolderAction != nil,
+                hasEditFolder: editAction != nil,
+                hasOrganizeInput: organizeInputAction != nil,
+                hasRefreshSMB: refreshAction != nil,
+                duplicateCount: model.duplicateReviewEntries.count,
+                deadLinkCount: model.unreachableLinkCount
+            ),
+            actions: VaultOptionsMenuActions(
+                select: selectItems,
+                setViewMode: changeViewMode,
+                setGridColumnCount: { count in
+                    gridColumnCount = count
+                    changeViewMode(.grid)
+                },
+                setSortOrder: changeSortOrder,
+                setGrouping: changeGrouping,
+                setMediaFilter: changeMediaFilter,
+                createFolder: createFolderAction,
+                editFolder: editAction,
+                downloadFolder: downloadCurrentFolder,
+                processInput: processInputQueue,
+                organizeInput: organizeInputAction,
+                reviewLargeFiles: reviewLargeFiles,
+                refreshSMB: refreshAction,
+                reviewDuplicates: { showDuplicateReview = true },
+                reviewDeadLinks: { showLinkRotReport = true },
+                openSettings: { showSettings = true },
+                lockStorage: model.lock
+            )
         )
     }
 
     private func changeMediaFilter(_ filter: StorageMediaFilter) {
-        mediaFilterRaw = filter.rawValue
+        updateScopePreferences { $0.mediaFilter = filter.rawValue }
     }
 
     private func downloadCurrentFolder() {
@@ -1499,14 +2190,27 @@ struct VaultHomeView: View {
         showLargeFileReview = true
     }
 
-    private func toggleHiddenFolderVisibility() {
-        if showHiddenFolders {
-            withAnimation(.snappy) { showHiddenFolders = false }
-            return
+    private func hideHiddenFolders() {
+        if let folderID = model.selectedFolderID, let folder = model.folder(withID: folderID), model.folderIsInHiddenHierarchy(folder) {
+            model.goHome()
+            changeMediaFilter(.all)
+            viewingFavorites = false
+            viewingTrash = false
+            smbController.deselect()
+            endSelection()
         }
+        showHiddenFolders = false
+    }
+
+    private func toggleHiddenFolderVisibility() {
+        guard !showHiddenFolders, hiddenFolderAuthenticationID == nil else { return }
+        let requestID = UUID()
+        hiddenFolderAuthenticationID = requestID
         Task {
             let authenticated = await VaultBiometrics.authenticateHiddenFolders()
-            if authenticated { withAnimation(.snappy) { showHiddenFolders = true } }
+            guard hiddenFolderAuthenticationID == requestID else { return }
+            hiddenFolderAuthenticationID = nil
+            if authenticated { showHiddenFolders = true }
         }
     }
 
@@ -1522,7 +2226,7 @@ struct VaultHomeView: View {
             ContentUnavailableView {
                 Label("Storage Is Empty", systemImage: "photo.on.rectangle.angled")
             } description: {
-                Text("Add photos, videos, links, or documents. They are saved locally first, then synced to iCloud.")
+                Text("Add photos, videos, links, documents, or a Bitcoin wallet. They are saved locally first, then synced to iCloud.")
             } actions: {
                 Menu { addActions } label: { Label("Add Items", systemImage: "plus") }
                     .buttonStyle(.glassProminent)
@@ -1531,62 +2235,72 @@ struct VaultHomeView: View {
         } else {
             LazyVStack(alignment: .leading, spacing: 28) {
                 if !recentItems.isEmpty {
-                    entrySectionHeader("Recent", icon: "clock")
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, -8)
-                    GeometryReader { proxy in
-                        let cardWidth = StorageGridMetrics.cardWidth(
-                            containerWidth: proxy.size.width,
-                            minimumWidth: gridMinimumCardWidth
-                        )
-                        ScrollView(.horizontal) {
-                            LazyHStack(spacing: StorageGridMetrics.spacing) {
-                                ForEach(Array(recentItems.prefix(8))) { item in
-                                    switch item {
-                                    case .entry(let entry):
-                                        VaultGridCell(
-                                            model: model,
-                                            syncState: model.entryTransferState.entrySyncState,
-                                            entry: entry,
-                                            isSelected: false,
-                                            isSelecting: false
-                                        ) { openEntry(entry) }
-                                        .frame(width: cardWidth)
-                                        .accessibilityIdentifier("RecentEntry-\(entry.id.uuidString)")
-                                        .contextMenu {
-                                            entryContextMenu(entry) { removeFromRecent(item) }
-                                        }
-                                    case .manga(let folder):
-                                        MangaShelfGridCell(model: model, folder: folder) { resumeManga(folder) }
-                                            .frame(width: cardWidth)
-                                            .accessibilityIdentifier("RecentManga-\(folder.id.uuidString)")
-                                            .contextMenu {
-                                                mangaFolderContextMenu(folder)
-                                                Divider()
-                                                Button { removeFromRecent(item) } label: {
-                                                    Label("Remove from Recent", systemImage: "clock.badge.xmark")
-                                                }
-                                            }
-                                    }
-                                }
+                    if viewMode == .grid {
+                        LazyVGrid(columns: recentColumns, spacing: 12) {
+                            ForEach(Array(recentItems.prefix(4))) { item in
+                                recentGridItem(item)
                             }
-                            .padding(.horizontal, StorageGridMetrics.horizontalInset)
                         }
                         .accessibilityIdentifier("RecentItems")
-                        .scrollIndicators(.hidden)
-                        .scrollClipDisabled()
+                        .padding(.horizontal, 12)
+                    } else {
+                        LazyVStack(spacing: 0) {
+                            ForEach(Array(recentItems.prefix(8))) { item in
+                                switch item {
+                                case .entry(let entry):
+                                    listEntry(entry) { removeFromRecent(item) }
+                                        .accessibilityIdentifier("RecentEntry-\(entry.id.uuidString)")
+                                case .manga(let folder):
+                                    MangaShelfRow(model: model, folder: folder) { resumeManga(folder) }
+                                        .accessibilityIdentifier("RecentManga-\(folder.id.uuidString)")
+                                        .contextMenu {
+                                            mangaFolderContextMenu(folder)
+                                            Divider()
+                                            Button { removeFromRecent(item) } label: {
+                                                Label("Remove from Recent", systemImage: "clock.badge.xmark")
+                                            }
+                                        }
+                                    Divider().padding(.leading, 76)
+                                }
+                            }
+                        }
+                        .accessibilityIdentifier("RecentItems")
+                        .padding(.horizontal)
+                        .padding(.top, 4)
                     }
-                    .frame(height: StorageGridMetrics.cardHeight)
                 }
                 if !dashboardItems.isEmpty {
-                    VStack(alignment: .leading, spacing: 0) {
-                        entrySectionHeader("All Items", icon: "square.grid.2x2")
-                            .padding(.horizontal, 16)
-                        allDashboardItemsContent(dashboardItems)
-                    }
+                    allDashboardItemsContent(dashboardItems)
                 }
             }
             .padding(.top, 12)
+        }
+    }
+
+    @ViewBuilder
+    private func recentGridItem(_ item: RecentDashboardItem) -> some View {
+        switch item {
+        case .entry(let entry):
+            VaultRecentRow(
+                model: model,
+                syncState: model.entryTransferState.entrySyncState,
+                entry: entry
+            ) { openEntry(entry) }
+                .accessibilityIdentifier("RecentEntry-\(entry.id.uuidString)")
+                .vaultItemContextMenu(entryContextMenu(entry, removeFromRecent: { removeFromRecent(item) }))
+        case .manga(let folder):
+            VaultRecentMangaRow(
+                model: model,
+                folder: folder
+            ) { resumeManga(folder) }
+                .accessibilityIdentifier("RecentManga-\(folder.id.uuidString)")
+                .contextMenu {
+                    mangaFolderContextMenu(folder)
+                    Divider()
+                    Button { removeFromRecent(item) } label: {
+                        Label("Remove from Recent", systemImage: "clock.badge.xmark")
+                    }
+                }
         }
     }
 
@@ -1605,7 +2319,7 @@ struct VaultHomeView: View {
                                 entry: entry,
                                 progress: model.readingProgress(for: entry)
                             ) { openEntry(entry) }
-                            .contextMenu { entryContextMenu(entry) }
+                            .vaultItemContextMenu(entryContextMenu(entry))
                         }
                     }
                     .padding(.horizontal, StorageGridMetrics.horizontalInset)
@@ -1658,22 +2372,20 @@ struct VaultHomeView: View {
     @ViewBuilder
     private var favoritesCombinedContent: some View {
         if shelfFolders.isEmpty && filteredEntries.isEmpty {
-            ContentUnavailableView(
-                "No Favorites",
-                systemImage: "star",
-                description: Text("Favorite folders and items appear here.")
-            )
+        ContentUnavailableView(
+            "No Favorites",
+            systemImage: "star",
+            description: Text(viewingFolderFavorites
+                ? "Items you favorite in this folder appear here."
+                : "Favorite folders and items appear here.")
+        )
             .padding(.top, 80)
         } else {
             LazyVStack(alignment: .leading, spacing: 18) {
                 if !shelfFolders.isEmpty {
-                    entrySectionHeader("Folders", icon: "folder.fill")
-                        .padding(.horizontal, 16)
                     mangaShelfContent
                 }
                 if !filteredEntries.isEmpty {
-                    entrySectionHeader("Items", icon: "star.fill")
-                        .padding(.horizontal, 16)
                     entryContent
                 }
             }
@@ -1704,23 +2416,213 @@ struct VaultHomeView: View {
         }
     }
 
+    /// Folders directly under the trashed folder currently being browsed, or
+    /// (when browsing the trash root) trashed folders whose parent isn't
+    /// itself trashed — so a series and its subfolders aren't both listed
+    /// at the top level.
+    private var currentTrashFolders: [VaultFolder] {
+        let trashed = model.trashedFolders
+        let trashedIDs = Set(trashed.map(\.id))
+        let scoped: [VaultFolder]
+        if let selectedTrashFolderID {
+            scoped = trashed.filter { $0.parentID == selectedTrashFolderID }
+        } else {
+            scoped = trashed.filter { folder in
+                guard let parentID = folder.parentID else { return true }
+                return !trashedIDs.contains(parentID)
+            }
+        }
+        return scoped.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    /// Trashed entries belonging to the folder currently being browsed. At
+    /// the trash root this also surfaces entries individually moved to
+    /// Trash whose folder is still live (not itself trashed), since those
+    /// won't appear under any trashed-folder tile.
+    private var currentTrashEntries: [VaultEntry] {
+        if let selectedTrashFolderID {
+            return model.trashedEntries.filter { $0.folderID == selectedTrashFolderID }
+        }
+        let trashedFolderIDs = Set(model.trashedFolders.map(\.id))
+        return model.trashedEntries.filter { entry in
+            guard let folderID = entry.folderID else { return true }
+            return !trashedFolderIDs.contains(folderID)
+        }
+    }
+
+    private var selectedTrashFolder: VaultFolder? {
+        guard let selectedTrashFolderID else { return nil }
+        return model.trashedFolders.first { $0.id == selectedTrashFolderID }
+    }
+
+    private var trashNavigationTitle: String { selectedTrashFolder?.name ?? "Trash" }
+
+    private var libraryNavigationTitle: String {
+        if let albumTitle = bunkrLocation?.albumTitle { return albumTitle }
+        if isBrowsingSMB { return smbController.currentTitle }
+        if viewingTrash { return trashNavigationTitle }
+        if viewingFavorites || viewingFolderFavorites { return "Favorites" }
+        return model.currentFolderName ?? "context"
+    }
+
+    private func openTrashFolder(_ folder: VaultFolder) {
+        if isSelectingTrash {
+            toggleTrashFolder(folder)
+        } else {
+            selectedTrashFolderID = folder.id
+        }
+    }
+
+
+    private func backOutOfTrashFolder() {
+        guard let parentID = selectedTrashFolder?.parentID,
+              model.trashedFolders.contains(where: { $0.id == parentID }) else {
+            selectedTrashFolderID = nil
+            return
+        }
+        selectedTrashFolderID = parentID
+    }
+
+    @ViewBuilder
+    private var trashContent: some View {
+        if currentTrashFolders.isEmpty && currentTrashEntries.isEmpty {
+            ContentUnavailableView(
+                selectedTrashFolder == nil ? "Trash Is Empty" : "\(trashNavigationTitle) Is Empty",
+                systemImage: "trash",
+                description: Text("Deleted items can be restored or permanently removed here.")
+            )
+            .padding(.top, 80)
+        } else {
+            LazyVStack(alignment: .leading, spacing: 18) {
+                if let selectedTrashFolder, !isSelectingTrash {
+                    Button(action: backOutOfTrashFolder) {
+                        Label("Back", systemImage: "chevron.left")
+                    }
+                    .padding(.horizontal, 16)
+                    entrySectionHeader(selectedTrashFolder.name, icon: selectedTrashFolder.displayIconName)
+                        .padding(.horizontal, 16)
+                }
+                if !currentTrashFolders.isEmpty {
+                    trashFolderContent
+                }
+                if !currentTrashEntries.isEmpty {
+                    trashEntryContent
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var trashFolderContent: some View {
+        if viewMode == .grid {
+            LazyVGrid(columns: columns, spacing: 14) {
+                ForEach(currentTrashFolders) { folder in
+                    MangaShelfGridCell(model: model, folder: folder, open: { openTrashFolder(folder) }, isSelected: selectedTrashSubfolderIDs.contains(folder.id), isSelecting: isSelectingTrash)
+                        .contextMenu { trashedFolderContextMenu(folder) }
+                        .id(folder.id)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 12)
+        } else {
+            LazyVStack(spacing: 0) {
+                ForEach(currentTrashFolders) { folder in
+                    MangaShelfRow(model: model, folder: folder, open: { openTrashFolder(folder) }, isSelected: selectedTrashSubfolderIDs.contains(folder.id), isSelecting: isSelectingTrash)
+                        .contextMenu { trashedFolderContextMenu(folder) }
+                        .id(folder.id)
+                    Divider().padding(.leading, 76)
+                }
+            }
+            .padding(.horizontal)
+            .padding(.top, 12)
+        }
+    }
+
+    @ViewBuilder
+    private var trashEntryContent: some View {
+        if viewMode == .grid {
+            LazyVGrid(columns: columns, spacing: 14) {
+                ForEach(currentTrashEntries) { trashGridEntry($0) }
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 12)
+        } else {
+            LazyVStack(spacing: 0) {
+                ForEach(currentTrashEntries) { trashListEntry($0) }
+            }
+            .padding(.horizontal)
+            .padding(.top, 12)
+        }
+    }
+
+    private func trashGridEntry(_ entry: VaultEntry) -> some View {
+        VaultGridCell(model: model, syncState: model.entryTransferState.entrySyncState, entry: entry, isSelected: selectedTrashEntryIDs.contains(entry.id), isSelecting: isSelectingTrash) { activateTrashEntry(entry) }
+            .vaultItemContextMenu(entryContextMenu(entry, trashed: true))
+            .id(entry.id)
+    }
+
+    private func trashListEntry(_ entry: VaultEntry) -> some View {
+        VStack(spacing: 0) {
+            VaultListRow(model: model, syncState: model.entryTransferState.entrySyncState, entry: entry, isSelected: selectedTrashEntryIDs.contains(entry.id), isSelecting: isSelectingTrash) { activateTrashEntry(entry) }
+                .vaultItemContextMenu(entryContextMenu(entry, trashed: true))
+                .background(VaultSelectionMarker(id: entry.id))
+                .id(entry.id)
+            Divider().padding(.leading, 76)
+        }
+    }
+
+    private func trashedFolderContextMenu(_ folder: VaultFolder) -> some View {
+        let entryCount = model.trashedEntries.filter { $0.folderID == folder.id }.count
+        return Group {
+            Section {
+                Label(folder.name, systemImage: folder.displayIconName)
+                Label("\(entryCount) item\(entryCount == 1 ? "" : "s")", systemImage: "books.vertical")
+            }
+            Section {
+                Button { model.restoreFromTrash(folderIDs: [folder.id]) } label: {
+                    Label("Restore", systemImage: "arrow.uturn.backward")
+                }
+                Button(role: .destructive) {
+                    if selectedTrashFolderID == folder.id { backOutOfTrashFolder() }
+                    Task { await model.permanentlyDelete(folderIDs: [folder.id]) }
+                } label: {
+                    Label("Delete Permanently", systemImage: "trash.slash")
+                }
+            }
+        }
+    }
+
     @ViewBuilder
     private var entryContent: some View {
         if viewMode == .grid { gridEntryContent } else { listEntryContent }
     }
 
+    /// Whether the current folder has any live favorites. Drives the
+    /// auto-exit when the last favorite inside a folder is removed while
+    /// browsing that folder's favorites.
+    private var folderFavoritesAvailable: Bool {
+        guard let folderID = model.selectedFolderID else { return false }
+        return model.manifest.entries.contains {
+            $0.deletedAt == nil && !$0.ephemeralDuplicate && $0.folderID == folderID && $0.favorite && mediaFilter.matches($0)
+        }
+    }
+
+    private var favoritesAvailableInScope: Bool {
+        if model.selectedFolderID != nil { return folderFavoritesAvailable }
+        return model.manifest.entries.contains {
+            $0.deletedAt == nil && !$0.ephemeralDuplicate && $0.favorite && favoriteIsVisible($0) && mediaFilter.matches($0)
+        }
+    }
+
     private var gridEntryContent: some View {
         LazyVGrid(columns: columns, spacing: 14) {
-            if grouping != .none {
+            if renderedGrouping != .none {
                 ForEach(entryGroups) { group in
                     Section { ForEach(group.entries) { gridEntry($0) } } header: {
                         entrySectionHeader(group.title, icon: groupingIcon)
                     }
                 }
-            } else if model.selectedFolderID != nil, !favoriteEntries.isEmpty {
-                Section { ForEach(favoriteEntries) { gridEntry($0) } } header: { entrySectionHeader("Favorites", icon: "star.fill") }
-                if !regularEntries.isEmpty { Section { ForEach(regularEntries) { gridEntry($0) } } header: { entrySectionHeader("All Items", icon: "square.grid.2x2") } }
-            } else { ForEach(filteredEntries) { gridEntry($0) } }
+            } else { ForEach(orderedEntries) { gridEntry($0) } }
         }
         .scrollTargetLayout()
         .accessibilityIdentifier("StorageGrid")
@@ -1729,16 +2631,12 @@ struct VaultHomeView: View {
 
     private var listEntryContent: some View {
         LazyVStack(spacing: 0) {
-            if grouping != .none {
+            if renderedGrouping != .none {
                 ForEach(entryGroups) { group in
                     entrySectionHeader(group.title, icon: groupingIcon)
                     ForEach(group.entries) { listEntry($0) }
                 }
-            } else if model.selectedFolderID != nil, !favoriteEntries.isEmpty {
-                entrySectionHeader("Favorites", icon: "star.fill")
-                ForEach(favoriteEntries) { listEntry($0) }
-                if !regularEntries.isEmpty { entrySectionHeader("All Items", icon: "list.bullet"); ForEach(regularEntries) { listEntry($0) } }
-            } else { ForEach(filteredEntries) { listEntry($0) } }
+            } else { ForEach(orderedEntries) { listEntry($0) } }
         }
         .scrollTargetLayout()
         .accessibilityIdentifier("StorageList")
@@ -1762,41 +2660,6 @@ struct VaultHomeView: View {
         }
     }
 
-    private func groupIdentity(for entry: VaultEntry) -> (id: String, title: String) {
-        switch grouping {
-        case .none:
-            return ("all", "All Items")
-        case .date:
-            let calendar = Calendar.autoupdatingCurrent
-            let day = calendar.startOfDay(for: entry.importedAt)
-            let id = day.formatted(.iso8601.year().month().day())
-            if calendar.isDateInToday(day) { return (id, "Today") }
-            if calendar.isDateInYesterday(day) { return (id, "Yesterday") }
-            return (id, day.formatted(date: .abbreviated, time: .omitted))
-        case .type:
-            switch entry.kind {
-            case .photo: return ("images", "Images")
-            case .video: return ("videos", "Videos")
-            case .link: return ("links", "Links")
-            case .comic: return ("manga", "Manga")
-            case .ebook: return ("books", "Books")
-            case .document: return ("documents", "Documents")
-            case .audio: return ("audio", "Audio")
-            case .other: return ("other", "Other")
-            }
-        case .name:
-            let first = entry.originalName.trimmingCharacters(in: .whitespacesAndNewlines).first
-            let title = first.map { String($0).uppercased() } ?? "#"
-            return (title, title)
-        case .size:
-            switch entry.plainByteCount {
-            case ..<(1_000_000): return ("0-small", "Under 1 MB")
-            case ..<(10_000_000): return ("1-medium", "1–10 MB")
-            case ..<(100_000_000): return ("2-large", "10–100 MB")
-            default: return ("3-very-large", "100 MB and Larger")
-            }
-        }
-    }
 
     private var preferenceScopeKey: String {
         if viewingFavorites { return "favorites" }
@@ -1867,17 +2730,14 @@ struct VaultHomeView: View {
                 count: selectedIDs.count,
                 isEnabled: isSelecting && selectedIDs.contains(entry.id) && lastSelectedID == entry.id
             ))
-            .contextMenu {
-                if isSelecting, selectedIDs.contains(entry.id) {
-                    selectionManagementActions
-                } else if !isSelecting {
-                    entryContextMenu(entry)
-                }
+            .vaultItemContextMenu(isSelecting: isSelecting, menu: { entryContextMenu(entry) }) {
+                if selectedIDs.contains(entry.id) { selectionManagementActions }
             }
+            .background(VaultSelectionMarker(id: entry.id))
             .id(entry.id)
     }
 
-    private func listEntry(_ entry: VaultEntry) -> some View {
+    private func listEntry(_ entry: VaultEntry, removeFromRecent: (() -> Void)? = nil) -> some View {
         VStack(spacing: 0) {
             VaultListRow(model: model, syncState: model.entryTransferState.entrySyncState, entry: entry, isSelected: selectedIDs.contains(entry.id), isSelecting: isSelecting) { activate(entry) }
                 .modifier(SelectedEntryDragModifier(
@@ -1886,12 +2746,8 @@ struct VaultHomeView: View {
                     count: selectedIDs.count,
                     isEnabled: isSelecting && selectedIDs.contains(entry.id) && lastSelectedID == entry.id
                 ))
-                .contextMenu {
-                    if isSelecting, selectedIDs.contains(entry.id) {
-                        selectionManagementActions
-                    } else if !isSelecting {
-                        entryContextMenu(entry)
-                    }
+                .vaultItemContextMenu(isSelecting: isSelecting, menu: { entryContextMenu(entry, removeFromRecent: removeFromRecent) }) {
+                    if selectedIDs.contains(entry.id) { selectionManagementActions }
                 }
                 .id(entry.id)
             Divider().padding(.leading, 76)
@@ -1907,6 +2763,7 @@ struct VaultHomeView: View {
         newFolderIsHidden = false
         newFolderAutomaticNaming = false
     }
+
 
     private var currentFolder: VaultFolder? {
         guard let id = model.selectedFolderID else { return nil }
@@ -1962,7 +2819,10 @@ struct VaultHomeView: View {
         } else {
             model.markFolderUnlocked(folder)
             viewingFavorites = false
-            withAnimation(.snappy) { model.openFolder(folder) }
+            withAnimation(.snappy) {
+                model.openFolder(folder)
+                changeMediaFilter(.all)
+            }
         }
     }
 
@@ -2018,6 +2878,11 @@ struct VaultHomeView: View {
             Button { mangaDetailsFolder = folder } label: { Label("Details", systemImage: "info.circle") }
             Button { Task { await model.downloadFolder(folder) } } label: { Label("Download All", systemImage: "icloud.and.arrow.down") }
         }
+        Section {
+            Button(role: .destructive) { folderPendingDeletion = folder } label: {
+                Label("Delete Series", systemImage: "trash")
+            }
+        }
     }
 
     private func requestNativePhotoDeletion(_ identifiers: [String]) async {
@@ -2028,41 +2893,70 @@ struct VaultHomeView: View {
             model.statusMessage = "Photos were imported. Originals were kept because Photos access was not granted."
             return
         }
-        let assets = PHAsset.fetchAssets(withLocalIdentifiers: identifiers, options: nil)
-        guard assets.count > 0 else { return }
-        await withCheckedContinuation { continuation in
-            PHPhotoLibrary.shared().performChanges {
-                PHAssetChangeRequest.deleteAssets(assets)
-            } completionHandler: { success, error in
-                Task { @MainActor in
-                    if success { model.statusMessage = "Imported and moved originals to Recently Deleted." }
-                    else if let error { model.statusMessage = "Imported successfully. Originals were kept: \(error.localizedDescription)" }
-                    continuation.resume()
-                }
-            }
+        guard PHAsset.fetchAssets(withLocalIdentifiers: identifiers, options: nil).count > 0 else { return }
+        do {
+            try await Self.deleteAssetsFromPhotoLibrary(identifiers)
+            model.statusMessage = "Imported and moved originals to Recently Deleted."
+        } catch {
+            model.statusMessage = "Imported successfully. Originals were kept: \(error.localizedDescription)"
+        }
+    }
+
+    /// Same main-actor trap as saving a page: the change block runs on the
+    /// Photos transaction queue, so it must not inherit this view's isolation.
+    private nonisolated static func deleteAssetsFromPhotoLibrary(_ identifiers: [String]) async throws {
+        try await PHPhotoLibrary.shared().performChanges {
+            PHAssetChangeRequest.deleteAssets(
+                PHAsset.fetchAssets(withLocalIdentifiers: identifiers, options: nil)
+            )
         }
     }
 
     @ViewBuilder
     private var addActions: some View {
-        Button { showNewFolderPrompt = true } label: {
-            Label("New Folder", systemImage: "folder.badge.plus")
-        }
-        Button { showPhotoPicker = true } label: {
-            Label("Add Photos or Videos", systemImage: "photo.badge.plus")
-        }
-        Button { isImportingDocuments = true } label: {
-            Label("Add Files", systemImage: "doc.badge.plus")
-        }
-        Button { isImportingMangaFolder = true } label: {
-            Label("Add Manga Folder", systemImage: "books.vertical.fill")
-        }
-        Button { showSaveLink = true } label: {
-            Label("Save Link", systemImage: "link.badge.plus")
-        }
-        Divider()
-        Button { showNewSMBMount = true } label: {
-            Label("Connect SMB Folder", systemImage: "network")
+        Group {
+            Menu {
+                Button { showNewFolderPrompt = true } label: {
+                    Label("Folder", systemImage: "folder.badge.plus")
+                }
+                Button { noteEditor = SecureNoteEditorRequest(entry: nil, document: VaultNoteService.emptyDocument()) } label: {
+                    Label("Note", systemImage: "note.text.badge.plus")
+                }
+                Button { showVoiceMemoRecorder = true } label: {
+                    Label("Voice Memo", systemImage: "mic.circle")
+                }
+            } label: {
+                Label("New", systemImage: "plus.circle")
+            }
+            Menu {
+                Button { showPhotoPicker = true } label: {
+                    Label("Photos or Videos", systemImage: "photo.badge.plus")
+                }
+                Button { isImportingDocuments = true } label: {
+                    Label("Files", systemImage: "doc.badge.plus")
+                }
+                Button { showSaveLink = true } label: {
+                    Label("Link", systemImage: "link.badge.plus")
+                }
+                Button { showLinkeeperImport = true } label: {
+                    Label("Links from Markdown File", systemImage: "square.and.arrow.down")
+                }
+                Button { isImportingMangaFolder = true } label: {
+                    Label("Manga Folder", systemImage: "books.vertical.fill")
+                }
+                Button { showBitcoinWalletImport = true } label: {
+                    Label("Wallet or Address", systemImage: "bitcoinsign.circle")
+                }
+            } label: {
+                Label("Add", systemImage: "tray.and.arrow.down")
+            }
+            Divider()
+            Button { showMangaSourceBrowser = true } label: {
+                Label("Browse Manga Sources", systemImage: "globe")
+            }
+            Button { showNewSMBMount = true } label: {
+                Label("Connect SMB Folder", systemImage: "network")
+            }
         }
     }
 
@@ -2073,6 +2967,9 @@ struct VaultHomeView: View {
         case .videos: "Videos"
         case .links: "Links"
         case .documents: "Documents"
+        case .wallets: "Wallets"
+        case .audio: "Audio"
+        case .notes: "Notes"
         }
     }
 
@@ -2083,28 +2980,62 @@ struct VaultHomeView: View {
         case .videos: "video"
         case .links: "link"
         case .documents: "doc"
+        case .wallets: "bitcoinsign.circle"
+        case .audio: "waveform"
+        case .notes: "note.text"
         }
     }
 
-    private func openEntry(_ entry: VaultEntry) {
+    /// `photoSiblings` is the collection the photo viewer's swipe gallery is
+    /// built from. It defaults to `filteredEntries` (the live library scope),
+    /// but a caller browsing a separate collection — Trash, which isn't part
+    /// of `filteredEntries` — must pass its own so the tapped photo is
+    /// actually found instead of the viewer falling back to the first photo
+    /// in an unrelated set.
+    private func openEntry(_ entry: VaultEntry, photoSiblings: [VaultEntry]? = nil) {
+        let openingID = openingSelection.begin()
         recordRecent(entry)
         model.indexEntryOnDeviceIfNeeded(entry)
         if entry.isSocialPostArchive {
+            guard claimOpening(openingID) else { return }
+            socialPostArchive = SocialPostArchiveRequest(entry: entry)
+            return
+        }
+        if entry.isBitcoinWallet {
             Task {
-                guard let url = await model.previewURL(for: entry) else { return }
-                socialPostArchive = SocialPostArchiveRequest(entry: entry, archiveURL: url)
+                guard let url = await model.previewURL(for: entry),
+                      let document = try? BitcoinWalletService.loadDocument(at: url) else { return }
+                guard claimOpening(openingID) else { return }
+                bitcoinWallet = BitcoinWalletRequest(entry: entry, document: document)
             }
             return
         }
-        if entry.kind == .video {
+        if entry.isSecureNote {
             Task {
-                guard let url = await model.previewURL(for: entry) else { return }
-                videoPreview = VideoPreviewRequest(entry: entry, url: url)
+                guard let url = await model.previewURL(for: entry),
+                      let document = try? VaultNoteService.loadDocument(at: url) else { return }
+                guard claimOpening(openingID) else { return }
+                noteEditor = SecureNoteEditorRequest(entry: entry, document: document)
             }
+            return
+        }
+        if entry.isWebPageArchive {
+            Task {
+                guard let url = await model.previewURL(for: entry),
+                      let page = try? WebPageArchiveService.loadPage(at: url) else { return }
+                guard claimOpening(openingID) else { return }
+                webPageArchive = WebPageArchiveRequest(entry: entry, page: page)
+            }
+            return
+        }
+        if entry.kind == .video || entry.kind == .audio || entry.contentType.conforms(to: .audio) {
+            guard claimOpening(openingID) else { return }
+            mediaPlayback = MediaPlaybackRequest(entry: entry)
             return
         }
         if entry.kind == .photo {
-            let media = filteredEntries.filter { $0.kind == .photo }
+            let media = (photoSiblings ?? orderedEntries).filter { $0.kind == .photo }
+            guard claimOpening(openingID) else { return }
             imagePreview = ImagePreviewRequest(initialID: entry.id, entries: media)
             return
         }
@@ -2114,8 +3045,24 @@ struct VaultHomeView: View {
                       let value = try? String(contentsOf: fileURL, encoding: .utf8),
                       let url = URL(string: value.trimmingCharacters(in: .whitespacesAndNewlines)) else { return }
                 if BunkrMediaService.isBunkrURL(url) {
-                    bunkrViewerRequest = BunkrViewerRequest(entry: entry, sourceURL: url)
+                    guard claimOpening(openingID) else { return }
+                    openBunkrAlbum(entry: entry, url: url)
+                } else if PixeldrainMediaService.isPixeldrainListURL(url) {
+                    guard claimOpening(openingID) else { return }
+                    openBunkrAlbum(entry: entry, url: url)
+                } else if model.isArchivableSocialLink(url) || entry.isArchivableSocialPost {
+                    if let updated = await model.archiveLinkOnDemand(entry),
+                       updated.isSocialPostArchive,
+                       let archiveURL = await model.previewURL(for: updated) {
+                        guard claimOpening(openingID) else { return }
+                        socialPostArchive = SocialPostArchiveRequest(entry: updated, archiveURL: archiveURL)
+                        model.statusMessage = "Archived post."
+                    } else {
+                        guard claimOpening(openingID) else { return }
+                        socialPostArchive = SocialPostArchiveRequest(entry: entry)
+                    }
                 } else {
+                    guard claimOpening(openingID) else { return }
                     safariRequest = SafariRequest(url: url)
                 }
             }
@@ -2125,7 +3072,13 @@ struct VaultHomeView: View {
         if entry.contentType.conforms(to: .pdf) || entry.kind == .comic || entry.kind == .ebook || fileExtension == "cbz" || fileExtension == "epub" {
             Task {
                 guard let url = await model.previewURL(for: entry) else { return }
-                let refreshedEntry = entry.kind == .comic ? await model.refreshComicMetadata(for: entry, archiveURL: url) : entry
+                // Re-inspecting the archive rescans its whole ZIP directory and
+                // rewrites the entire encrypted manifest. Only pay that cost once,
+                // right after import, when metadata hasn't been captured yet.
+                let refreshedEntry = (entry.kind == .comic && entry.pageCount == nil)
+                    ? await model.refreshComicMetadata(for: entry, archiveURL: url)
+                    : entry
+                guard claimOpening(openingID) else { return }
                 let request = ReaderRequest(entry: refreshedEntry, url: url)
                 if entry.contentType.conforms(to: .pdf) { pdfReader = request }
                 else if entry.kind == .comic || fileExtension == "cbz" { comicReader = request }
@@ -2135,8 +3088,33 @@ struct VaultHomeView: View {
         }
         Task {
             guard let url = await model.previewURL(for: entry) else { return }
+            guard claimOpening(openingID) else { return }
             previewURL = url
         }
+    }
+    private func claimOpening(_ id: UUID) -> Bool {
+        guard model.isUnlocked else { return false }
+        return openingSelection.claim(id)
+    }
+
+    private func beginRangeSelection(_ id: UUID) -> Bool {
+        guard isSelecting, id != lastSelectedID else { return false }
+        let order = (entryGroups.isEmpty ? orderedEntries : entryGroups.flatMap(\.entries)).map(\.id)
+        guard order.contains(id) else { return false }
+        dragSelectionRange = VaultSelectionRange(order: order, anchor: id, original: selectedIDs)
+        updateRangeSelection(id)
+        return true
+    }
+
+    private func updateRangeSelection(_ id: UUID) {
+        guard let range = dragSelectionRange else { return }
+        selectedIDs = range.selection(through: id)
+    }
+
+    private func finishRangeSelection() {
+        guard let range = dragSelectionRange else { return }
+        lastSelectedID = range.order.last(where: selectedIDs.contains)
+        dragSelectionRange = nil
     }
 
     private func beginSelection() {
@@ -2144,6 +3122,44 @@ struct VaultHomeView: View {
         selectedIDs.removeAll()
         lastSelectedID = nil
         isSelecting = true
+    }
+    private func beginTrashSelection() {
+        selectedTrashEntryIDs.removeAll()
+        selectedTrashSubfolderIDs.removeAll()
+        isSelectingTrash = true
+    }
+    private func toggleTrashSelectAll() {
+        if allTrashVisibleSelected {
+            selectedTrashEntryIDs.removeAll()
+            selectedTrashSubfolderIDs.removeAll()
+        } else {
+            selectedTrashEntryIDs = Set(currentTrashEntries.map(\.id))
+            selectedTrashSubfolderIDs = Set(currentTrashFolders.map(\.id))
+        }
+    }
+    private func endTrashSelection() {
+        isSelectingTrash = false
+        selectedTrashEntryIDs.removeAll()
+        selectedTrashSubfolderIDs.removeAll()
+        confirmDeleteTrashSelection = false
+    }
+    private func activateTrashEntry(_ entry: VaultEntry) {
+        if isSelectingTrash {
+            if selectedTrashEntryIDs.contains(entry.id) {
+                selectedTrashEntryIDs.remove(entry.id)
+            } else {
+                selectedTrashEntryIDs.insert(entry.id)
+            }
+        } else {
+            openEntry(entry, photoSiblings: currentTrashEntries)
+        }
+    }
+    private func toggleTrashFolder(_ folder: VaultFolder) {
+        if selectedTrashSubfolderIDs.contains(folder.id) {
+            selectedTrashSubfolderIDs.remove(folder.id)
+        } else {
+            selectedTrashSubfolderIDs.insert(folder.id)
+        }
     }
 
     private func toggleSelectAll() {
@@ -2158,6 +3174,8 @@ struct VaultHomeView: View {
     }
 
     private func endSelection() {
+        requestedFilterKey = nil
+        dragSelectionRange = nil
         isSelecting = false
         selectedIDs.removeAll()
         lastSelectedID = nil
@@ -2226,14 +3244,14 @@ struct VaultHomeView: View {
         }
     }
 
-    @ViewBuilder
     private func entryContextMenu(
         _ entry: VaultEntry,
-        removeFromRecent: (() -> Void)? = nil
-    ) -> some View {
-        let canMove = entry.folderID != nil || !moveDestinations(sourceFolderID: entry.folderID).isEmpty
+        removeFromRecent: (() -> Void)? = nil,
+        trashed: Bool = false
+    ) -> UIMenu {
+        let canMove = !trashed && (entry.folderID != nil || !moveDestinations(sourceFolderID: entry.folderID).isEmpty)
         let isHidden = model.entryIsInHiddenFolder(entry)
-        StableVaultEntryContextMenu(
+        return StableVaultEntryContextMenu(
             snapshot: VaultEntryContextMenuSnapshot(
                 entry: entry,
                 isHidden: isHidden,
@@ -2254,7 +3272,10 @@ struct VaultHomeView: View {
             share: { prepareContextShare(entry) },
             showDetails: { contextDetailsEntry = entry },
             downloadOriginal: { downloadContextEntry(entry) },
+            removeDownload: { model.setPinnedLocally(false, for: entry) },
             downloadResolvedVideo: { Task { await model.downloadResolvedVideo(for: entry) } },
+            archiveFullPage: (entry.kind == .link && !entry.isWebPageArchive && !entry.isArchivableSocialPost) ? { Task { await model.archiveFullPage(for: entry) } } : nil,
+            retryArchive: (entry.isSocialPostArchive || entry.isArchivableSocialPost) ? { Task { await model.retrySocialPostArchive(entry) } } : nil,
             compress: { choice in Task { await model.recompressVideos(ids: [entry.id], choice: choice) } },
             move: {
                 moveItemsRequest = MoveItemsRequest(
@@ -2263,10 +3284,12 @@ struct VaultHomeView: View {
                     endsSelectionAfterMove: false
                 )
             },
-            moveToTrash: { model.moveToTrash(ids: [entry.id]) },
+            moveToTrash: trashed ? nil : { model.moveToTrash(entryIDs: [entry.id]) },
+            restore: trashed ? { model.restoreFromTrash(entryIDs: [entry.id]) } : nil,
+            deletePermanently: trashed ? { Task { await model.permanentlyDelete(entryIDs: [entry.id]) } } : nil,
             removeFromRecent: removeFromRecent
         )
-        .equatable()
+        .makeMenu()
     }
 
     private func markComicReadThrough(_ entry: VaultEntry) {
@@ -2282,13 +3305,84 @@ struct VaultHomeView: View {
     }
 
     private func prepareContextShare(_ entry: VaultEntry) {
+        if entry.isBitcoinWallet {
+            model.errorMessage = "Bitcoin wallet seeds stay in the vault and cannot be shared."
+            return
+        }
         Task { if let url = await model.previewURL(for: entry) { contextShareItem = ViewerShareItem(url: url) } }
     }
 
     private func downloadContextEntry(_ entry: VaultEntry) {
-        Task { if await model.previewURL(for: entry) != nil { model.statusMessage = "Original available offline." } }
+        model.setPinnedLocally(true, for: entry)
     }
 
+}
+
+private struct TrashSelectionActionBar: View {
+    let selectedCount: Int
+    let selectAll: () -> Void
+    let restore: () -> Void
+    let delete: () -> Void
+    private var hasSelection: Bool { selectedCount > 0 }
+    var body: some View {
+        GlassEffectContainer(spacing: 10) {
+            HStack(spacing: 10) {
+                Button(action: selectAll) {
+                    Image(systemName: "checkmark.circle")
+                        .font(.body.weight(.semibold))
+                        .vaultIconActionLabel()
+                }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.circle)
+                .controlSize(.small)
+                .vaultIconActionTarget()
+                .accessibilityLabel("Select All Trash")
+                Button(action: restore) {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.body.weight(.semibold))
+                        .vaultIconActionLabel()
+                }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.circle)
+                .controlSize(.small)
+                .vaultIconActionTarget()
+                .disabled(!hasSelection)
+                .accessibilityLabel("Restore Selected Trash Items")
+                Button(action: {}) {
+                    Text("Selected (\(selectedCount))")
+                        .font(.body.weight(.semibold))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.78)
+                        .frame(maxWidth: .infinity, minHeight: 32)
+                        .padding(.horizontal, 4)
+                }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.capsule)
+                .controlSize(.small)
+                .vaultWideActionTarget()
+                .disabled(true)
+                .accessibilityIdentifier("TrashSelectedItemsSummary")
+                .accessibilityLabel("\(selectedCount) trash items selected")
+                Button(role: .destructive, action: delete) {
+                    Image(systemName: "trash")
+                        .font(.body.weight(.semibold))
+                        .vaultIconActionLabel()
+                }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.circle)
+                .controlSize(.small)
+                .vaultIconActionTarget()
+                .tint(.red)
+                .disabled(!hasSelection)
+                .accessibilityLabel("Delete Selected Trash Items")
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 2)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("TrashSelectionActionBar")
+    }
 }
 
 private struct SelectionActionBar: View {
@@ -2522,6 +3616,63 @@ private struct MoveItemsSheet: View {
     }
 }
 
+private struct FolderSymbolPicker: View {
+    @Binding var iconName: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+    private static let symbols: [String] = {
+        guard let url = Bundle.main.url(forResource: "FolderSymbols", withExtension: "json"),
+              let data = try? Data(contentsOf: url),
+              let names = try? JSONDecoder().decode([String].self, from: data) else {
+            return VaultFolder.iconChoices
+        }
+        return names.filter { UIImage(systemName: $0) != nil }
+    }()
+
+    private var filteredSymbols: [String] {
+        let terms = query.lowercased().split(whereSeparator: { $0.isWhitespace || $0 == "." })
+        return Self.symbols.filter { symbol in terms.allSatisfy { symbol.contains($0) } }
+    }
+
+    var body: some View {
+        ScrollView {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 52), spacing: 12)], spacing: 12) {
+                ForEach(filteredSymbols, id: \.self) { symbol in
+                    Button {
+                        iconName = symbol
+                        dismiss()
+                    } label: {
+                        Image(systemName: symbol)
+                            .font(.title2)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 52)
+                            .foregroundStyle(iconName == symbol ? Color.white : Color.primary)
+                            .background(iconName == symbol ? Color.accentColor : Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 12))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(symbol.replacingOccurrences(of: ".", with: " "))
+                    .accessibilityAddTraits(iconName == symbol ? .isSelected : [])
+                }
+            }
+            .padding()
+        }
+        .overlay {
+            if filteredSymbols.isEmpty {
+                ContentUnavailableView.search(text: query)
+            }
+        }
+        .searchable(text: $query, prompt: "Search symbols")
+        .navigationTitle("Folder Icons")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct FolderOrderItem: Identifiable {
+    let id: String
+    let name: String
+    let icon: String
+}
+
 private struct NewFolderView: View {
     let title: String
     let submitLabel: String
@@ -2536,7 +3687,6 @@ private struct NewFolderView: View {
     let create: () -> Void
     let cancel: () -> Void
 
-    private let columns = [GridItem(.adaptive(minimum: 50), spacing: 12)]
 
     var body: some View {
         NavigationStack {
@@ -2570,20 +3720,11 @@ private struct NewFolderView: View {
                 }
 
                 Section("Icon") {
-                    LazyVGrid(columns: columns, spacing: 12) {
-                        ForEach(VaultFolder.iconChoices, id: \.self) { icon in
-                            Button { iconName = icon } label: {
-                                Image(systemName: icon)
-                                    .font(.title2)
-                                    .frame(width: 48, height: 48)
-                                    .foregroundStyle(iconName == icon ? Color.white : Color.primary)
-                                    .background(iconName == icon ? Color.accentColor : Color(.secondarySystemFill), in: Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(icon.replacingOccurrences(of: ".fill", with: ""))
-                        }
+                    NavigationLink {
+                        FolderSymbolPicker(iconName: $iconName)
+                    } label: {
+                        Label("Choose Icon", systemImage: iconName)
                     }
-                    .padding(.vertical, 6)
                 }
 
                 if isPrivate {
@@ -2614,162 +3755,279 @@ private struct NewFolderView: View {
     }
 }
 
-private struct VaultOptionsMenu: View {
-    let isEditing: Bool
-    // Do not observe transferState here. Native Menu content is backed by a
-    // platform menu controller; rebuilding it while it is open resets its
-    // internal scroll position. The status is intentionally a snapshot taken
-    // when the menu view is created. The status banner and activity sheet are
-    // the live progress surfaces.
-    let transferStatus: String
-    let hasTransferProgress: Bool
+private struct VaultOptionsMenuState: Equatable, Sendable {
+    let canSelect: Bool
     let viewMode: StorageViewMode
+    let gridColumnCount: Int
     let sortOrder: StorageSortOrder
     let grouping: StorageGrouping
     let mediaFilter: StorageMediaFilter
-    let selectAll: () -> Void
+    let hasCreateFolder: Bool
+    let hasEditFolder: Bool
+    let hasOrganizeInput: Bool
+    let hasRefreshSMB: Bool
+    let duplicateCount: Int
+    let deadLinkCount: Int
+
+    func hasSameMenuStructure(as other: Self) -> Bool {
+        canSelect == other.canSelect
+            && viewMode == other.viewMode
+            && gridColumnCount == other.gridColumnCount
+            && sortOrder == other.sortOrder
+            && grouping == other.grouping
+            && mediaFilter == other.mediaFilter
+            && hasCreateFolder == other.hasCreateFolder
+            && hasEditFolder == other.hasEditFolder
+            && hasOrganizeInput == other.hasOrganizeInput
+            && hasRefreshSMB == other.hasRefreshSMB
+    }
+}
+
+private struct VaultOptionsMenuActions {
+    let select: () -> Void
     let setViewMode: (StorageViewMode) -> Void
+    let setGridColumnCount: (Int) -> Void
     let setSortOrder: (StorageSortOrder) -> Void
     let setGrouping: (StorageGrouping) -> Void
     let setMediaFilter: (StorageMediaFilter) -> Void
     let createFolder: (() -> Void)?
     let editFolder: (() -> Void)?
-    let hasHiddenFolders: Bool
-    let showingHiddenFolders: Bool
-    let toggleHiddenFolders: () -> Void
     let downloadFolder: () -> Void
     let processInput: () -> Void
     let organizeInput: (() -> Void)?
     let reviewLargeFiles: () -> Void
     let refreshSMB: (() -> Void)?
-    let duplicateCount: Int
     let reviewDuplicates: () -> Void
+    let reviewDeadLinks: () -> Void
     let openSettings: () -> Void
     let lockStorage: () -> Void
+}
 
-    var body: some View {
-        Menu {
-            if let refreshSMB {
-                Section("Network Folder") {
-                    Label("Saved login • Connects in background", systemImage: "network")
-                    Button(action: refreshSMB) {
-                        Label("Refresh SMB", systemImage: "arrow.clockwise")
-                    }
-                }
-                Section {
-                    Button(action: lockStorage) { Label("Lock Storage", systemImage: "lock") }
-                }
-            } else {
-                Section {
-                    Label(transferStatus, systemImage: hasTransferProgress ? "arrow.triangle.2.circlepath.icloud" : "checkmark.icloud.fill")
-                }
-                if isEditing {
-                    Button(action: selectAll) {
-                        Label("Select All", systemImage: "checkmark.circle")
-                    }
-                }
-                Section("View") {
-                    Button { setViewMode(.grid) } label: {
-                        Label("Grid", systemImage: viewMode == .grid ? "checkmark" : "square.grid.2x2")
-                    }
-                    .accessibilityValue(viewMode == .grid ? "Selected" : "")
-                    Button { setViewMode(.list) } label: {
-                        Label("List", systemImage: viewMode == .list ? "checkmark" : "list.bullet")
-                    }
-                    .accessibilityValue(viewMode == .list ? "Selected" : "")
-                }
-                Section("Show") {
-                    filterButton("All Items", filter: .all, icon: "square.grid.2x2", action: setMediaFilter)
-                    filterButton("Images", filter: .images, icon: "photo", action: setMediaFilter)
-                    filterButton("Videos", filter: .videos, icon: "video", action: setMediaFilter)
-                    filterButton("Links", filter: .links, icon: "link", action: setMediaFilter)
-                    filterButton("Documents", filter: .documents, icon: "doc", action: setMediaFilter)
-                }
-                Section {
-                    Menu("Sort By", systemImage: "arrow.up.arrow.down") {
-                        sortButton("Newest First", order: .newest, icon: "arrow.down", action: setSortOrder)
-                        sortButton("Oldest First", order: .oldest, icon: "arrow.up", action: setSortOrder)
-                        sortButton("Name", order: .name, icon: "textformat", action: setSortOrder)
-                        sortButton("Largest First", order: .size, icon: "arrow.down.right.and.arrow.up.left", action: setSortOrder)
-                    }
-                    Menu("Group By", systemImage: "rectangle.3.group") {
-                        groupingButton("None", value: .none, icon: "rectangle.3.group", action: setGrouping)
-                        groupingButton("Date", value: .date, icon: "calendar", action: setGrouping)
-                        groupingButton("Type", value: .type, icon: "doc.on.doc", action: setGrouping)
-                        groupingButton("Name", value: .name, icon: "textformat", action: setGrouping)
-                        groupingButton("Size", value: .size, icon: "internaldrive", action: setGrouping)
-                    }
-                }
-                Section {
-                    if let createFolder {
-                        Button(action: createFolder) {
-                            Label("New Folder", systemImage: "folder.badge.plus")
+private struct StableOptionsMenuButton: UIViewRepresentable {
+    let state: VaultOptionsMenuState
+    let actions: VaultOptionsMenuActions
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(state: state, actions: actions)
+    }
+
+    func makeUIView(context: Context) -> UIButton {
+        let button = UIButton(type: .system)
+        button.setImage(UIImage(systemName: "ellipsis"), for: .normal)
+        button.setPreferredSymbolConfiguration(
+            UIImage.SymbolConfiguration(pointSize: 17, weight: .semibold),
+            forImageIn: .normal
+        )
+        button.showsMenuAsPrimaryAction = true
+        button.menu = context.coordinator.makeMenu()
+        button.accessibilityLabel = "Storage options"
+        return button
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UIButton, context: Context) -> CGSize? {
+        uiView.intrinsicContentSize
+    }
+
+    func updateUIView(_ button: UIButton, context: Context) {
+        context.coordinator.actions = actions
+        let shouldRebuild = !context.coordinator.state.hasSameMenuStructure(as: state)
+        context.coordinator.state = state
+        guard shouldRebuild else { return }
+        button.menu = context.coordinator.makeMenu()
+    }
+
+    @MainActor
+    final class Coordinator {
+        var state: VaultOptionsMenuState
+        var actions: VaultOptionsMenuActions
+
+        init(state: VaultOptionsMenuState, actions: VaultOptionsMenuActions) {
+            self.state = state
+            self.actions = actions
+        }
+
+        func makeMenu() -> UIMenu {
+            if state.hasRefreshSMB {
+                let networkSection = UIMenu(
+                    title: "Network Folder",
+                    options: .displayInline,
+                    children: [
+                        makeAction(
+                            title: "Saved login • Connects in background",
+                            imageName: "network",
+                            attributes: .disabled
+                        ) {},
+                        makeAction(title: "Refresh SMB", imageName: "arrow.clockwise") { [weak self] in
+                            self?.actions.refreshSMB?()
                         }
-                    }
-                    if let editFolder {
-                        Button(action: editFolder) { Label("Edit Folder", systemImage: "folder.badge.gearshape") }
-                    }
-                    if hasHiddenFolders {
-                        Button(action: toggleHiddenFolders) {
-                            Label(showingHiddenFolders ? "Hide Hidden Folders" : "Show Hidden Folders", systemImage: showingHiddenFolders ? "eye.slash" : "eye")
-                        }
-                    }
-                    Button(action: downloadFolder) {
-                        Label("Download This Folder", systemImage: "icloud.and.arrow.down")
-                    }
-                    Button(action: processInput) { Label("Process Input Queue", systemImage: "tray.and.arrow.down") }
-                    if let organizeInput {
-                        Button(action: organizeInput) {
-                            Label("Organize Input by Source", systemImage: "folder.badge.gearshape")
-                        }
-                    }
-                    Button(action: reviewLargeFiles) { Label("Compress Existing Videos", systemImage: "arrow.down.right.and.arrow.up.left") }
-                    if duplicateCount > 0 {
-                        Button(action: reviewDuplicates) { Label("Review \(duplicateCount) Duplicate\(duplicateCount == 1 ? "" : "s")", systemImage: "rectangle.on.rectangle.badge.exclamationmark") }
-                    }
-                    Button(action: openSettings) { Label("Settings & Storage Health", systemImage: "gearshape") }
-                    Button(action: lockStorage) { Label("Lock Storage", systemImage: "lock") }
-                }
+                    ]
+                )
+                return UIMenu(children: [
+                    networkSection,
+                    UIMenu(
+                        title: "",
+                        options: .displayInline,
+                        children: [makeAction(title: "Lock Storage", imageName: "lock") { [weak self] in
+                            self?.actions.lockStorage()
+                        }]
+                    )
+                ])
             }
-        } label: {
-            Image(systemName: "ellipsis")
-        }
-        .accessibilityLabel("Storage options")
-    }
 
-    @ViewBuilder
-    private func sortButton(
-        _ title: String,
-        order: StorageSortOrder,
-        icon: String,
-        action: @escaping (StorageSortOrder) -> Void
-    ) -> some View {
-        Button { action(order) } label: {
-            Label(title, systemImage: sortOrder == order ? "checkmark" : icon)
-        }
-    }
+            let viewMenu = UIMenu(
+                title: "View",
+                options: .displayInline,
+                children: [
+                    makeAction(
+                        title: "Grid",
+                        imageName: "square.grid.2x2",
+                        state: state.viewMode == .grid ? .on : .off
+                    ) { [weak self] in self?.actions.setViewMode(.grid) },
+                    makeAction(
+                        title: "List",
+                        imageName: "list.bullet",
+                        state: state.viewMode == .list ? .on : .off
+                    ) { [weak self] in self?.actions.setViewMode(.list) },
+                    UIMenu(
+                        title: "Grid Columns",
+                        children: (2...4).map { count in
+                            makeAction(
+                                title: "\(count) Columns",
+                                imageName: "rectangle.split.\(count)",
+                                state: state.gridColumnCount == count ? .on : .off
+                            ) { [weak self] in self?.actions.setGridColumnCount(count) }
+                        }
+                    )
+                ]
+            )
 
-    @ViewBuilder
-    private func groupingButton(
-        _ title: String,
-        value: StorageGrouping,
-        icon: String,
-        action: @escaping (StorageGrouping) -> Void
-    ) -> some View {
-        Button { action(value) } label: {
-            Label(title, systemImage: grouping == value ? "checkmark" : icon)
-        }
-    }
+            let showMenu = UIMenu(
+                title: "Show",
+                options: .displayInline,
+                children: [
+                    makeFilterAction("All Items", filter: .all, imageName: "square.grid.2x2"),
+                    makeFilterAction("Images", filter: .images, imageName: "photo"),
+                    makeFilterAction("Videos", filter: .videos, imageName: "video"),
+                    makeFilterAction("Links", filter: .links, imageName: "link"),
+                    makeFilterAction("Documents", filter: .documents, imageName: "doc"),
+                    makeFilterAction("Audio", filter: .audio, imageName: "waveform"),
+                    makeFilterAction("Notes", filter: .notes, imageName: "note.text"),
+                    makeFilterAction("Wallets", filter: .wallets, imageName: "bitcoinsign.circle")
+                ]
+            )
 
-    @ViewBuilder
-    private func filterButton(
-        _ title: String,
-        filter: StorageMediaFilter,
-        icon: String,
-        action: @escaping (StorageMediaFilter) -> Void
-    ) -> some View {
-        Button { action(filter) } label: {
-            Label(title, systemImage: mediaFilter == filter ? "checkmark" : icon)
+            let sortMenu = UIMenu(
+                title: "Sort By",
+                image: UIImage(systemName: "arrow.up.arrow.down"),
+                children: [
+                    makeSortAction("Newest First", order: .newest, imageName: "arrow.down"),
+                    makeSortAction("Oldest First", order: .oldest, imageName: "arrow.up"),
+                    makeSortAction("Recently Opened", order: .recentlyOpened, imageName: "clock.arrow.circlepath"),
+                    makeSortAction("Name", order: .name, imageName: "textformat"),
+                    makeSortAction("Largest First", order: .size, imageName: "arrow.down.right.and.arrow.up.left")
+                ]
+            )
+
+            let groupingMenu = UIMenu(
+                title: "Group By",
+                image: UIImage(systemName: "rectangle.3.group"),
+                children: [
+                    makeGroupingAction("None", value: .none, imageName: "rectangle.3.group"),
+                    makeGroupingAction("Date", value: .date, imageName: "calendar"),
+                    makeGroupingAction("Type", value: .type, imageName: "doc.on.doc"),
+                    makeGroupingAction("Name", value: .name, imageName: "textformat"),
+                    makeGroupingAction("Size", value: .size, imageName: "internaldrive")
+                ]
+            )
+
+            var managementChildren: [UIMenuElement] = []
+            if let createFolder = actions.createFolder {
+                managementChildren.append(makeAction(title: "New Folder", imageName: "folder.badge.plus") { createFolder() })
+            }
+            if let editFolder = actions.editFolder {
+                managementChildren.append(makeAction(title: "Edit Folder", imageName: "folder.badge.gearshape") { editFolder() })
+            }
+            managementChildren.append(makeAction(title: "Download This Folder", imageName: "icloud.and.arrow.down") { [weak self] in
+                self?.actions.downloadFolder()
+            })
+            managementChildren.append(makeAction(title: "Process Input Queue", imageName: "tray.and.arrow.down") { [weak self] in
+                self?.actions.processInput()
+            })
+            if let organizeInput = actions.organizeInput {
+                managementChildren.append(makeAction(title: "Organize Input by Source", imageName: "folder.badge.gearshape") { organizeInput() })
+            }
+            managementChildren.append(makeAction(title: "Compress Large Media", imageName: "arrow.down.right.and.arrow.up.left") { [weak self] in
+                self?.actions.reviewLargeFiles()
+            })
+            if state.duplicateCount > 0 {
+                managementChildren.append(makeAction(
+                    title: "Review \(state.duplicateCount) Duplicate\(state.duplicateCount == 1 ? "" : "s")",
+                    imageName: "rectangle.on.rectangle.badge.exclamationmark"
+                ) { [weak self] in self?.actions.reviewDuplicates() })
+            }
+            if state.deadLinkCount > 0 {
+                managementChildren.append(makeAction(
+                    title: "Review \(state.deadLinkCount) Dead Link\(state.deadLinkCount == 1 ? "" : "s")",
+                    imageName: "link.badge.plus"
+                ) { [weak self] in self?.actions.reviewDeadLinks() })
+            }
+            managementChildren.append(makeAction(title: "Settings & Storage Health", imageName: "gearshape") { [weak self] in
+                self?.actions.openSettings()
+            })
+            managementChildren.append(makeAction(title: "Lock Storage", imageName: "lock") { [weak self] in
+                self?.actions.lockStorage()
+            })
+
+            return UIMenu(children: [
+                UIMenu(title: "", options: .displayInline, children: [makeAction(
+                    title: "Select",
+                    imageName: "checkmark.circle",
+                    attributes: state.canSelect ? [] : .disabled
+                ) { [weak self] in self?.actions.select() }]),
+                viewMenu,
+                showMenu,
+                UIMenu(title: "", options: .displayInline, children: [sortMenu, groupingMenu]),
+                UIMenu(title: "", options: .displayInline, children: managementChildren)
+            ])
+        }
+
+        private func makeFilterAction(_ title: String, filter: StorageMediaFilter, imageName: String) -> UIAction {
+            makeAction(
+                title: title,
+                imageName: imageName,
+                state: state.mediaFilter == filter ? .on : .off
+            ) { [weak self] in self?.actions.setMediaFilter(filter) }
+        }
+
+        private func makeSortAction(_ title: String, order: StorageSortOrder, imageName: String) -> UIAction {
+            makeAction(
+                title: title,
+                imageName: imageName,
+                state: state.sortOrder == order ? .on : .off
+            ) { [weak self] in self?.actions.setSortOrder(order) }
+        }
+
+        private func makeGroupingAction(_ title: String, value: StorageGrouping, imageName: String) -> UIAction {
+            makeAction(
+                title: title,
+                imageName: imageName,
+                state: state.grouping == value ? .on : .off
+            ) { [weak self] in self?.actions.setGrouping(value) }
+        }
+
+        private func makeAction(
+            title: String,
+            imageName: String,
+            state: UIMenuElement.State = .off,
+            attributes: UIMenuElement.Attributes = [],
+            handler: @escaping () -> Void
+        ) -> UIAction {
+            UIAction(
+                title: title,
+                image: UIImage(systemName: imageName),
+                attributes: attributes,
+                state: state
+            ) { _ in handler() }
         }
     }
 }
@@ -2782,6 +4040,15 @@ private struct HomeSheetsModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         host.applyHomeSheets(to: content)
+    }
+}
+
+/// Applies the home screen's alert stack, split from the same oversized chain.
+private struct HomeAlertsModifier: ViewModifier {
+    let host: VaultHomeView
+
+    func body(content: Content) -> some View {
+        host.applyHomeAlerts(to: content)
     }
 }
 
@@ -2843,15 +4110,32 @@ private struct ContinueReadingCard: View {
     }
 }
 
+private struct BunkrAlbumPill: Identifiable, Equatable {
+    let id: UUID
+    let name: String
+    let url: URL
+}
+
 private struct FolderPillBar: View {
+    @AppStorage(ContextHighlightColor.defaultsKey) private var highlightColor: ContextHighlightColor = .blue
     let folders: [VaultFolder]
+    let hiddenFolders: [VaultFolder]
+    let revealHiddenFolders: () -> Void
     let allFolders: [VaultFolder]
     let selectedFolderID: UUID?
     let smbMounts: [SMBMount]
     let selectedSMBMountID: UUID?
     let viewingFavorites: Bool
+    let isViewingFolderFavorites: Bool
+    let showsFavoritesPill: Bool
+    let exitFolderFavorites: () -> Void
+    let mediaFilter: StorageMediaFilter
+    let viewingTrash: Bool
     let trashCount: Int
     let folderCounts: [UUID: Int]
+    let bunkrAlbums: [BunkrAlbumPill]
+    let selectedBunkrAlbumID: UUID?
+    let selectBunkrAlbum: (BunkrAlbumPill) -> Void
     let selectHome: () -> Void
     let selectFavorites: () -> Void
     let selectFolder: (VaultFolder) -> Void
@@ -2867,14 +4151,33 @@ private struct FolderPillBar: View {
     let moveFolder: (VaultFolder, UUID?) -> Void
     let canMoveFolder: (VaultFolder, VaultFolder) -> Bool
     let organizeInput: (VaultFolder) -> Void
-    let deleteFolder: (VaultFolder) -> Void
+    let moveFolderToTrash: (VaultFolder) -> Void
     let dropEntries: (Set<UUID>, UUID?) -> Void
     @State private var expandedFolderPath: [UUID] = []
     @State private var pendingInputExpansionID: UUID?
     @State private var showFolderOrderSheet = false
+    @State private var iconPickerFolder: VaultFolder?
+    @AppStorage("folderPillDisplayOrder") private var displayOrder = ""
+
+    private var orderItems: [FolderOrderItem] {
+        let items = folders.map { FolderOrderItem(id: $0.id.uuidString, name: $0.name, icon: $0.displayIconName) }
+        let saved = displayOrder.split(separator: ",").map(String.init)
+        let ranks = Dictionary(saved.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: { first, _ in first })
+        return items.enumerated().sorted { (ranks[$0.element.id] ?? (saved.count + $0.offset)) < (ranks[$1.element.id] ?? (saved.count + $1.offset)) }.map(\.element)
+    }
+
+    private var showsNestedFavoritesPill: Bool {
+        showsFavoritesPill
+            && selectedSMBMountID == nil
+            && !viewingTrash
+            && mediaFilter == .all
+    }
+    /// Measured pill height plus the row's vertical padding.
+    @State private var pillRowHeight: CGFloat = 0
 
     private var selectedPillID: String {
-        if viewingFavorites { return "favorites" }
+        if viewingTrash { return "trash" }
+        if viewingFavorites || isViewingFolderFavorites { return "favorites" }
         if let selectedSMBMountID { return "smb-\(selectedSMBMountID.uuidString)" }
         if let selectedFolderID,
            let selected = allFolders.first(where: { $0.id == selectedFolderID }) {
@@ -2974,7 +4277,7 @@ private struct FolderPillBar: View {
             VStack(alignment: .leading, spacing: 0) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        pill("All", icon: "square.grid.2x2.fill", selected: selectedFolderID == nil && selectedSMBMountID == nil && !viewingFavorites) {
+                        pill("All", icon: "square.grid.2x2.fill", selected: selectedFolderID == nil && selectedSMBMountID == nil && !viewingFavorites && !viewingTrash && mediaFilter == .all) {
                             expandedFolderPath.removeAll()
                             selectHome()
                         }
@@ -2987,37 +4290,73 @@ private struct FolderPillBar: View {
                             } label: {
                                 Label("Reorder Folders", systemImage: "arrow.up.arrow.down")
                             }
-                            .disabled(folders.count < 2)
                         }
-                        .accessibilityHint("Press and hold to reorder folders")
+                        .simultaneousGesture(TapGesture(count: 3).onEnded { revealHiddenFolders() })
+                        .accessibilityHint("Triple-tap to reveal hidden folders. Press and hold to reorder folders.")
                         .id("all")
-                        pill("Favorites", icon: "star.fill", selected: viewingFavorites) {
-                            expandedFolderPath.removeAll()
-                            selectFavorites()
+                        ForEach(orderItems) { item in
+                            if let folder = folders.first(where: { $0.id.uuidString == item.id }) {
+                                folderPill(folder)
+                                    .id(pillID(for: folder))
+                            }
                         }
-                        .id("favorites")
-                        ForEach(folders) { folder in
-                            folderPill(folder)
-                                .id(pillID(for: folder))
+                        ForEach(bunkrAlbums) { album in
+                            pill(album.name, icon: "archivebox.fill", selected: selectedBunkrAlbumID == album.id) {
+                                selectBunkrAlbum(album)
+                            }
+                            .id("bunkr-\(album.id.uuidString)")
                         }
                         ForEach(smbMounts) { mount in
                             smbMountPill(mount)
                                 .id("smb-\(mount.id.uuidString)")
                         }
-                        pill("Trash", icon: "trash.fill", selected: false, action: openTrash)
+                        pill("Trash", icon: "trash.fill", selected: viewingTrash, action: openTrash)
                             .id("trash")
                     }
                     .padding(.vertical, 6)
                 }
                 .contentMargins(.horizontal, 16, for: .scrollContent)
                 .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+                .frame(height: pillRowHeight > 0 ? pillRowHeight : nil)
                 .accessibilityIdentifier("FolderPillBar")
+
+                let showsHiddenFoldersRow = !hiddenFolders.isEmpty
+                    && (selectedFolderID == nil || hiddenFolders.contains { selectedHierarchyIDs().contains($0.id) })
+                    && selectedSMBMountID == nil
+                    && !viewingFavorites
+                    && !viewingTrash
+                    && mediaFilter == .all
+
+                if showsNestedFavoritesPill || showsHiddenFoldersRow {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            if showsNestedFavoritesPill {
+                                pill("Favorites", icon: "star.fill", selected: selectedPillID == "favorites") {
+                                    expandedFolderPath.removeAll()
+                                    selectFavorites()
+                                }
+                                .id("favorites")
+                            }
+                            if showsHiddenFoldersRow {
+                                ForEach(hiddenFolders) { folder in
+                                    folderPill(folder)
+                                }
+                            }
+                        }
+                        .padding(.vertical, 6)
+                    }
+                    .contentMargins(.horizontal, 16, for: .scrollContent)
+                    .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+                    .frame(height: pillRowHeight > 0 ? pillRowHeight : nil)
+                    .accessibilityIdentifier(selectedFolderID == nil ? "AllSubfolderPillBar" : "FolderFavoritesPillBar")
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                }
 
                 ForEach(Array(expandedRows.enumerated()), id: \.offset) { depth, row in
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(row.children) { folder in
-                                folderPill(folder)
+                            folderPill(folder)
                                     .id(pillID(for: folder))
                             }
                         }
@@ -3025,17 +4364,40 @@ private struct FolderPillBar: View {
                     }
                     .contentMargins(.horizontal, 16, for: .scrollContent)
                     .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+                    .frame(height: pillRowHeight > 0 ? pillRowHeight : nil)
                     .accessibilityIdentifier(depth == 0 ? "FolderSubfolderPillBar" : "FolderSubfolderPillBar-\(depth + 1)")
                     .transition(.move(edge: .top).combined(with: .opacity))
                 }
             }
+            .onPreferenceChange(FolderPillHeightKey.self) { height in
+                guard height > 0 else { return }
+                let padded = height + 12 // 6pt top and bottom row padding
+                guard abs(pillRowHeight - padded) > 0.5 else { return }
+                pillRowHeight = padded
+            }
             .onAppear { scrollSelectedPillToLeading(proxy) }
             .sheet(isPresented: $showFolderOrderSheet) {
                 FolderOrderSheet(
-                    folders: folders,
+                    folders: orderItems,
                     showingHiddenFolders: showingHiddenFolders,
-                    commit: reorderFolders
+                    commit: { ids in
+                        let visible = Set(orderItems.map(\.id))
+                        var iterator = ids.makeIterator()
+                        let previous = displayOrder.split(separator: ",").map(String.init)
+                        let merged = previous.map { visible.contains($0) ? (iterator.next() ?? $0) : $0 }
+                        displayOrder = (merged + Array(iterator)).joined(separator: ",")
+                        reorderFolders(ids.compactMap(UUID.init(uuidString:)))
+                    }
                 )
+            }
+            .sheet(item: $iconPickerFolder) { folder in
+                NavigationStack {
+                    FolderSymbolPicker(iconName: Binding(
+                        get: { allFolders.first(where: { $0.id == folder.id })?.displayIconName ?? folder.displayIconName },
+                        set: { changeIcon(folder, $0) }
+                    ))
+                    .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { iconPickerFolder = nil } } }
+                }
             }
             .onChange(of: selectedPillID) { _, _ in
                 if pendingInputExpansionID != selectedFolderID {
@@ -3046,6 +4408,13 @@ private struct FolderPillBar: View {
                     expandedFolderPath.removeAll()
                 } else {
                     trimExpansionToSelectedHierarchy()
+                }
+                // Reveal subfolder pills as soon as a folder becomes selected,
+                // not only on a second tap, so their existence is discoverable.
+                if let selectedFolderID, !viewingFavorites,
+                   !children(of: selectedFolderID).isEmpty,
+                   !expandedFolderPath.contains(selectedFolderID) {
+                    withAnimation(.snappy) { expandedFolderPath.append(selectedFolderID) }
                 }
                 scrollSelectedPillToLeading(proxy)
             }
@@ -3073,6 +4442,10 @@ private struct FolderPillBar: View {
     }
 
     private func handleFolderTap(_ folder: VaultFolder) {
+        if selectedFolderID == folder.id && isViewingFolderFavorites {
+            withAnimation(.snappy) { exitFolderFavorites() }
+            return
+        }
         if selectedFolderID == folder.id && !viewingFavorites {
             let isInput = folder.parentID == nil
                 && folder.name.caseInsensitiveCompare("Input") == .orderedSame
@@ -3104,7 +4477,7 @@ private struct FolderPillBar: View {
         let isInput = folder.parentID == nil
             && folder.name.caseInsensitiveCompare("Input") == .orderedSame
         let hint = selected && (isInput || allFolders.contains(where: { $0.parentID == folder.id }))
-            ? (isInput ? "Tap again to organize by source and show subfolders" : "Tap again to show subfolders")
+            ? (isInput ? "Tap again to organize by source and show subfolders" : "Tap again to hide subfolders")
             : ""
         return pill(folder.name, icon: folder.displayIconName, selected: selected) {
             handleFolderTap(folder)
@@ -3155,13 +4528,8 @@ private struct FolderPillBar: View {
         Button { editFolder(folder) } label: {
             Label("Edit Folder", systemImage: "folder.badge.gearshape")
         }
-        Menu("Change Icon") {
-            ForEach(VaultFolder.iconChoices, id: \.self) { icon in
-                Button { changeIcon(folder, icon) } label: {
-                    Label(iconLabel(icon), systemImage: icon)
-                }
-            }
-        }
+        Button("Change Icon", systemImage: "square.grid.2x2") { iconPickerFolder = folder }
+        Button("Reorder Folders", systemImage: "arrow.up.arrow.down") { showFolderOrderSheet = true }
         Menu("Move Folder") {
             Button { moveFolder(folder, nil) } label: {
                 Label("Storage Home", systemImage: "house")
@@ -3181,27 +4549,26 @@ private struct FolderPillBar: View {
         }
         .menuOrder(.fixed)
         Divider()
-        Button(role: .destructive) { deleteFolder(folder) } label: {
-            Label("Delete Folder", systemImage: "trash")
+        Button(role: .destructive) { moveFolderToTrash(folder) } label: {
+            Label("Move to Trash", systemImage: "trash")
         }
     }
 
     @ViewBuilder
     private func pill(_ title: String, icon: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        if selected {
-            Button(action: action) { pillLabel(title, icon: icon) }
-                .buttonStyle(.glassProminent)
-        } else {
-            Button(action: action) { pillLabel(title, icon: icon) }
-                .buttonStyle(.glass)
-        }
+        Button(action: action) { pillLabel(title, icon: icon, selected: selected) }
+            .buttonStyle(.plain)
+            .background(selected ? highlightColor.color : Color(.secondarySystemFill), in: Capsule())
+            .measurePillHeight()
     }
 
-    private func pillLabel(_ title: String, icon: String) -> some View {
+    private func pillLabel(_ title: String, icon: String, selected: Bool) -> some View {
         Label(title, systemImage: icon)
             .font(.subheadline.weight(.semibold))
+            .foregroundStyle(selected ? Color.white : Color.primary)
             .lineLimit(1)
-            .vaultCompactPillLabel()
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
     }
 
     private func iconLabel(_ icon: String) -> String {
@@ -3212,16 +4579,115 @@ private struct FolderPillBar: View {
     }
 }
 
+private extension View {
+    /// Reports this pill's rendered height so the surrounding row can be
+    /// clamped to its content instead of expanding into the navigation bar.
+    func measurePillHeight() -> some View {
+        background {
+            GeometryReader { proxy in
+                Color.clear
+                    .preference(key: FolderPillHeightKey.self, value: proxy.size.height)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+}
+
 private struct ImagePreviewRequest: Identifiable {
     let id = UUID()
     let initialID: UUID
     let entries: [VaultEntry]
 }
 
+struct VaultOpeningSelection {
+    private var pendingID: UUID?
+
+    mutating func begin() -> UUID {
+        let id = UUID()
+        pendingID = id
+        return id
+    }
+
+    mutating func claim(_ id: UUID) -> Bool {
+        guard pendingID == id else { return false }
+        pendingID = nil
+        return true
+    }
+
+    mutating func invalidate() {
+        pendingID = nil
+    }
+}
+
+private struct MediaPlaybackRequest: Identifiable {
+    let id = UUID()
+    let entry: VaultEntry
+}
+
+private struct MediaPlaybackLoadingView: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var model: VaultViewModel
+    let request: MediaPlaybackRequest
+    @State private var playback: (asset: AVURLAsset, retained: AnyObject?)?
+    @State private var didFail = false
+
+    var body: some View {
+        Group {
+            if let playback {
+                if request.entry.kind == .video {
+                    FullScreenVideoViewer(model: model, request: VideoPreviewRequest(
+                        entry: request.entry, asset: playback.asset, retained: playback.retained
+                    ))
+                } else {
+                    AudioPlayerView(model: model, request: AudioPlayerRequest(
+                        entry: request.entry, asset: playback.asset, retained: playback.retained
+                    ))
+                }
+            } else {
+                ZStack(alignment: .topLeading) {
+                    Color.black.ignoresSafeArea()
+                    Group {
+                        if didFail {
+                            ContentUnavailableView(
+                                "Couldn’t Open Media", systemImage: "exclamationmark.triangle",
+                                description: Text("Close and tap the item to try again.")
+                            )
+                        } else {
+                            ProgressView("Preparing playback…").tint(.white)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    Button { dismiss() } label: {
+                        Image(systemName: "chevron.down")
+                            .frame(width: 44, height: 44)
+                            .background(.regularMaterial, in: Circle())
+                    }
+                    .padding()
+                    .accessibilityLabel("Close Viewer")
+                }
+                .preferredColorScheme(.dark)
+            }
+        }
+        .task(id: request.id) {
+            let preparation = Task {
+                let result = await model.videoPlaybackAsset(for: request.entry)
+                guard model.isUnlocked else { return }
+                playback = result
+                didFail = result == nil
+            }
+            await preparation.value
+        }
+    }
+}
+
 private struct VideoPreviewRequest: Identifiable {
     let id = UUID()
     let entry: VaultEntry
-    let url: URL
+    let asset: AVURLAsset
+    // Keeps the streaming resource loader delegate alive for as long as this
+    // request (and the player built from it) is in use; AVFoundation only
+    // holds a weak reference. `nil` when playing from a fully-decrypted file.
+    let retained: AnyObject?
 }
 
 private struct FullScreenVideoViewer: View {
@@ -3236,7 +4702,7 @@ private struct FullScreenVideoViewer: View {
     init(model: VaultViewModel, request: VideoPreviewRequest) {
         self.model = model
         self.request = request
-        let player = AVPlayer(url: request.url)
+        let player = AVPlayer(playerItem: AVPlayerItem(asset: request.asset))
         player.allowsExternalPlayback = true
         player.audiovisualBackgroundPlaybackPolicy = model.entryIsInHiddenFolder(request.entry) ? .pauses : .continuesIfPossible
         _player = State(initialValue: player)
@@ -3270,6 +4736,7 @@ struct ViewerSwipeToDismiss: ViewModifier {
     @Environment(\.dismiss) private var dismiss
     @State private var verticalOffset: CGFloat = 0
     @State private var isDismissing = false
+    var isEnabled = true
 
     func body(content: Content) -> some View {
         content
@@ -3277,13 +4744,14 @@ struct ViewerSwipeToDismiss: ViewModifier {
             .simultaneousGesture(
                 DragGesture(minimumDistance: 16, coordinateSpace: .local)
                     .onChanged { value in
-                        guard !isDismissing,
+                        guard isEnabled,
+                              !isDismissing,
                               value.translation.height > 0,
                               abs(value.translation.height) > abs(value.translation.width) else { return }
                         verticalOffset = value.translation.height
                     }
                     .onEnded { value in
-                        guard !isDismissing else { return }
+                        guard isEnabled, !isDismissing else { return }
                         let isDownward = value.translation.height > 0
                             && abs(value.translation.height) > abs(value.translation.width)
                         let shouldDismiss = isDownward
@@ -3303,6 +4771,33 @@ struct ViewerSwipeToDismiss: ViewModifier {
 struct NativePlayerController: UIViewControllerRepresentable {
     let player: AVPlayer
     let videoGravity: AVLayerVideoGravity
+    var onReadyForDisplay: ((Bool) -> Void)? = nil
+    var onFullScreenChange: ((Bool) -> Void)? = nil
+
+    @MainActor
+    final class Coordinator: NSObject, AVPlayerViewControllerDelegate {
+        var observation: NSKeyValueObservation?
+        var onReadyForDisplay: ((Bool) -> Void)?
+        var onFullScreenChange: ((Bool) -> Void)?
+
+        nonisolated func playerViewController(
+            _ playerViewController: AVPlayerViewController,
+            willBeginFullScreenPresentationWithAnimationCoordinator coordinator: UIViewControllerTransitionCoordinator
+        ) {
+            MainActor.assumeIsolated { onFullScreenChange?(true) }
+        }
+
+        nonisolated func playerViewController(
+            _ playerViewController: AVPlayerViewController,
+            willEndFullScreenPresentationWithAnimationCoordinator coordinator: UIViewControllerTransitionCoordinator
+        ) {
+            MainActor.assumeIsolated { onFullScreenChange?(false) }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
 
     func makeUIViewController(context: Context) -> AVPlayerViewController {
         let controller = AVPlayerViewController()
@@ -3312,12 +4807,33 @@ struct NativePlayerController: UIViewControllerRepresentable {
         controller.canStartPictureInPictureAutomaticallyFromInline = true
         controller.updatesNowPlayingInfoCenter = true
         controller.videoGravity = videoGravity
+        controller.delegate = context.coordinator
+        context.coordinator.onReadyForDisplay = onReadyForDisplay
+        context.coordinator.onFullScreenChange = onFullScreenChange
+        if onReadyForDisplay != nil {
+            controller.view.layoutIfNeeded()
+            context.coordinator.observation = controller.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak coordinator = context.coordinator] controller, _ in
+                Task { @MainActor in
+                    coordinator?.onReadyForDisplay?(controller.isReadyForDisplay)
+                }
+            }
+        }
         return controller
     }
 
     func updateUIViewController(_ controller: AVPlayerViewController, context: Context) {
-        controller.player = player
+        context.coordinator.onReadyForDisplay = onReadyForDisplay
+        context.coordinator.onFullScreenChange = onFullScreenChange
+        if controller.player !== player {
+            controller.player = player
+        }
         controller.videoGravity = videoGravity
+    }
+
+    static func dismantleUIViewController(_ controller: AVPlayerViewController, coordinator: Coordinator) {
+        coordinator.observation?.invalidate()
+        coordinator.onReadyForDisplay = nil
+        coordinator.onFullScreenChange = nil
     }
 }
 
@@ -3345,7 +4861,7 @@ private struct ImageViewer: View {
         NavigationStack {
             TabView(selection: $selectedID) {
                 ForEach(entries) { entry in
-                    PagedMedia(model: model, entry: entry)
+                    PagedMedia(model: model, entry: entry, isSelected: selectedID == entry.id)
                         .tag(entry.id)
                 }
             }
@@ -3404,7 +4920,7 @@ private struct ImageViewer: View {
 
     private func moveCurrentToTrash() {
         guard let entry = selectedEntry, let index = entries.firstIndex(of: entry) else { return }
-        model.moveToTrash(ids: [entry.id])
+        model.moveToTrash(entryIDs: [entry.id])
         withAnimation(.snappy) {
             entries.remove(at: index)
             if entries.isEmpty { dismiss() }
@@ -3434,449 +4950,6 @@ private struct ImageViewer: View {
     private func moveCurrent(to folderID: UUID?) {
         guard let entry = selectedEntry else { return }
         model.move(entry, to: folderID)
-    }
-}
-
-private struct BunkrAlbumViewer: View {
-    @Environment(\.dismiss) private var dismiss
-    @ObservedObject var model: VaultViewModel
-    let request: BunkrViewerRequest
-    @State private var album: BunkrAlbum?
-    @State private var isLoading = true
-    @State private var didFailToLoad = false
-    @State private var downloadingIDs: Set<String> = []
-    @State private var downloadedIDs: Set<String> = []
-    @State private var thumbnails: [String: UIImage] = [:]
-    @State private var isLoadingNextPage = false
-    @State private var didFailToLoadNextPage = false
-    @State private var isDownloadingAll = false
-    @State private var allDownloadCompleted = 0
-    @State private var allDownloadTotal = 0
-
-    private let columns = [GridItem(.adaptive(minimum: 148), spacing: 12)]
-
-    private var destinationName: String {
-        request.entry.folderID.flatMap { model.folder(withID: $0)?.name } ?? "Storage"
-    }
-
-    private var savedItemIDs: Set<String> {
-        guard let album else { return [] }
-        return BunkrAlbumSavedItemMatcher.savedItemIDs(
-            items: album.items,
-            entries: model.manifest.entries,
-            linkFolderID: request.entry.folderID
-        )
-    }
-
-    private var availableItems: [BunkrAlbumItem] {
-        guard let album else { return [] }
-        return album.items.filter { !savedItemIDs.contains($0.id) }
-    }
-
-    private var alreadySavedItems: [BunkrAlbumItem] {
-        guard let album else { return [] }
-        return album.items.filter { savedItemIDs.contains($0.id) }
-    }
-
-    var body: some View {
-        NavigationStack {
-            Group {
-                if isLoading {
-                    VStack(spacing: 14) {
-                        ProgressView()
-                        Text("Reading Bunkr list…")
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if album != nil {
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 14) {
-                            if !availableItems.isEmpty {
-                                BunkrAlbumSectionHeader(title: "Available media", count: availableItems.count)
-                                LazyVGrid(columns: columns, spacing: 14) {
-                                    ForEach(availableItems) { item in
-                                        itemCard(item, isAlreadySaved: false)
-                                    }
-                                }
-                            }
-
-                            if !alreadySavedItems.isEmpty {
-                                BunkrAlbumSectionHeader(title: "Already saved", count: alreadySavedItems.count)
-                                LazyVGrid(columns: columns, spacing: 14) {
-                                    ForEach(alreadySavedItems) { item in
-                                        itemCard(item, isAlreadySaved: true)
-                                    }
-                                }
-                            }
-
-                            if availableItems.isEmpty && alreadySavedItems.isEmpty {
-                                Text("No media items found.")
-                                    .foregroundStyle(.secondary)
-                                    .frame(maxWidth: .infinity, alignment: .center)
-                                    .padding(.vertical, 40)
-                            }
-
-                            if isLoadingNextPage {
-                                ProgressView("Loading more media…")
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 18)
-                            } else if didFailToLoadNextPage {
-                                Button("Try loading more") {
-                                    loadNextPage()
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 18)
-                            }
-                        }
-                        .padding(14)
-                    }
-                } else if didFailToLoad {
-                    ContentUnavailableView {
-                        Label("Bunkr Unavailable", systemImage: "wifi.exclamationmark")
-                    } description: {
-                        Text("The album list could not be read. The saved link is still safe in " + destinationName + ".")
-                    } actions: {
-                        Button("Try Again") {
-                            Task { await loadAlbum() }
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
-                }
-            }
-            .navigationTitle(album?.title ?? "Bunkr")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button { dismiss() } label: {
-                        Image(systemName: "chevron.down")
-                    }
-                    .accessibilityLabel("Close Bunkr Viewer")
-                }
-                if let album {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button {
-                            downloadAll()
-                        } label: {
-                            Image(systemName: isDownloadingAll ? "arrow.down.circle.fill" : "square.and.arrow.down.on.square")
-                        }
-                        .disabled(isDownloadingAll || isLoadingNextPage)
-                        .accessibilityLabel("Download all Bunkr media to \(destinationName)")
-                        .accessibilityValue(isDownloadingAll ? "Downloading" : "\(album.items.count) items listed")
-                    }
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Text("\(album.items.count)")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .accessibilityLabel("\(album.items.count) media items")
-                    }
-                }
-            }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                VStack(spacing: 6) {
-                    if isDownloadingAll, allDownloadTotal > 0 {
-                        ProgressView(
-                            "Saving \(allDownloadCompleted) of \(allDownloadTotal) to \(destinationName)",
-                            value: Double(allDownloadCompleted),
-                            total: Double(allDownloadTotal)
-                        )
-                        .font(.caption)
-                    } else {
-                        Text("Tap media to save it into \(destinationName). Already saved items stay below.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                    }
-                }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 10)
-                .frame(maxWidth: .infinity)
-                .background(.regularMaterial)
-            }
-        }
-        .preferredColorScheme(.dark)
-        // Album scrolling must never be interpreted as a sheet dismissal.
-        // Keep the explicit Close button as the reliable way out of a large
-        // Bunkr album, especially when a fast downward fling has a large
-        // predicted end translation.
-        .interactiveDismissDisabled()
-        .task { await loadAlbum() }
-    }
-
-    private func loadAlbum() async {
-        guard album == nil, !Task.isCancelled else { return }
-        isLoading = true
-        didFailToLoad = false
-        let loaded = await BunkrDownloaderService.fetchAlbum(for: request.sourceURL)
-        guard !Task.isCancelled else { return }
-        album = loaded
-        isLoading = false
-        didFailToLoad = loaded == nil
-    }
-
-    private func loadThumbnail(for item: BunkrAlbumItem) async {
-        guard thumbnails[item.id] == nil,
-              !Task.isCancelled else { return }
-        guard let data = await BunkrDownloaderService.fetchThumbnailData(
-            for: item,
-            sourceURL: request.sourceURL
-        ),
-        let thumbnailJPEG = await Task.detached(priority: .utility, operation: {
-            VaultImageLoader.thumbnailJPEGData(from: data)
-        }).value,
-        let image = UIImage(data: thumbnailJPEG),
-        !Task.isCancelled else { return }
-        thumbnails[item.id] = image
-    }
-
-    @ViewBuilder
-    private func itemCard(_ item: BunkrAlbumItem, isAlreadySaved: Bool) -> some View {
-        BunkrAlbumItemCard(
-            item: item,
-            thumbnail: thumbnails[item.id],
-            isDownloading: downloadingIDs.contains(item.id),
-            isDownloaded: isAlreadySaved || downloadedIDs.contains(item.id)
-        ) {
-            download(item)
-        }
-        .task(id: item.id) {
-            await loadThumbnail(for: item)
-        }
-        .onAppear {
-            loadNextPageIfNeeded(after: item)
-        }
-        .onDisappear {
-            // A large album should retain only thumbnails near the viewport.
-            // They are cheap to recreate and must not accumulate as the user
-            // scrolls through thousands of items.
-            thumbnails[item.id] = nil
-        }
-    }
-
-    private func loadNextPageIfNeeded(after item: BunkrAlbumItem) {
-        guard !isDownloadingAll,
-              let album,
-              item.id == album.items.last?.id,
-              album.nextPageURL != nil else { return }
-        loadNextPage()
-    }
-
-    private func loadNextPage() {
-        guard !isDownloadingAll,
-              !isLoadingNextPage,
-              let album,
-              let nextPageURL = album.nextPageURL else { return }
-        isLoadingNextPage = true
-        didFailToLoadNextPage = false
-        Task {
-            let page = await BunkrDownloaderService.fetchAlbumPage(
-                for: nextPageURL,
-                sourceURL: request.sourceURL
-            )
-            guard !Task.isCancelled else { return }
-            guard let page else {
-                isLoadingNextPage = false
-                didFailToLoadNextPage = true
-                return
-            }
-
-            var existingIDs = Set(album.items.map(\.id))
-            let newItems = page.items.filter { existingIDs.insert($0.id).inserted }
-            self.album = BunkrAlbum(
-                sourceURL: album.sourceURL,
-                title: album.title,
-                items: album.items + newItems,
-                nextPageURL: page.nextPageURL
-            )
-            isLoadingNextPage = false
-        }
-    }
-
-    private func download(_ item: BunkrAlbumItem) {
-        guard !isDownloadingAll,
-              downloadingIDs.insert(item.id).inserted,
-              !downloadedIDs.contains(item.id) else { return }
-        Task {
-            let success = await model.downloadBunkrAlbumItem(item, for: request.entry)
-            if success { downloadedIDs.insert(item.id) }
-            downloadingIDs.remove(item.id)
-        }
-    }
-
-    private func downloadAll() {
-        guard !isDownloadingAll, !isLoadingNextPage, album != nil else { return }
-        isDownloadingAll = true
-        isLoadingNextPage = false
-        didFailToLoadNextPage = false
-        allDownloadCompleted = 0
-        allDownloadTotal = 0
-
-        Task {
-            guard let items = await loadAllPagesForDownload() else {
-                isDownloadingAll = false
-                didFailToLoadNextPage = true
-                model.errorMessage = "Couldn’t load the entire Bunkr album."
-                return
-            }
-
-            let savedIDs = BunkrAlbumSavedItemMatcher.savedItemIDs(
-                items: items,
-                entries: model.manifest.entries,
-                linkFolderID: request.entry.folderID
-            )
-            let pending = items.filter {
-                !savedIDs.contains($0.id) && !downloadedIDs.contains($0.id)
-            }
-            allDownloadTotal = pending.count
-
-            if pending.isEmpty {
-                isDownloadingAll = false
-                model.statusMessage = "Everything in this Bunkr album is already saved."
-                return
-            }
-
-            var failures = 0
-            for item in pending {
-                guard !Task.isCancelled else { break }
-                downloadingIDs.insert(item.id)
-                let success = await model.downloadBunkrAlbumItem(item, for: request.entry)
-                downloadingIDs.remove(item.id)
-                if success {
-                    downloadedIDs.insert(item.id)
-                } else {
-                    failures += 1
-                }
-                allDownloadCompleted += 1
-            }
-
-            isDownloadingAll = false
-            if failures == 0 {
-                model.statusMessage = "Saved all \(pending.count) Bunkr files to \(destinationName)."
-            } else {
-                model.errorMessage = "Saved \(pending.count - failures) of \(pending.count) Bunkr files."
-            }
-        }
-    }
-
-    private func loadAllPagesForDownload() async -> [BunkrAlbumItem]? {
-        guard var currentAlbum = album else { return nil }
-
-        while let nextPageURL = currentAlbum.nextPageURL {
-            guard !Task.isCancelled else { return nil }
-            isLoadingNextPage = true
-            guard let page = await BunkrDownloaderService.fetchAlbumPage(
-                for: nextPageURL,
-                sourceURL: request.sourceURL
-            ) else {
-                isLoadingNextPage = false
-                return nil
-            }
-
-            var existingIDs = Set(currentAlbum.items.map(\.id))
-            let newItems = page.items.filter { existingIDs.insert($0.id).inserted }
-            currentAlbum = BunkrAlbum(
-                sourceURL: currentAlbum.sourceURL,
-                title: currentAlbum.title,
-                items: currentAlbum.items + newItems,
-                nextPageURL: page.nextPageURL
-            )
-            album = currentAlbum
-        }
-
-        isLoadingNextPage = false
-        return currentAlbum.items
-    }
-}
-
-private struct BunkrAlbumSectionHeader: View {
-    let title: String
-    let count: Int
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(title)
-                .font(.headline)
-            Text("\(count)")
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
-        }
-        .padding(.top, 4)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(title), \(count) items")
-    }
-}
-
-private struct BunkrAlbumItemCard: View {
-    let item: BunkrAlbumItem
-    let thumbnail: UIImage?
-    let isDownloading: Bool
-    let isDownloaded: Bool
-    let download: () -> Void
-
-    var body: some View {
-        Button(action: download) {
-            VStack(alignment: .leading, spacing: 8) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 14)
-                        .fill(Color(.secondarySystemFill))
-                    if let thumbnail {
-                        BunkrThumbnailView(image: thumbnail)
-                    } else {
-                        Image(systemName: item.isVideo ? "video.fill" : "photo.fill")
-                            .font(.system(size: 32))
-                            .foregroundStyle(.secondary)
-                    }
-                    if isDownloading {
-                        ProgressView()
-                            .tint(.white)
-                            .padding(10)
-                            .background(.black.opacity(0.6), in: Circle())
-                    } else if isDownloaded {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.title)
-                            .foregroundStyle(.white, .green)
-                            .padding(8)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                    } else {
-                        Image(systemName: "arrow.down.circle.fill")
-                            .font(.title2)
-                            .foregroundStyle(.white)
-                            .padding(8)
-                            .background(.black.opacity(0.45), in: Circle())
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                            .padding(7)
-                    }
-                }
-                .aspectRatio(1, contentMode: .fit)
-                .clipShape(RoundedRectangle(cornerRadius: 14))
-
-                Text(item.name)
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-                    .frame(maxWidth: .infinity, minHeight: 34, alignment: .topLeading)
-            }
-            .padding(8)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
-        }
-        .buttonStyle(.plain)
-        .disabled(isDownloading || isDownloaded)
-        .accessibilityLabel(item.name)
-        .accessibilityHint(isDownloaded ? "Already saved" : "Downloads this media into the link's folder")
-    }
-}
-
-private struct BunkrThumbnailView: View {
-    let image: UIImage
-
-    var body: some View {
-        GeometryReader { proxy in
-            Image(uiImage: image)
-                .resizable()
-                .scaledToFill()
-                .frame(width: proxy.size.width, height: proxy.size.height)
-                .clipped()
-        }
-        .clipped()
     }
 }
 
@@ -4037,26 +5110,36 @@ private struct ExistingLargeMediaReview: View {
     @State private var selected = Set<UUID>()
     @State private var quality = MediaCompressionChoice.fullHD
 
+    private var entries: [VaultEntry] { model.compressibleMediaEntries.sorted { $0.lastAccessDate > $1.lastAccessDate } }
+
+    private var videos: [VaultEntry] {
+        model.compressibleVideoEntries.sorted { $0.lastAccessDate > $1.lastAccessDate }
+    }
+
+    private var photos: [VaultEntry] {
+        model.compressiblePhotoEntries.sorted { $0.lastAccessDate > $1.lastAccessDate }
+    }
+
     var body: some View {
         NavigationStack {
             List(selection: $selected) {
-                if model.compressibleVideoEntries.isEmpty {
-                    ContentUnavailableView("No Videos to Compress", systemImage: "checkmark.circle", description: Text("There are no videos available in this view for a compression pass."))
+                if entries.isEmpty {
+                    ContentUnavailableView("No Large Media to Compress", systemImage: "checkmark.circle", description: Text("There are no videos or photos available in this view for a compression pass."))
                 } else {
                     Section {
                         Picker("Compression", selection: $quality) {
-                            Text("1080p").tag(MediaCompressionChoice.fullHD)
-                            Text("720p").tag(MediaCompressionChoice.HD)
+                            Text("High Quality").tag(MediaCompressionChoice.fullHD)
+                            Text("Smaller").tag(MediaCompressionChoice.HD)
                         }
                         .pickerStyle(.segmented)
-                        Button(selected.count == model.compressibleVideoEntries.count ? "Deselect All" : "Select All") {
-                            selected = selected.count == model.compressibleVideoEntries.count ? [] : Set(model.compressibleVideoEntries.map(\.id))
+                        Button(selected.count == entries.count ? "Deselect All" : "Select All") {
+                            selected = selected.count == entries.count ? [] : Set(entries.map(\.id))
                         }
                     } footer: {
-                        Text("Cloud-only videos download when compression starts. Progress appears in Activity. Original encrypted blobs are removed only after their replacements are safely encrypted and saved.")
+                        Text("Cloud-only items download when compression starts. Large photos are downsampled and re-encoded; transparent images keep their alpha. Progress appears in Notifications. Originals are removed only after their replacements are safely encrypted and saved.")
                     }
                     Section("Videos") {
-                        ForEach(model.compressibleVideoEntries) { entry in
+                        ForEach(videos) { entry in
                             HStack {
                                 Image(systemName: "video.fill").foregroundStyle(.secondary)
                                 VStack(alignment: .leading) {
@@ -4067,10 +5150,24 @@ private struct ExistingLargeMediaReview: View {
                             .tag(entry.id)
                         }
                     }
+                    if !photos.isEmpty {
+                        Section("Large Photos") {
+                            ForEach(photos) { entry in
+                                HStack {
+                                    Image(systemName: "photo.fill").foregroundStyle(.secondary)
+                                    VStack(alignment: .leading) {
+                                        Text(entry.originalName).lineLimit(2)
+                                        Text(entry.displaySize).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                                .tag(entry.id)
+                            }
+                        }
+                    }
                 }
             }
             .environment(\.editMode, .constant(.active))
-            .navigationTitle("Compress Existing Videos")
+            .navigationTitle("Compress Large Media")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
@@ -4078,7 +5175,7 @@ private struct ExistingLargeMediaReview: View {
                     Button("Compress") {
                         let ids = selected
                         dismiss()
-                        Task { await model.recompressVideos(ids: ids, choice: quality) }
+                        Task { await model.recompressMedia(ids: ids, choice: quality) }
                     }
                     .disabled(selected.isEmpty)
                 }
@@ -4086,7 +5183,7 @@ private struct ExistingLargeMediaReview: View {
         }
         .presentationDetents([.medium, .large])
         .onAppear {
-            if selected.isEmpty { selected = Set(model.compressibleVideoEntries.map(\.id)) }
+            if selected.isEmpty { selected = Set(entries.map(\.id)) }
         }
     }
 }
@@ -4096,6 +5193,7 @@ private struct MangaLibraryReadingManager: View {
     @ObservedObject var model: VaultViewModel
     let folders: [VaultFolder]
     @State private var selection = Set<UUID>()
+    @State private var showGapReport = false
 
     var body: some View {
         NavigationStack {
@@ -4120,10 +5218,15 @@ private struct MangaLibraryReadingManager: View {
             .environment(\.editMode, .constant(.active))
             .navigationTitle("Reading Status")
             .navigationBarTitleDisplayMode(.inline)
+            .sheet(isPresented: $showGapReport) {
+                MangaGapReportView(model: model, folders: folders)
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
+                        Button("Check Missing Chapters", systemImage: "number.square") { showGapReport = true }
+                        Divider()
                         Button("Mark Selected Read", systemImage: "checkmark.circle.fill") { setSelected(read: true) }
                         Button("Mark Selected Unread", systemImage: "circle") { setSelected(read: false) }
                         Divider()
@@ -4176,7 +5279,11 @@ private struct PagedMedia: View {
     @Environment(\.scenePhase) private var scenePhase
     @ObservedObject var model: VaultViewModel
     let entry: VaultEntry
+    let isSelected: Bool
+    @State private var loadFailed = false
+    @State private var retryGeneration = 0
     @State private var image: UIImage?
+    @State private var animatedURL: URL?
     @State private var player: AVPlayer?
     @State private var resumePlaybackWhenActive = false
 
@@ -4186,22 +5293,41 @@ private struct PagedMedia: View {
                 if entry.kind == .video, let player {
                     VideoPlayer(player: player)
                 } else if let image {
-                    ZoomableImage(image: image)
+                    ZoomableImage(image: image, animatedURL: animatedURL, isPlaying: isSelected && scenePhase == .active)
+                } else if loadFailed {
+                    Button("Retry Image") {
+                        loadFailed = false
+                        retryGeneration += 1
+                    }
+                    .tint(.white)
                 } else {
                     ProgressView().tint(.white)
                 }
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
         }
-        .task(id: entry.id) {
-            guard image == nil, player == nil,
-                  let url = await model.previewURL(for: entry) else { return }
+        .task(id: "\(entry.id)-\(isSelected)-\(retryGeneration)") {
+            guard isSelected, image == nil, player == nil else { return }
+            guard let url = await model.previewURL(for: entry) else {
+                if !Task.isCancelled { loadFailed = true }
+                return
+            }
+            guard !Task.isCancelled else { return }
             if entry.kind == .video {
                 let videoPlayer = AVPlayer(url: url)
                 MediaPlaybackAudioSession.prepare(videoPlayer)
                 player = videoPlayer
             }
-            else { image = UIImage(contentsOfFile: url.path) }
+            else {
+                let isAnimated = await Task.detached(priority: .userInitiated) {
+                    VaultImageLoader.isAnimatedGIF(at: url)
+                }.value
+                let loaded = await VaultImageLoader.mangaPageImage(at: url, maxPixelSize: 4096)
+                guard !Task.isCancelled else { return }
+                animatedURL = isAnimated ? url : nil
+                image = loaded
+                loadFailed = loaded == nil
+            }
         }
         .onDisappear { player?.pause() }
         .onChange(of: scenePhase) { _, phase in
@@ -4224,6 +5350,8 @@ private struct PagedMedia: View {
 
 struct ZoomableImage: UIViewRepresentable {
     let image: UIImage
+    var animatedURL: URL? = nil
+    var isPlaying = true
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -4258,14 +5386,25 @@ struct ZoomableImage: UIViewRepresentable {
     }
 
     func updateUIView(_ scrollView: UIScrollView, context: Context) {
-        if context.coordinator.imageView.image !== image {
+        if context.coordinator.poster !== image {
+            context.coordinator.playback.stop()
+            context.coordinator.poster = image
             context.coordinator.imageView.image = image
             scrollView.setZoomScale(1, animated: false)
         }
+        context.coordinator.playback.update(url: animatedURL, isPlaying: isPlaying, imageView: context.coordinator.imageView)
+    }
+
+    static func dismantleUIView(_ scrollView: UIScrollView, coordinator: Coordinator) {
+        coordinator.playback.stop()
+        coordinator.imageView.image = nil
+        coordinator.poster = nil
     }
 
     final class Coordinator: NSObject, UIScrollViewDelegate {
         let imageView = UIImageView()
+        let playback = VaultGIFPlayback()
+        var poster: UIImage?
         weak var scrollView: UIScrollView?
 
         func viewForZooming(in scrollView: UIScrollView) -> UIView? { imageView }
@@ -4288,6 +5427,8 @@ private struct MangaShelfRow: View {
     let model: VaultViewModel
     let folder: VaultFolder
     let open: () -> Void
+    var isSelected: Bool = false
+    var isSelecting: Bool = false
     @State private var cover: UIImage?
 
     private var chapters: [VaultEntry] {
@@ -4314,14 +5455,31 @@ private struct MangaShelfRow: View {
                 .frame(width: 56, height: 56)
                 .clipShape(RoundedRectangle(cornerRadius: 10))
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(folder.name).font(.headline).foregroundStyle(.primary)
+                    HStack(spacing: 5) {
+                        Text(folder.name).font(.headline).foregroundStyle(.primary)
+                        if folder.favorite {
+                            Image(systemName: "star.fill")
+                                .font(.caption)
+                                .foregroundStyle(Color.yellow)
+                                .accessibilityHidden(true)
+                        }
+                    }
                     Text("\(chapters.count) chapter\(chapters.count == 1 ? "" : "s") • \(totalSize) • \(percent)% read")
                         .font(.subheadline).foregroundStyle(.secondary)
                         .lineLimit(1)
                     ProgressView(value: Double(percent), total: 100)
                 }
                 Spacer()
-                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+                ZStack {
+                    if isSelecting {
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            .font(.title3)
+                            .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                    } else {
+                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+                    }
+                }
+                .frame(width: 44, height: 44)
             }
             .padding(.vertical, 7)
             .contentShape(Rectangle())
@@ -4329,14 +5487,14 @@ private struct MangaShelfRow: View {
         .buttonStyle(.plain)
         .task(id: "\(folder.id.uuidString)-\(chapters.map { $0.thumbnailBlobName ?? "missing" }.joined(separator: "|"))", priority: .userInitiated) {
             if let custom = await model.folderCoverURL(for: folder) {
-                cover = UIImage(contentsOfFile: custom.path)
+                cover = await VaultImageLoader.thumbnailImage(at: custom)
                 return
             }
             guard let first = chapters.sorted(by: {
                 ($0.bookChapter ?? $0.bookVolume ?? .greatestFiniteMagnitude) < ($1.bookChapter ?? $1.bookVolume ?? .greatestFiniteMagnitude)
             }).first,
             let url = await model.thumbnailURL(for: first) else { return }
-            cover = UIImage(contentsOfFile: url.path)
+            cover = await VaultImageLoader.thumbnailImage(at: url)
         }
     }
 }
@@ -4346,6 +5504,9 @@ private enum StorageGridMetrics {
     static let horizontalInset: CGFloat = 12
     static let cardHeight: CGFloat = 188
     static let metadataHeight: CGFloat = 54
+    static let compactCardHeight: CGFloat = 128
+    static let compactMetadataHeight: CGFloat = 18
+    static let compactCardMinimumWidth: CGFloat = 84
 
     static func cardWidth(containerWidth: CGFloat, minimumWidth: CGFloat) -> CGFloat {
         let contentWidth = max(minimumWidth, containerWidth - (horizontalInset * 2))
@@ -4380,17 +5541,17 @@ extension Array where Element == VaultFolder {
 private struct FolderOrderSheet: View {
     @Environment(\.dismiss) private var dismiss
     /// Only the folders currently visible to the user, already in display order.
-    let folders: [VaultFolder]
+    let folders: [FolderOrderItem]
     let showingHiddenFolders: Bool
-    let commit: ([UUID]) -> Void
-    @State private var ordered: [VaultFolder] = []
+    let commit: ([String]) -> Void
+    @State private var ordered: [FolderOrderItem] = []
 
     var body: some View {
         NavigationStack {
             List {
                 Section {
                     ForEach(ordered) { folder in
-                        Label(folder.name, systemImage: folder.displayIconName)
+                        Label(folder.name, systemImage: folder.icon)
                             .font(.body)
                     }
                     .onMove { source, destination in
@@ -4427,6 +5588,9 @@ private struct MangaShelfGridCell: View {
     let model: VaultViewModel
     let folder: VaultFolder
     let open: () -> Void
+    var compact: Bool = false
+    var isSelected: Bool = false
+    var isSelecting: Bool = false
     @State private var cover: UIImage?
 
     private var chapters: [VaultEntry] { model.entries(inFolderID: folder.id).filter { $0.kind == .comic } }
@@ -4440,9 +5604,21 @@ private struct MangaShelfGridCell: View {
         ByteCountFormatter.string(fromByteCount: chapters.reduce(0) { $0 + $1.plainByteCount }, countStyle: .file)
     }
 
+    private var readingPosition: String {
+        guard let chapter = chapters.filter({ $0.lastPageIndex != nil }).max(by: {
+            ($0.lastReadAt ?? .distantPast) < ($1.lastReadAt ?? .distantPast)
+        }) else { return "Not started" }
+        let page = (chapter.lastPageIndex ?? 0) + 1
+        let pageLabel = chapter.pageCount.map { "Page \(page) of \($0)" } ?? "Page \(page)"
+        if let number = chapter.bookChapter {
+            return "Ch \(number.formatted()) • \(pageLabel)"
+        }
+        return pageLabel
+    }
+
     var body: some View {
         Button(action: open) {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: compact ? 5 : 8) {
                 ZStack {
                     Rectangle()
                         .fill(Color(.secondarySystemFill))
@@ -4458,33 +5634,58 @@ private struct MangaShelfGridCell: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
-                    Text("\(percent)%")
-                        .font(.caption2.bold()).monospacedDigit().foregroundStyle(.white)
-                        .padding(.horizontal, 7).padding(.vertical, 4)
-                        .glassEffect(.regular, in: .capsule)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing).padding(7)
+                    if isSelecting {
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            .font(.title2).symbolRenderingMode(.palette)
+                            .foregroundStyle(.white, isSelected ? Color.accentColor : Color.black.opacity(0.35))
+                            .frame(width: 44, height: 44)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                    } else {
+                        Text("\(percent)%")
+                            .font(.caption2.bold()).monospacedDigit().foregroundStyle(.white)
+                            .padding(.horizontal, 7).padding(.vertical, 4)
+                            .glassEffect(.regular, in: .capsule)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing).padding(7)
+                    }
                 }
                 .aspectRatio(1, contentMode: .fit)
-                .clipShape(RoundedRectangle(cornerRadius: 13))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(folder.name).font(.caption.weight(.semibold)).lineLimit(1).foregroundStyle(.primary)
-                    Text("\(chapters.count) ch • \(totalSize)")
-                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                .clipShape(RoundedRectangle(cornerRadius: compact ? 14 : 13))
+                if compact {
+                    Text(folder.name)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, minHeight: StorageGridMetrics.compactMetadataHeight, maxHeight: StorageGridMetrics.compactMetadataHeight, alignment: .topLeading)
+                        .clipped()
+                } else {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 5) {
+                            Text(folder.name).font(.caption.weight(.semibold)).lineLimit(1).foregroundStyle(.primary)
+                            if folder.favorite {
+                                Image(systemName: "star.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.yellow)
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                        Text("\(chapters.count) chapters")
+                            .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                        Text(readingPosition)
+                            .font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+                    }
+                                                .frame(maxWidth: .infinity, minHeight: StorageGridMetrics.metadataHeight, maxHeight: StorageGridMetrics.metadataHeight, alignment: .topLeading)
+                        .clipped()
                 }
-                    .frame(maxWidth: .infinity, minHeight: StorageGridMetrics.metadataHeight, maxHeight: StorageGridMetrics.metadataHeight, alignment: .topLeading)
-                    .clipped()
             }
-            .padding(8)
-            .frame(maxWidth: .infinity, minHeight: StorageGridMetrics.cardHeight, maxHeight: StorageGridMetrics.cardHeight, alignment: .topLeading)
-            .background { Color.clear.glassEffect(.regular, in: .rect(cornerRadius: 18)) }
+            .frame(maxWidth: .infinity, alignment: .topLeading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .task(id: "\(folder.id.uuidString)-\(chapters.map { $0.thumbnailBlobName ?? "missing" }.joined(separator: "|"))", priority: .userInitiated) {
-            if let custom = await model.folderCoverURL(for: folder) { cover = UIImage(contentsOfFile: custom.path); return }
+            if let custom = await model.folderCoverURL(for: folder) { cover = await VaultImageLoader.thumbnailImage(at: custom); return }
             guard let first = chapters.sorted(by: { ($0.bookChapter ?? .greatestFiniteMagnitude) < ($1.bookChapter ?? .greatestFiniteMagnitude) }).first,
                   let url = await model.thumbnailURL(for: first) else { return }
-            cover = UIImage(contentsOfFile: url.path)
+            cover = await VaultImageLoader.thumbnailImage(at: url)
         }
     }
 }
@@ -4543,8 +5744,10 @@ private struct VaultGridCell: View {
     let isSelected: Bool
     let isSelecting: Bool
     let open: () -> Void
+    var compact: Bool = false
     @State private var thumbnail: UIImage?
     @State private var isCloudOnly = false
+    @State private var isOnScreen = false
     private var isReadingItem: Bool { entry.kind == .comic || entry.kind == .ebook || entry.contentType.conforms(to: .pdf) }
     private var readCount: Int { (entry.lastPageIndex.map { $0 + 1 }) ?? 0 }
     private var readPercent: Int? {
@@ -4558,7 +5761,7 @@ private struct VaultGridCell: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: compact ? 5 : 8) {
                 ZStack {
                     Rectangle()
                         .fill(Color(.secondarySystemFill))
@@ -4620,62 +5823,85 @@ private struct VaultGridCell: View {
                     }
                 }
                 .aspectRatio(1, contentMode: .fit)
-                .clipShape(RoundedRectangle(cornerRadius: 13))
-                VStack(alignment: .leading, spacing: 1) {
+                .clipShape(RoundedRectangle(cornerRadius: compact ? 14 : 13))
+                if compact {
                     Text(entry.linkTitle ?? entry.bookTitle ?? entry.originalName)
-                        .lineLimit(entry.kind == .link ? 1 : 2)
-                    if (entry.kind == .link || entry.isSocialPostArchive), let subtitle = entry.linkSubtitle {
-                        Text(subtitle).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
-                    }
-                    Text(entry.kind == .link ? entry.originalName : entry.displaySize)
-                        .font(.caption2).foregroundStyle(.secondary)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
+                        .frame(maxWidth: .infinity, minHeight: StorageGridMetrics.compactMetadataHeight, maxHeight: StorageGridMetrics.compactMetadataHeight, alignment: .topLeading)
+                        .clipped()
+                } else {
+                    VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 5) {
+                            Text(entry.linkTitle ?? entry.bookTitle ?? entry.originalName)
+                                .lineLimit(entry.kind == .link || isReadingItem ? 1 : 2)
+                            if entry.favorite {
+                                Image(systemName: "star.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.yellow)
+                            }
+                        }
+                        if (entry.kind == .link || entry.isSocialPostArchive), let subtitle = entry.linkSubtitle {
+                            Text(subtitle).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+                        }
+                        if entry.isBitcoinWallet {
+                            BitcoinWalletBalanceSummary(walletID: entry.id)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        } else if isReadingItem {
+                            if let chapter = entry.bookChapter {
+                                Text("Chapter \(chapter.formatted())")
+                                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                            Text(readingProgressLabel)
+                                .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                        } else {
+                            Text(entry.kind == .link ? entry.originalName : entry.displaySize)
+                                .font(.caption2).foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .font(.caption.weight(.semibold)).foregroundStyle(.primary)
+                                        .frame(maxWidth: .infinity, minHeight: StorageGridMetrics.metadataHeight, maxHeight: StorageGridMetrics.metadataHeight, alignment: .topLeading)
+                    .clipped()
                 }
-                .font(.caption.weight(.semibold)).foregroundStyle(.primary)
-                .frame(maxWidth: .infinity, minHeight: StorageGridMetrics.metadataHeight, maxHeight: StorageGridMetrics.metadataHeight, alignment: .topLeading)
-                .clipped()
             }
-            .padding(8)
-            .frame(maxWidth: .infinity, minHeight: StorageGridMetrics.cardHeight, maxHeight: StorageGridMetrics.cardHeight, alignment: .topLeading)
-            .background { Color.clear.glassEffect(.regular, in: .rect(cornerRadius: 18)) }
+            .frame(maxWidth: .infinity, alignment: .topLeading)
         // A completed tap opens/selects the item. Unlike a full-cell Button,
-        // this waits for the scroll view's pan recognizer to fail first. The
-        // inset also leaves a small neutral gutter around dense grid cells.
-        .contentShape(.interaction, RoundedRectangle(cornerRadius: 18).inset(by: 4))
+        // this waits for the scroll view's pan recognizer to fail first.
+        .contentShape(.interaction, Rectangle())
         .onTapGesture(perform: open)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isButton)
         .accessibilityAction { open() }
-        // Keyed on identity only. A backfill that fills `thumbnailBlobName`
-        // must not re-key this task and load the same image a second time;
-        // `loadThumbnail()` already awaits the derivative it scheduled.
-        .task(id: entry.id, priority: .userInitiated) {
+        .vaultTrackOnScreen($isOnScreen)
+        .task(id: "\(entry.id.uuidString)-\(entry.thumbnailBlobName ?? "missing")-\(isOnScreen)", priority: .userInitiated) {
+            guard isOnScreen else { return }
             await loadThumbnail()
         }
-        .onDisappear {
-            // A LazyVGrid/VStack cell leaving the viewport should not keep an
-            // expensive legacy thumbnail migration running behind a fast scroll.
-            // The already-decoded image is retained: a context-menu preview
-            // transiently removes the live cell, and clearing it there makes the
-            // grid visibly reload when the menu is dismissed.
-            model.cancelThumbnailBackfill(for: entry.id)
-        }
+        .onDisappear { model.cancelThumbnailBackfill(for: entry.id) }
     }
 
     private func loadThumbnail() async {
-        isCloudOnly = !(await model.isEntryAvailableLocally(entry))
-        // Load thumbnail first (fast, from cache or decrypt)
         let current = model.entry(withID: entry.id) ?? entry
-        if let url = await model.thumbnailURL(for: current) {
+        let isHidden = model.entryIsInHiddenFolder(current)
+        isCloudOnly = isHidden ? current.offloadedToCloud : !(await model.isEntryAvailableLocally(current))
+        // Load thumbnail first (fast, from cache or decrypt)
+        if let url = await model.thumbnailURL(
+            for: current,
+            allowsCloudHydration: !isHidden
+        ) {
             // Encrypted thumbnail derivatives are JPEGs regardless of the
             // source format. Display them directly; asking Quick Look to
             // thumbnail the derivative again is both slower and can fail.
-            if let image = UIImage(contentsOfFile: url.path) {
+            if let image = await VaultImageLoader.thumbnailImage(at: url, maxPixelSize: 512) {
                 thumbnail = image
             } else {
                 let request = QLThumbnailGenerator.Request(
                     fileAt: url,
-                    size: CGSize(width: 360, height: 360),
+                    size: CGSize(width: 768, height: 768),
                     scale: displayScale,
                     representationTypes: .thumbnail
                 )
@@ -4685,8 +5911,28 @@ private struct VaultGridCell: View {
             }
         }
         // Enrich link metadata in background (doesn't block thumbnail display)
-        if entry.kind == .link, !Task.isCancelled {
-            await model.enrichLinkMetadataIfNeeded(for: entry)
+        if (current.kind == .link || current.isSocialPostArchive), !isHidden, !Task.isCancelled {
+            if current.kind == .link {
+                await model.enrichLinkMetadataIfNeeded(for: current)
+            }
+            if thumbnail == nil, !Task.isCancelled {
+                let refreshed = model.entry(withID: entry.id) ?? current
+                if let url = await model.thumbnailURL(for: refreshed, allowsCloudHydration: !isHidden) {
+                    if let image = await VaultImageLoader.thumbnailImage(at: url, maxPixelSize: 512) {
+                        thumbnail = image
+                    } else {
+                        let request = QLThumbnailGenerator.Request(
+                            fileAt: url,
+                            size: CGSize(width: 768, height: 768),
+                            scale: displayScale,
+                            representationTypes: .thumbnail
+                        )
+                        if let representation = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request) {
+                            thumbnail = representation.uiImage
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -4701,6 +5947,7 @@ private struct VaultListRow: View {
     let open: () -> Void
     @State private var thumbnail: UIImage?
     @State private var isCloudOnly = false
+    @State private var isOnScreen = false
     private var isReadingItem: Bool { entry.kind == .comic || entry.kind == .ebook || entry.contentType.conforms(to: .pdf) }
     private var readPercent: Int? {
         guard let total = entry.pageCount, total > 0, let page = entry.lastPageIndex else { return nil }
@@ -4726,9 +5973,17 @@ private struct VaultListRow: View {
                 .clipShape(RoundedRectangle(cornerRadius: 10))
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(entry.linkTitle ?? entry.bookTitle ?? entry.originalName)
-                        .lineLimit(entry.kind == .link ? 1 : 2)
-                        .foregroundStyle(.primary)
+                    HStack(spacing: 5) {
+                        Text(entry.linkTitle ?? entry.bookTitle ?? entry.originalName)
+                            .lineLimit(entry.kind == .link ? 1 : 2)
+                            .foregroundStyle(.primary)
+                        if entry.favorite {
+                            Image(systemName: "star.fill")
+                                .font(.caption)
+                                .foregroundStyle(Color.yellow)
+                                .accessibilityHidden(true)
+                        }
+                    }
                     if (entry.kind == .link || entry.isSocialPostArchive), let subtitle = entry.linkSubtitle {
                         Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                     }
@@ -4741,6 +5996,8 @@ private struct VaultListRow: View {
                             if let readPercent {
                                 Text("\(readPercent)% read")
                             }
+                        } else if entry.isBitcoinWallet {
+                            BitcoinWalletBalanceSummary(walletID: entry.id)
                         } else {
                             Text(entry.displaySize)
                             Text(entry.importedAt, style: .date)
@@ -4774,10 +6031,16 @@ private struct VaultListRow: View {
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isButton)
         .accessibilityAction { open() }
-        // Identity-keyed for the same reason as the grid cell: a completed
-        // backfill must not re-run this task, and a context-menu preview must
-        // not discard the decoded image behind the open menu.
-        .task(id: entry.id, priority: .userInitiated) {
+        .vaultTrackOnScreen($isOnScreen)
+        // Identity-keyed, but gated on actual visibility: lazy stacks
+        // instantiate rows just beyond the viewport, and without the gate a
+        // fast scroll decrypts rows the reader never sees while on-screen
+        // rows wait behind them.
+        .task(
+            id: "\(entry.id.uuidString)-\(entry.thumbnailBlobName ?? "missing")-\(isOnScreen)",
+            priority: .userInitiated
+        ) {
+            guard isOnScreen else { return }
             await loadThumbnail()
         }
         .onDisappear {
@@ -4786,11 +6049,15 @@ private struct VaultListRow: View {
     }
 
     private func loadThumbnail() async {
-        isCloudOnly = !(await model.isEntryAvailableLocally(entry))
-        // Load thumbnail first (fast)
         let current = model.entry(withID: entry.id) ?? entry
-        if let url = await model.thumbnailURL(for: current) {
-            if let image = UIImage(contentsOfFile: url.path) {
+        let isHidden = model.entryIsInHiddenFolder(current)
+        isCloudOnly = isHidden ? current.offloadedToCloud : !(await model.isEntryAvailableLocally(current))
+        // Load thumbnail first (fast)
+        if let url = await model.thumbnailURL(
+            for: current,
+            allowsCloudHydration: !isHidden
+        ) {
+            if let image = await VaultImageLoader.thumbnailImage(at: url, maxPixelSize: 256) {
                 thumbnail = image
             } else {
                 let request = QLThumbnailGenerator.Request(
@@ -4805,128 +6072,480 @@ private struct VaultListRow: View {
             }
         }
         // Enrich link metadata in background
-        if entry.kind == .link, !Task.isCancelled {
-            await model.enrichLinkMetadataIfNeeded(for: entry)
+        if (current.kind == .link || current.isSocialPostArchive), !isHidden, !Task.isCancelled {
+            if current.kind == .link {
+                await model.enrichLinkMetadataIfNeeded(for: current)
+            }
+            if thumbnail == nil, !Task.isCancelled {
+                let refreshed = model.entry(withID: entry.id) ?? current
+                if let url = await model.thumbnailURL(for: refreshed, allowsCloudHydration: !isHidden) {
+                    if let image = await VaultImageLoader.thumbnailImage(at: url, maxPixelSize: 256) {
+                        thumbnail = image
+                    } else {
+                        let request = QLThumbnailGenerator.Request(
+                            fileAt: url,
+                            size: CGSize(width: 168, height: 168),
+                            scale: displayScale,
+                            representationTypes: .thumbnail
+                        )
+                        if let representation = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request) {
+                            thumbnail = representation.uiImage
+                        }
+                    }
+                }
+            }
         }
     }
 }
 
+private struct VaultRecentRow: View {
+    @Environment(\.displayScale) private var displayScale
+    let model: VaultViewModel
+    @ObservedObject var syncState: VaultEntrySyncState
+    let entry: VaultEntry
+    let open: () -> Void
+    @State private var thumbnail: UIImage?
+    @State private var isCloudOnly = false
+
+    private var isReadingItem: Bool { entry.kind == .comic || entry.kind == .ebook || entry.contentType.conforms(to: .pdf) }
+    private var readPercent: Int? {
+        guard let total = entry.pageCount, total > 0, let page = entry.lastPageIndex else { return nil }
+        return min(100, Int((Double(page + 1) / Double(total) * 100).rounded()))
+    }
+
+    var body: some View {
+        Button(action: open) {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10).fill(Color(.secondarySystemFill))
+                    if let thumbnail {
+                        Image(uiImage: thumbnail).resizable().scaledToFill()
+                    } else {
+                        Image(systemName: entry.displaySystemImage).foregroundStyle(.secondary)
+                    }
+                    if syncState.syncingEntryIDs.contains(entry.id) {
+                        ProgressView().tint(.white).padding(6).background(.black.opacity(0.5), in: Circle())
+                    }
+                }
+                .frame(width: 56, height: 56)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 4) {
+                        Text(entry.linkTitle ?? entry.bookTitle ?? entry.originalName)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        if entry.favorite {
+                            Image(systemName: "star.fill")
+                                .font(.caption2)
+                                .foregroundStyle(Color.yellow)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    if entry.isBitcoinWallet {
+                        BitcoinWalletBalanceSummary(walletID: entry.id)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else {
+                        Text(entry.displaySize + "  ·  " + entry.importedAt.formatted(date: .abbreviated, time: .omitted))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    if isReadingItem, let percent = readPercent {
+                        Text("\(percent)% read")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else if isCloudOnly {
+                        Text("Cloud only")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                Image(systemName: "chevron.right")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.vertical, 8)
+            .padding(.horizontal, 8)
+            .background {
+                RoundedRectangle(cornerRadius: 16).fill(Color(.secondarySystemGroupedBackground))
+            }
+            .contentShape(Rectangle())
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel("\(entry.originalName)\(entry.favorite ? ", favorite" : "")")
+            .accessibilityHint("Opens \(entry.originalName)")
+            .accessibilityAction { open() }
+        }
+        .buttonStyle(.plain)
+        .task(id: "\(entry.id.uuidString)-\(entry.thumbnailBlobName ?? "missing")", priority: .userInitiated) {
+            await loadThumbnail()
+        }
+        .onDisappear {
+            model.cancelThumbnailBackfill(for: entry.id)
+        }
+    }
+
+    private func loadThumbnail() async {
+        isCloudOnly = !(await model.isEntryAvailableLocally(entry))
+        let current = model.entry(withID: entry.id) ?? entry
+        if let url = await model.thumbnailURL(for: current) {
+            if let image = await VaultImageLoader.thumbnailImage(at: url, maxPixelSize: 256) {
+                thumbnail = image
+            } else {
+                let request = QLThumbnailGenerator.Request(
+                    fileAt: url,
+                    size: CGSize(width: 168, height: 168),
+                    scale: displayScale,
+                    representationTypes: .thumbnail
+                )
+                if let representation = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request) {
+                    thumbnail = representation.uiImage
+                }
+            }
+        }
+        if (entry.kind == .link || entry.isSocialPostArchive), !Task.isCancelled {
+            if entry.kind == .link {
+                await model.enrichLinkMetadataIfNeeded(for: entry)
+            }
+            if thumbnail == nil, !Task.isCancelled {
+                let refreshed = model.entry(withID: entry.id) ?? entry
+                if let url = await model.thumbnailURL(for: refreshed) {
+                    if let image = await VaultImageLoader.thumbnailImage(at: url, maxPixelSize: 256) {
+                        thumbnail = image
+                    } else {
+                        let request = QLThumbnailGenerator.Request(
+                            fileAt: url,
+                            size: CGSize(width: 168, height: 168),
+                            scale: displayScale,
+                            representationTypes: .thumbnail
+                        )
+                        if let representation = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request) {
+                            thumbnail = representation.uiImage
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct VaultRecentMangaRow: View {
+    let model: VaultViewModel
+    let folder: VaultFolder
+    let open: () -> Void
+    @State private var cover: UIImage?
+
+    private var chapters: [VaultEntry] {
+        model.entries(inFolderID: folder.id).filter { $0.kind == .comic }
+    }
+    private var percent: Int {
+        let total = chapters.compactMap(\.pageCount).reduce(0, +)
+        guard total > 0 else { return 0 }
+        let read = chapters.reduce(0) { $0 + min($1.pageCount ?? 0, ($1.lastPageIndex.map { $0 + 1 }) ?? 0) }
+        return min(100, Int((Double(read) / Double(total) * 100).rounded()))
+    }
+    private var totalSize: String {
+        ByteCountFormatter.string(fromByteCount: chapters.reduce(0) { $0 + $1.plainByteCount }, countStyle: .file)
+    }
+
+    var body: some View {
+        Button(action: open) {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10).fill(Color(.secondarySystemFill))
+                    if let cover {
+                        Image(uiImage: cover).resizable().scaledToFill()
+                    } else {
+                        Image(systemName: "books.vertical.fill").foregroundStyle(.secondary)
+                    }
+                }
+                .frame(width: 56, height: 56)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 4) {
+                        Text(folder.name)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        if folder.favorite {
+                            Image(systemName: "star.fill")
+                                .font(.caption2)
+                                .foregroundStyle(Color.yellow)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    Text("\(chapters.count) ch  ·  \(totalSize)  ·  \(percent)% read")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                Image(systemName: "chevron.right")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.vertical, 8)
+            .padding(.horizontal, 8)
+            .background {
+                RoundedRectangle(cornerRadius: 16).fill(Color(.secondarySystemGroupedBackground))
+            }
+            .contentShape(Rectangle())
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel("\(folder.name)\(folder.favorite ? ", favorite" : "")")
+            .accessibilityHint("Opens \(folder.name)")
+            .accessibilityAction { open() }
+        }
+        .buttonStyle(.plain)
+        .task(id: "\(folder.id.uuidString)-\(chapters.map { $0.thumbnailBlobName ?? "missing" }.joined(separator: "|"))", priority: .userInitiated) {
+            if let custom = await model.folderCoverURL(for: folder) {
+                cover = await VaultImageLoader.thumbnailImage(at: custom)
+                return
+            }
+            guard let first = chapters.sorted(by: { ($0.bookChapter ?? .greatestFiniteMagnitude) < ($1.bookChapter ?? .greatestFiniteMagnitude) }).first,
+                  let url = await model.thumbnailURL(for: first) else { return }
+            cover = await VaultImageLoader.thumbnailImage(at: url)
+        }
+    }
+}
+
+private struct NotificationsButton: View {
+    @ObservedObject var transferState: VaultEntryTransferState
+    let open: () -> Void
+
+    var body: some View {
+        Button(action: open) {
+            Image(systemName: transferState.operations.isEmpty ? "bell" : "bell.badge")
+                .symbolRenderingMode(.palette)
+                .foregroundStyle(transferState.operations.contains(where: \.isError) ? Color.red : Color.accentColor, Color.primary)
+        }
+        .accessibilityLabel("Notifications")
+        .accessibilityValue(transferState.operations.isEmpty ? "No notifications" : "\(transferState.notificationGroups.count) groups, \(transferState.activeOperationCount) running")
+    }
+}
+
+private typealias ItemPreviewSource = VaultEntryTransferState.Operation.ItemPreview
+
 private struct OperationsLogSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var transferState: VaultEntryTransferState
-
-    private var activeOperations: [VaultEntryTransferState.Operation] {
-        transferState.operations.filter(\.isActive).reversed()
-    }
-
-    private var finishedOperations: [VaultEntryTransferState.Operation] {
-        transferState.operations.filter { !$0.isActive }.reversed()
-    }
+    @State private var expansionOverrides: [UUID: Bool] = [:]
 
     var body: some View {
         NavigationStack {
             List {
-                if !activeOperations.isEmpty {
+                if transferState.operations.isEmpty {
+                    ContentUnavailableView("All caught up", systemImage: "bell", description: Text("Import progress and updates will appear here."))
+                        .listRowBackground(Color.clear)
+                }
+                let groups = transferState.notificationGroups
+                if groups.contains(where: \.isActive) {
                     Section {
-                        ForEach(activeOperations) { operation in
-                            HStack(alignment: .center, spacing: 12) {
-                                OperationThumbnail(operation: operation)
-                                VStack(alignment: .leading, spacing: 5) {
-                                    Text(operation.label)
-                                        .font(.subheadline.weight(.semibold))
-                                        .lineLimit(2)
-                                    if let currentItemName = operation.currentItemName {
-                                        Text(currentItemName)
-                                            .font(.caption)
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(2)
-                                    }
-                                    if !operation.detail.isEmpty {
-                                        Text(operation.detail)
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(2)
-                                    }
-                                    if let progress = operation.progress {
-                                        ProgressView(value: progress)
-                                            .tint(.accentColor)
-                                    } else {
-                                        ProgressView()
-                                            .controlSize(.small)
-                                    }
-                                }
-                                if transferState.canCancel(operation.id) {
-                                    Button(role: .destructive) { transferState.cancel(operation.id) } label: {
-                                        Image(systemName: "xmark.circle.fill")
-                                            .font(.title3)
-                                    }
-                                    .buttonStyle(.borderless)
-                                    .accessibilityLabel("Cancel \(operation.label)")
-                                }
-                            }
-                            .padding(.vertical, 4)
+                        ForEach(groups.filter(\.isActive)) { group in
+                            notificationGroup(group)
                         }
                     } header: {
                         HStack {
-                            Text("Active")
+                            Text("In progress")
                             Spacer()
-                            if activeOperations.contains(where: { transferState.canCancel($0.id) }) {
+                            if transferState.operations.contains(where: { transferState.canCancel($0.id) }) {
                                 Button("Cancel All", role: .destructive) { transferState.cancelAll() }
                                     .textCase(nil)
                             }
                         }
                     }
                 }
-                Section("Activity Log") {
-                    if finishedOperations.isEmpty {
-                        Text("No activity yet")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(finishedOperations) { op in
-                            HStack(alignment: .top, spacing: 12) {
-                                Image(systemName: op.systemImage)
-                                    .frame(width: 24, height: 24)
-                                    .foregroundStyle(op.isError ? .red : .secondary)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(op.label)
-                                        .font(.subheadline)
-                                        .fontWeight(op.isError ? .semibold : .regular)
-                                        .foregroundStyle(op.isError ? .red : .primary)
-                                    if !op.detail.isEmpty {
-                                        Text(op.detail)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(4)
-                                    }
-                                    Text(op.timestamp, style: .time)
-                                        .font(.caption2)
-                                        .foregroundStyle(.tertiary)
-                                }
-                                Spacer()
-                            }
-                            .padding(.vertical, 2)
+                if groups.contains(where: { !$0.isActive }) {
+                    Section("Recent") {
+                        ForEach(groups.filter { !$0.isActive }) { group in
+                            notificationGroup(group)
                         }
                     }
                 }
+                if !transferState.cancelledOperationKeys.isEmpty {
+                    Section {
+                        Button("Resume Paused Work") { transferState.resumeAllSuppressed() }
+                    } footer: {
+                        Text("Cancelled background work stays paused until you resume it.")
+                    }
+                }
             }
-            .navigationTitle("Activity")
+            .navigationTitle("Notifications")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Clear") { transferState.clearCompleted() }
-                        .disabled(finishedOperations.isEmpty)
+                        .disabled(!transferState.operations.contains { !$0.isActive })
                 }
             }
         }
         .presentationDetents([.medium, .large])
     }
+
+    private func notificationGroup(_ group: VaultEntryTransferState.NotificationGroup) -> some View {
+        DisclosureGroup(isExpanded: expansionBinding(for: group)) {
+            ForEach(group.operations.reversed()) { operation in
+                HStack(alignment: .top, spacing: 12) {
+                    OperationItemThumbnail(
+                        preview: operation.previewURL.map { $0.isFileURL ? ItemPreviewSource.file($0) : ItemPreviewSource.remote($0) },
+                        fallbackSystemImage: operation.systemImage,
+                        size: 54
+                    )
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(operation.label).font(.subheadline.weight(.medium))
+                            .foregroundStyle(operation.isError ? .red : .primary)
+                        if let name = operation.currentItemName, operation.items.isEmpty {
+                            Text(name).font(.caption).lineLimit(2)
+                        }
+                        if !operation.detail.isEmpty {
+                            Text(operation.detail).font(.caption).foregroundStyle(.secondary)
+                        }
+                        if operation.isActive {
+                            if let progress = operation.progress {
+                                ProgressView(value: progress)
+                            } else {
+                                ProgressView().controlSize(.small)
+                            }
+                        }
+                        Text(operation.timestamp, style: .time).font(.caption2).foregroundStyle(.tertiary)
+                    }
+                    Spacer(minLength: 0)
+                    if transferState.canCancel(operation.id) {
+                        Button(role: .destructive) { transferState.cancel(operation.id) } label: {
+                            Image(systemName: "xmark.circle.fill")
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Cancel \(operation.label)")
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+            ForEach(group.operations.flatMap { operation in operation.items.map { OperationItemEntry(operation: operation, item: $0) } }) { entry in
+                operationItemRow(operation: entry.operation, item: entry.item)
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                Label(group.title, systemImage: group.failureCount > 0 ? "exclamationmark.circle" : (group.isActive ? "arrow.down.circle" : "checkmark.circle"))
+                    .font(.headline)
+                Text(group.summary).font(.caption).foregroundStyle(.secondary)
+                if let current = group.operations.last(where: \.isActive) {
+                    Text(current.currentItemName ?? current.label).font(.subheadline).lineLimit(1)
+                    if !current.detail.isEmpty {
+                        Text(current.detail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    }
+                    if let progress = group.progress {
+                        ProgressView(value: progress)
+                    } else {
+                        ProgressView().controlSize(.small)
+                    }
+                }
+            }
+            .padding(.vertical, 6)
+        }
+    }
+
+    /// Running work opens by default so its progress and cancel control are
+    /// visible without a tap; finished work stays collapsed.
+    private func expansionBinding(for group: VaultEntryTransferState.NotificationGroup) -> Binding<Bool> {
+        Binding(
+            get: { expansionOverrides[group.id] ?? group.isActive },
+            set: { expansionOverrides[group.id] = $0 }
+        )
+    }
+
+    private func operationItemRow(operation: VaultEntryTransferState.Operation, item: VaultEntryTransferState.Operation.Item) -> some View {
+        HStack(spacing: 12) {
+            OperationItemThumbnail(
+                preview: item.preview,
+                fallbackSystemImage: item.kind == "Video" ? "video.fill" : (item.kind == nil ? operation.systemImage : "photo"),
+                size: 40
+            )
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.name)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(2)
+                Text(item.statusSummary)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+            operationItemStatus(operation: operation, item: item)
+        }
+        .padding(.vertical, 2)
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder
+    private func operationItemStatus(operation: VaultEntryTransferState.Operation, item: VaultEntryTransferState.Operation.Item) -> some View {
+        switch item.state {
+        case .queued:
+            HStack(spacing: 8) {
+                Text("Queued")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                if transferState.canCancelItem(operation.id, item.id) {
+                    Button(role: .destructive) { transferState.cancelItem(operation.id, item.id) } label: {
+                        Image(systemName: "xmark.circle")
+                            .font(.body)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Cancel \(item.name)")
+                }
+            }
+        case .running:
+            ProgressView()
+                .controlSize(.small)
+        case .completed:
+            Image(systemName: "checkmark.circle.fill")
+                .font(.caption)
+                .foregroundStyle(.green)
+                .accessibilityLabel("Imported")
+        case .failed:
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.caption)
+                .foregroundStyle(.red)
+                .accessibilityLabel("Failed")
+        case .cancelled:
+            Image(systemName: "minus.circle")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .accessibilityLabel("Skipped")
+        }
+    }
 }
 
-private struct OperationThumbnail: View {
-    @Environment(\.displayScale) private var displayScale
+/// Pairs an operation with one of its items so ForEach can flatten item rows
+/// into the group's disclosure content.
+private struct OperationItemEntry: Identifiable {
     let operation: VaultEntryTransferState.Operation
+    let item: VaultEntryTransferState.Operation.Item
+    var id: UUID { item.id }
+}
+
+private struct OperationItemThumbnail: View {
+    @Environment(\.displayScale) private var displayScale
+    let preview: VaultEntryTransferState.Operation.ItemPreview?
+    let fallbackSystemImage: String
+    var size: CGFloat = 40
     @State private var localImage: UIImage?
+    @State private var isOnScreen = false
+
+    init(preview: VaultEntryTransferState.Operation.ItemPreview?, fallbackSystemImage: String, size: CGFloat) {
+        self.preview = preview
+        self.fallbackSystemImage = fallbackSystemImage
+        self.size = size
+    }
 
     var body: some View {
         Group {
@@ -4934,8 +6553,8 @@ private struct OperationThumbnail: View {
                 Image(uiImage: localImage)
                     .resizable()
                     .scaledToFill()
-            } else if let previewURL = operation.previewURL, !previewURL.isFileURL {
-                AsyncImage(url: previewURL) { phase in
+            } else if isOnScreen, case .remote(let url) = preview {
+                AsyncImage(url: url) { phase in
                     if let image = phase.image {
                         image.resizable().scaledToFill()
                     } else {
@@ -4946,97 +6565,64 @@ private struct OperationThumbnail: View {
                 fallback
             }
         }
-        .frame(width: 54, height: 54)
-        .background(.quaternary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .task(id: operation.previewURL) {
+        .frame(width: size, height: size)
+        .background(.quaternary, in: RoundedRectangle(cornerRadius: size * 0.185, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: size * 0.185, style: .continuous))
+        .vaultTrackOnScreen($isOnScreen)
+        .task(id: "\(String(describing: preview))-\(isOnScreen)") {
+            guard isOnScreen else { return }
             localImage = nil
-            guard let previewURL = operation.previewURL, previewURL.isFileURL else { return }
-            if let image = UIImage(contentsOfFile: previewURL.path) {
-                localImage = image
-                return
+            switch preview {
+            case .file(let url):
+                let pixelSize = max(1, Int((size * displayScale).rounded(.up)))
+                if let image = await VaultImageLoader.thumbnailImage(at: url, maxPixelSize: pixelSize) {
+                    localImage = image
+                    return
+                }
+                let request = QLThumbnailGenerator.Request(
+                    fileAt: url,
+                    size: CGSize(width: size * 2, height: size * 2),
+                    scale: displayScale,
+                    representationTypes: .thumbnail
+                )
+                localImage = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request).uiImage
+            case .photoAsset(let identifier):
+                localImage = await Self.photoLibraryThumbnail(identifier: identifier, pointSize: size, scale: displayScale)
+            case .remote, .none:
+                break
             }
-            let request = QLThumbnailGenerator.Request(
-                fileAt: previewURL,
-                size: CGSize(width: 108, height: 108),
-                scale: displayScale,
-                representationTypes: .thumbnail
-            )
-            localImage = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request).uiImage
+        }
+        .onChange(of: isOnScreen) { _, isVisible in
+            if !isVisible { localImage = nil }
         }
     }
 
     private var fallback: some View {
-        Image(systemName: operation.systemImage)
-            .font(.title2)
+        Image(systemName: fallbackSystemImage)
+            .font(size > 48 ? .title2 : .headline)
             .foregroundStyle(.secondary)
     }
-}
 
-private struct TrashView: View {
-    @Environment(\.dismiss) private var dismiss
-    @ObservedObject var model: VaultViewModel
-    @State private var selection: Set<UUID> = []
-    @State private var confirmDeleteAll = false
-
-    private var visibleTrashEntries: [VaultEntry] {
-        model.trashedEntries.filter { entry in
-            model.entryCanAppearInAggregate(entry) || entry.folderID == model.selectedFolderID
-        }
-    }
-
-    var body: some View {
-        NavigationStack {
-            List {
-                ForEach(visibleTrashEntries) { entry in
-                    VaultListRow(
-                        model: model,
-                        syncState: model.entryTransferState.entrySyncState,
-                        entry: entry,
-                        isSelected: selection.contains(entry.id),
-                        isSelecting: true
-                    ) {
-                        if selection.contains(entry.id) { selection.remove(entry.id) }
-                        else { selection.insert(entry.id) }
-                    }
-                    .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
-                }
+    private static func photoLibraryThumbnail(identifier: String, pointSize: CGFloat, scale: CGFloat) async -> UIImage? {
+        await withCheckedContinuation { continuation in
+            guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject else {
+                continuation.resume(returning: nil)
+                return
             }
-            .overlay {
-                if visibleTrashEntries.isEmpty {
-                    ContentUnavailableView("Trash Is Empty", systemImage: "trash")
-                }
-            }
-            .navigationTitle("Trash")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
-                ToolbarItem(placement: .primaryAction) {
-                    Button("Delete All", role: .destructive) { confirmDeleteAll = true }
-                        .disabled(visibleTrashEntries.isEmpty)
-                }
-                ToolbarItemGroup(placement: .bottomBar) {
-                    Button("Restore") {
-                        model.restoreFromTrash(ids: selection)
-                        selection.removeAll()
-                    }
-                    .disabled(selection.isEmpty)
-                    Spacer()
-                    Button("Delete Permanently", role: .destructive) {
-                        let ids = selection
-                        selection.removeAll()
-                        Task { await model.permanentlyDelete(ids: ids) }
-                    }
-                    .disabled(selection.isEmpty)
-                }
-            }
-            .alert("Delete Everything in Trash?", isPresented: $confirmDeleteAll) {
-                Button("Cancel", role: .cancel) {}
-                Button("Delete All", role: .destructive) {
-                    let ids = Set(visibleTrashEntries.map(\.id))
-                    Task { await model.permanentlyDelete(ids: ids) }
-                }
-            } message: {
-                Text("This permanently deletes every item currently shown in Trash and cannot be undone.")
+            let options = PHImageRequestOptions()
+            options.deliveryMode = .fastFormat
+            options.isNetworkAccessAllowed = false
+            var didResume = false
+            PHImageManager.default().requestImage(
+                for: asset,
+                targetSize: CGSize(width: pointSize * scale, height: pointSize * scale),
+                contentMode: .aspectFill,
+                options: options
+            ) { image, info in
+                let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+                guard !didResume, !isDegraded || image != nil else { return }
+                didResume = true
+                continuation.resume(returning: image)
             }
         }
     }
