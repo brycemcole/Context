@@ -7,6 +7,9 @@ struct ContextSettingsView: View {
     @ObservedObject var model: VaultViewModel
     var onLinkeeperImportStarted: () -> Void = {}
     @AppStorage("privacy.fetchLinkPreviews") private var fetchLinkPreviews = true
+    @AppStorage("privacy.fetchHiddenLinkPreviews") private var fetchHiddenLinkPreviews = true
+    @AppStorage(VaultViewModel.convertWebLinksDefaultsKey) private var convertWebLinks = true
+    @AppStorage(SocialResolver.baseURLDefaultsKey) private var instagramResolverURL = SocialResolver.defaultBaseURL
     @AppStorage(ContextSecurityPolicy.autoLockDefaultsKey) private var autoLockRaw = ContextSecurityPolicy.defaultAutoLock.rawValue
     @AppStorage(ContextSecurityPolicy.idleLockDefaultsKey) private var idleLockRaw = ContextSecurityPolicy.defaultIdleLock.rawValue
     @AppStorage(ContextSecurityPolicy.screenshotWarningDefaultsKey) private var warnOnScreenshot = true
@@ -16,6 +19,8 @@ struct ContextSettingsView: View {
     @AppStorage(VaultCloudOffload.enabledDefaultsKey) private var cloudOffloadEnabled = true
     @AppStorage(VaultCloudOffloadRetention.defaultsKey) private var cloudOffloadRetentionRaw = VaultCloudOffloadRetention.default.rawValue
     @AppStorage(VaultOffloadBudget.defaultsKey) private var offloadBudgetRaw = VaultOffloadBudget.default.rawValue
+    @AppStorage(VaultStorageOptimization.enabledDefaultsKey) private var storageOptimizationEnabled = true
+    @AppStorage(VaultStorageOptimization.mediaQualityDefaultsKey) private var storageOptimizationQualityRaw = MediaCompressionChoice.fullHD.rawValue
     @AppStorage(ContextHighlightColor.defaultsKey) private var highlightColor: ContextHighlightColor = .blue
     @State private var libraryCounts = SettingsLibraryCounts()
     @State private var duressConfigured = false
@@ -29,6 +34,8 @@ struct ContextSettingsView: View {
     @State private var backupDestination: URL?
     @State private var importingBackupURL: URL?
     @State private var isChoosingBackupFile = false
+    @State private var instagramAccessKeyDraft = ""
+    @State private var instagramAccessKeyStatus: String?
 
    var body: some View {
        NavigationStack {
@@ -224,19 +231,109 @@ struct ContextSettingsView: View {
                             Text("Nothing moves until iCloud holds an encrypted, verified copy. Local files are never deleted without that mirror.")
                         }
                     }
+
+                    Section {
+                        Toggle(isOn: $storageOptimizationEnabled) {
+                            Label("Space-Saving Storage", systemImage: "archivebox.fill")
+                        }
+                        if storageOptimizationEnabled {
+                            Picker(selection: $storageOptimizationQualityRaw) {
+                                Text("High (1080p)").tag(MediaCompressionChoice.fullHD.rawValue)
+                                Text("Compact (720p)").tag(MediaCompressionChoice.HD.rawValue)
+                            } label: {
+                                Label("Photo & Video Quality", systemImage: "photo.on.rectangle")
+                            }
+                            let remaining = model.storageOptimizationCandidateCount
+                            LabeledContent("Not Yet Optimized") {
+                                Text("\(remaining)")
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                            }
+                            Button {
+                                model.optimizeExistingStorage()
+                            } label: {
+                                Label("Optimize Existing Library", systemImage: "wand.and.stars")
+                            }
+                            .disabled(!model.isUnlocked || remaining == 0)
+                        }
+                    } header: {
+                        Text("Storage Optimization")
+                    } footer: {
+                        Text("New photos and saved posts are stored as HEIC and videos as HEVC at the selected quality, keeping capture date, location and HDR. Documents use stronger compression before encryption. The existing library is re-encoded in the background, smallest items first, and resumes whenever iOS allows. Items that are already efficient are left untouched. Re-encoding photos and videos is lossy and permanent.")
+                    }
                 }
 
                 Section {
                     Toggle(isOn: $fetchLinkPreviews) {
                         Label("Fetch Link Previews", systemImage: "link.badge.plus")
                     }
+                    Toggle(isOn: $fetchHiddenLinkPreviews) {
+                        Label("Previews for Hidden Links", systemImage: "eye.slash")
+                    }
+                    .disabled(!fetchLinkPreviews)
+                    Toggle(isOn: $convertWebLinks) {
+                        Label("Save Media From Links", systemImage: "photo.on.rectangle.angled")
+                    }
                 } header: {
                     Text("Privacy")
                } footer: {
-                   Text(fetchLinkPreviews
+                   Text((fetchLinkPreviews
                         ? "Opening visible link cards may contact their websites to retrieve titles and artwork."
+                            + (fetchHiddenLinkPreviews ? " Links in Hidden folders are included while that folder is open." : " Links in Hidden folders never contact their websites.")
                         : "Saved links remain private until you open them; Context will not fetch preview metadata automatically.")
+                        + (convertWebLinks
+                            ? " Imported links to a photo or video save that media; pages with several photos or videos are archived locally with everything playable."
+                            : ""))
                }
+
+                Section {
+                    NavigationLink {
+                        AppIconPickerView()
+                    } label: {
+                        Label("App Icon", systemImage: "app.badge")
+                    }
+                }
+
+                Section {
+                    NavigationLink {
+                        XMediaBrowser(model: model, initialRoute: .login)
+                    } label: {
+                        Label("X / Twitter Login & Media", systemImage: "photo.on.rectangle")
+                    }
+                } header: {
+                    Text("X / Twitter")
+                } footer: {
+                    Text("Sign in on X’s own page to browse profiles, search, bookmarks, and your timeline as a gallery. Your login stays in this device’s web session and can archive posts your account can access.")
+                }
+
+                Section {
+                    NavigationLink {
+                        InstagramLoginView()
+                    } label: {
+                        Label("Sign In to Instagram", systemImage: "person.crop.circle")
+                    }
+                } header: {
+                    Text("Instagram")
+                } footer: {
+                    Text("Sign in to save posts your Instagram account can access. Your session stays on this device.")
+                }
+
+                Section {
+                    NavigationLink {
+                        TumblrAPIConnectView()
+                    } label: {
+                        Label("Connect Tumblr with Safari", systemImage: "safari")
+                    }
+                    NavigationLink {
+                        TumblrLoginView()
+                    } label: {
+                        Label("Sign In to Tumblr", systemImage: "person.crop.circle")
+                    }
+                } header: {
+                    Text("Tumblr")
+                } footer: {
+                    Text("Connect through Safari to use Google sign-in, or sign in with a Tumblr password. Your credentials stay on this device.")
+                }
 
                 Section {
                     Button {
@@ -253,7 +350,41 @@ struct ContextSettingsView: View {
                 } header: {
                     Text("Links")
                 } footer: {
-                    Text("Downloads media from saved social links (X, Instagram, Reddit, Tumblr) and stores them as offline archives. This runs on demand instead of automatically.")
+                    Text("Archives saved social links on demand. Newly shared Tumblr posts are also archived automatically after they are saved.")
+                }
+
+                Section {
+                    TextField("https://your-resolver.example.ts.net", text: $instagramResolverURL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .accessibilityIdentifier("settings.instagramResolverURL")
+                    HStack {
+                        SecureField("Access key", text: $instagramAccessKeyDraft)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .accessibilityIdentifier("settings.instagramResolverKey")
+                        Button("Save") { saveInstagramAccessKey() }
+                            .disabled(instagramAccessKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    if SocialResolver.accessKey != nil {
+                        Button(role: .destructive) {
+                            SocialResolver.removeAccessKey()
+                            instagramAccessKeyDraft = ""
+                            instagramAccessKeyStatus = "Access key removed."
+                        } label: {
+                            Label("Forget Access Key", systemImage: "key.slash")
+                        }
+                    }
+                    if let instagramAccessKeyStatus {
+                        Text(instagramAccessKeyStatus)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("Social Resolver")
+                } footer: {
+                    Text("Instagram serves some posts only to signed-in clients. An optional resolver can archive them using its own session; Context keeps only its access key in this iPhone’s Keychain.")
                 }
 
                 Section {
@@ -482,6 +613,9 @@ struct ContextSettingsView: View {
                     Text("Instagram embed-context extraction adapts cobalt's instagram service (AGPL-3.0, imputnet/cobalt). Source: https://github.com/imputnet/cobalt")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    Text("The optional Instagram resolver uses aiograpi-rest (MIT, subzeroid/aiograpi-rest) with aiograpi, a maintained Instagram private-API client. Source: https://github.com/subzeroid/aiograpi-rest")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     Text("Social post fallback reads from third-party mirrors and metadata readers (vxtwitter, X syndication, Microlink) when the platform itself stops serving public post data.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -597,6 +731,16 @@ struct ContextSettingsView: View {
         }.value
         guard !Task.isCancelled else { return }
         duressConfigured = configured
+    }
+
+    private func saveInstagramAccessKey() {
+        do {
+            try SocialResolver.saveAccessKey(instagramAccessKeyDraft)
+            instagramAccessKeyDraft = ""
+            instagramAccessKeyStatus = "Access key saved."
+        } catch {
+            instagramAccessKeyStatus = "Could not save the access key."
+        }
     }
 
 }

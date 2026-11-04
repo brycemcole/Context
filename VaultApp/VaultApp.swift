@@ -9,10 +9,15 @@ struct VaultApp: App {
 
     @AppStorage(ContextHighlightColor.defaultsKey) private var highlightColor: ContextHighlightColor = .blue
 
+    init() {
+        SocialResolver.applyLaunchOverrides()
+    }
+
     var body: some Scene {
         WindowGroup {
             ContentView(model: model)
                 .accentColor(highlightColor.color)
+                .tint(highlightColor.color)
                 .modifier(VaultPrivacyCurtain(model: model))
                 .onReceive(NotificationCenter.default.publisher(
                     for: UIApplication.userDidTakeScreenshotNotification
@@ -107,7 +112,7 @@ private struct HiddenContentCurtain: View {
 }
 
 enum ContextHighlightColor: String, CaseIterable, Identifiable {
-    case blue, green, orange, pink, purple, teal
+    case blue, green, forest, orange, pink, purple, teal
 
     static let defaultsKey = "appearance.highlightColor"
 
@@ -118,6 +123,7 @@ enum ContextHighlightColor: String, CaseIterable, Identifiable {
         switch self {
         case .blue: .blue
         case .green: .green
+        case .forest: Color(red: 31.0 / 255.0, green: 122.0 / 255.0, blue: 92.0 / 255.0)
         case .orange: .orange
         case .pink: Color(red: 1.0, green: 109.0 / 255.0, blue: 177.0 / 255.0)
         case .purple: .purple

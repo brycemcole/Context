@@ -3,17 +3,45 @@ import Foundation
 @MainActor
 final class VaultCloudDownloadProgress {
     private let query = NSMetadataQuery()
+    private let continuation: AsyncStream<Double?>.Continuation
+    private var observers: [NSObjectProtocol] = []
+
+    /// Emits the download fraction each time iCloud reports a change, so
+    /// callers redraw on real updates instead of guessing on a timer.
+    let updates: AsyncStream<Double?>
 
     init(url: URL) {
+        let (stream, continuation) = AsyncStream.makeStream(of: Double?.self, bufferingPolicy: .bufferingNewest(1))
+        updates = stream
+        self.continuation = continuation
         query.searchScopes = [NSMetadataQueryUbiquitousDocumentsScope, NSMetadataQueryUbiquitousDataScope]
         query.searchItems = [url]
         query.predicate = NSPredicate(format: "%K == %@", NSMetadataItemFSNameKey, url.lastPathComponent)
-        query.notificationBatchingInterval = 0.5
+        query.valueListAttributes = [
+            NSMetadataUbiquitousItemPercentDownloadedKey,
+            NSMetadataUbiquitousItemIsDownloadingKey
+        ]
+        query.notificationBatchingInterval = 0.25
+        for name in [NSNotification.Name.NSMetadataQueryDidStartGathering,
+                     .NSMetadataQueryGatheringProgress,
+                     .NSMetadataQueryDidUpdate,
+                     .NSMetadataQueryDidFinishGathering] {
+            observers.append(NotificationCenter.default.addObserver(forName: name, object: query, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.emit() }
+            })
+        }
         query.start()
     }
 
     func stop() {
         query.stop()
+        observers.forEach { NotificationCenter.default.removeObserver($0) }
+        observers = []
+        continuation.finish()
+    }
+
+    private func emit() {
+        continuation.yield(snapshot().fraction)
     }
 
     func snapshot() -> (fraction: Double?, isDownloading: Bool) {
@@ -70,6 +98,69 @@ enum VaultSyncService {
     /// wait a moment for iCloud before the cell falls back to retrying later.
     private static let cloudPreviewMaterializationTimeout: TimeInterval = 4
     private static let cloudMaterializationPollInterval: TimeInterval = 0.25
+    /// iCloud file-provider calls can block their thread for seconds, or
+    /// indefinitely when the daemon stalls. Swift's cooperative pool never
+    /// grows past the core count, so a few stuck hydrations there starved every
+    /// thumbnail decode until relaunch. GCD adds threads around blocked ones.
+    private static let fileProviderQueue = DispatchQueue(
+        label: "vault.file-provider",
+        qos: .utility,
+        attributes: .concurrent
+    )
+
+    /// Status calls give up after this long so a stalled daemon surfaces as an
+    /// error instead of holding the single foreground download slot forever.
+    private static let fileProviderCallTimeout: TimeInterval = 45
+
+    private final class FileProviderCall<T: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<T, Error>?
+        private var outcome: Result<T, Error>?
+
+        func install(_ continuation: CheckedContinuation<T, Error>) {
+            lock.lock()
+            if let outcome {
+                lock.unlock()
+                continuation.resume(with: outcome)
+            } else {
+                self.continuation = continuation
+                lock.unlock()
+            }
+        }
+
+        func finish(_ result: Result<T, Error>) {
+            lock.lock()
+            guard outcome == nil else { lock.unlock(); return }
+            outcome = result
+            let waiting = continuation
+            continuation = nil
+            lock.unlock()
+            waiting?.resume(with: result)
+        }
+    }
+
+    /// Runs blocking file-provider work off the cooperative pool. Cancellation
+    /// and `timeout` return to the caller immediately even if the underlying
+    /// call never comes back, so a hung hydration cannot keep its slot.
+    static func onFileProviderQueue<T: Sendable>(
+        timeout: TimeInterval? = fileProviderCallTimeout,
+        _ work: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        let call = FileProviderCall<T>()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                call.install(continuation)
+                fileProviderQueue.async { call.finish(Result { try work() }) }
+                if let timeout {
+                    fileProviderQueue.asyncAfter(deadline: .now() + timeout) {
+                        call.finish(.failure(SyncError.cloudFileUnavailable("iCloud did not respond")))
+                    }
+                }
+            }
+        } onCancel: {
+            call.finish(.failure(CancellationError()))
+        }
+    }
 
     /// Restores only the small encrypted control files needed to open an
     /// existing iCloud vault. Object bodies stay in iCloud until a visible or
@@ -165,7 +256,12 @@ enum VaultSyncService {
             cloudRoot: cloudRoot,
             materializationTimeout: cloudPreviewMaterializationTimeout
         )
-        try finishRestoreIfComplete(allEntries: allEntries, localRoot: localRoot)
+        // Every visible cell lands here. The completion check enumerates the
+        // whole objects directory, so thumbnail callers share one check per
+        // interval; body hydrations still check on every call.
+        if shouldCheckRestoreAfterThumbnail() {
+            try finishRestoreIfComplete(allEntries: allEntries, localRoot: localRoot)
+        }
         return result.copiedFileCount > 0
             || FileManager.default.fileExists(
                 atPath: localRoot
@@ -178,16 +274,17 @@ enum VaultSyncService {
     static func cancelCloudDownloads(for entries: [VaultEntry], cloudRoot: URL) {
         let objects = cloudRoot.appendingPathComponent(objectsDirectoryName, isDirectory: true)
         for entry in entries where !entry.ephemeralDuplicate && entry.pinnedLocally != true {
-            for name in associatedBlobNames(for: entry) {
-                let url = objects.appendingPathComponent(name)
-                let values = try? url.resourceValues(forKeys: [
-                    .isUbiquitousItemKey,
-                    .ubiquitousItemIsDownloadingKey
-                ])
-                guard values?.isUbiquitousItem == true,
-                      values?.ubiquitousItemIsDownloading == true else { continue }
-                try? FileManager.default.evictUbiquitousItem(at: url)
-            }
+            // Only bodies are worth abandoning. Thumbnails are tiny and are what
+            // the grid is waiting on; evicting them mid-download left every
+            // revealed hidden folder blank after a folder switch.
+            let url = objects.appendingPathComponent(entry.blobName)
+            let values = try? url.resourceValues(forKeys: [
+                .isUbiquitousItemKey,
+                .ubiquitousItemIsDownloadingKey
+            ])
+            guard values?.isUbiquitousItem == true,
+                  values?.ubiquitousItemIsDownloading == true else { continue }
+            try? FileManager.default.evictUbiquitousItem(at: url)
         }
     }
 
@@ -313,22 +410,26 @@ enum VaultSyncService {
             try Task.checkCancellation()
             let source = sourceObjects.appendingPathComponent(name)
             let destination = destinationObjects.appendingPathComponent(name)
-            // A complete local copy needs neither cloud bytes nor a cloud wait.
-            // Leaving this check first is what keeps previews appearing while a
-            // heavy body download owns the file provider.
             let knownBytes = knownByteCounts[name] ?? 0
-            let expectedBytes = knownBytes > 0 ? knownBytes : byteCount(at: source)
-            if isComplete(destination, comparedTo: expectedBytes) {
+            let isPlaceholder: Bool? = try await onFileProviderQueue {
+                // A complete local copy needs neither cloud bytes nor a cloud wait.
+                // Leaving this check first is what keeps previews appearing while a
+                // heavy body download owns the file provider.
+                let expectedBytes = knownBytes > 0 ? knownBytes : byteCount(at: source)
+                if isComplete(destination, comparedTo: expectedBytes) { return nil }
+
+                guard FileManager.default.fileExists(atPath: source.path) || hasCloudPlaceholder(at: source) else {
+                    throw SyncError.missingCloudFile(name)
+                }
+                let isPlaceholder = try cloudDownloadIsPending(at: source)
+                if isPlaceholder {
+                    try FileManager.default.startDownloadingUbiquitousItem(at: source)
+                }
+                return isPlaceholder
+            }
+            guard let isPlaceholder else {
                 reportResolved()
                 continue
-            }
-
-            guard FileManager.default.fileExists(atPath: source.path) || hasCloudPlaceholder(at: source) else {
-                throw SyncError.missingCloudFile(name)
-            }
-            let isPlaceholder = try cloudDownloadIsPending(at: source)
-            if isPlaceholder {
-                try FileManager.default.startDownloadingUbiquitousItem(at: source)
             }
             pending.append(PendingBlob(
                 name: name,
@@ -354,17 +455,20 @@ enum VaultSyncService {
                 isPlaceholder: blob.isPlaceholder,
                 timeout: materializationTimeout
             )
-            let materializedBytes = blob.knownBytes > 0 ? blob.knownBytes : byteCount(at: blob.source)
-            if isComplete(blob.destination, comparedTo: materializedBytes) { continue }
+            let outcome = try await onFileProviderQueue(timeout: nil) { () -> (copied: Bool, bytes: Int64) in
+                let materializedBytes = blob.knownBytes > 0 ? blob.knownBytes : byteCount(at: blob.source)
+                if isComplete(blob.destination, comparedTo: materializedBytes) { return (false, materializedBytes) }
 
-            let didCopy = try copyIfChanged(from: blob.source, to: blob.destination)
-            guard isComplete(blob.destination, comparedTo: materializedBytes) else {
-                try? FileManager.default.removeItem(at: blob.destination)
-                throw SyncError.incompleteCloudCopy(blob.name)
+                let didCopy = try copyIfChanged(from: blob.source, to: blob.destination)
+                guard isComplete(blob.destination, comparedTo: materializedBytes) else {
+                    try? FileManager.default.removeItem(at: blob.destination)
+                    throw SyncError.incompleteCloudCopy(blob.name)
+                }
+                return (didCopy, materializedBytes)
             }
-            if didCopy {
+            if outcome.copied {
                 copiedFiles += 1
-                copiedBytes += materializedBytes
+                copiedBytes += outcome.bytes
             }
         }
         return SyncResult(copiedFileCount: copiedFiles, removedFileCount: 0, copiedByteCount: copiedBytes)
@@ -396,6 +500,39 @@ enum VaultSyncService {
         return FileManager.default.fileExists(atPath: placeholder.path)
     }
 
+    /// Thumbnails for a restored library live in iCloud until needed, and a
+    /// dataless copy takes seconds to materialize. Requesting them only when
+    /// a cell appears meant a scrolling user always outran the download, so
+    /// callers ask for the derivatives just ahead of the viewport. Evicted
+    /// copies are only requested; bytes that already arrived are copied into
+    /// the local mirror so the visible cell decrypts without touching iCloud.
+    static func prefetchThumbnails(
+        _ names: [String],
+        localRoot: URL,
+        cloudRoot: URL,
+        isCancelled: () -> Bool = { false }
+    ) {
+        let sourceObjects = cloudRoot.appendingPathComponent(objectsDirectoryName, isDirectory: true)
+        let destinationObjects = localRoot.appendingPathComponent(objectsDirectoryName, isDirectory: true)
+        for name in names {
+            guard !isCancelled() else { return }
+            let destination = destinationObjects.appendingPathComponent(name)
+            if isComplete(destination, comparedTo: 0) { continue }
+            let source = sourceObjects.appendingPathComponent(name)
+            guard let isPending = try? cloudDownloadIsPending(at: source) else { continue }
+            if isPending {
+                try? FileManager.default.startDownloadingUbiquitousItem(at: source)
+                continue
+            }
+            let expectedBytes = byteCount(at: source)
+            guard expectedBytes > 0 else { continue }
+            _ = try? copyIfChanged(from: source, to: destination)
+            if !isComplete(destination, comparedTo: expectedBytes) {
+                try? FileManager.default.removeItem(at: destination)
+            }
+        }
+    }
+
     static func cloudDownloadIsPending(at url: URL) throws -> Bool {
         if !FileManager.default.fileExists(atPath: url.path) {
             guard hasCloudPlaceholder(at: url) else {
@@ -424,19 +561,31 @@ enum VaultSyncService {
         at url: URL,
         isPlaceholder: Bool,
         timeout: TimeInterval,
-        isPending: @Sendable (URL) throws -> Bool = cloudDownloadIsPending
+        isPending: @escaping @Sendable (URL) throws -> Bool = cloudDownloadIsPending
     ) async throws {
         guard isPlaceholder else { return }
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: .seconds(timeout))
         while true {
             try Task.checkCancellation()
-            if try !isPending(url) { return }
+            if try await !onFileProviderQueue({ try isPending(url) }) { return }
             guard clock.now < deadline else {
                 throw SyncError.cloudFileUnavailable(url.lastPathComponent)
             }
             try await Task.sleep(for: .seconds(cloudMaterializationPollInterval))
         }
+    }
+
+    private static let restoreCheckLock = NSLock()
+    nonisolated(unsafe) private static var lastThumbnailRestoreCheck = Date.distantPast
+
+    private static func shouldCheckRestoreAfterThumbnail() -> Bool {
+        restoreCheckLock.lock()
+        defer { restoreCheckLock.unlock() }
+        let now = Date()
+        guard now.timeIntervalSince(lastThumbnailRestoreCheck) >= 5 else { return false }
+        lastThumbnailRestoreCheck = now
+        return true
     }
 
     private static func finishRestoreIfComplete(allEntries: [VaultEntry], localRoot: URL) throws {

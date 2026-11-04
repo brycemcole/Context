@@ -2,18 +2,195 @@ import UIKit
 import UniformTypeIdentifiers
 import LinkPresentation
 
-final class ShareViewController: UIViewController {
+final class ShareViewController: UIViewController, UITableViewDataSource, UITableViewDelegate {
+    private struct DestinationRow {
+        let destination: VaultShareDestination?
+        let depth: Int
+    }
+
+    private var destinationRows: [DestinationRow] = []
+    private var allDestinations: [VaultShareDestination] = []
+    private var selectedDestinationID: UUID?
+    private var revealsHiddenDestinations = false
+    private var isSaving = false
+    private let tableView = UITableView(frame: .zero, style: .insetGrouped)
+    private let addButton = UIButton(type: .system)
+
+    private var isInstantAction: Bool {
+        Bundle.main.object(forInfoDictionaryKey: "ContextShareMode") as? String == "instant"
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         VaultPrivacyLog.installCrashHandlers()
         VaultPrivacyLog.event("share extension opened", category: "lifecycle")
-        view.backgroundColor = .clear
-        view.isUserInteractionEnabled = false
-        preferredContentSize = CGSize(width: 1, height: 1)
+        if isInstantAction {
+            view.backgroundColor = .clear
+            view.isUserInteractionEnabled = false
+            preferredContentSize = CGSize(width: 1, height: 1)
+            Task { await intakeAndComplete() }
+        } else {
+            configureDestinationPicker()
+        }
+    }
+
+    private func configureDestinationPicker() {
+        view.backgroundColor = .systemGroupedBackground
+        preferredContentSize = CGSize(width: 420, height: 560)
+        allDestinations = (try? VaultShareDestinationStore.load().destinations) ?? []
+        rebuildDestinationRows()
+
+        let header = UIView()
+        header.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(header)
+
+        var cancelConfiguration = UIButton.Configuration.plain()
+        cancelConfiguration.title = "Cancel"
+        let cancelButton = UIButton(configuration: cancelConfiguration)
+        cancelButton.addTarget(self, action: #selector(cancelShare), for: .touchUpInside)
+        cancelButton.translatesAutoresizingMaskIntoConstraints = false
+        header.addSubview(cancelButton)
+
+        let titleLabel = UILabel()
+        titleLabel.text = "Add to Context"
+        titleLabel.font = .preferredFont(forTextStyle: .headline)
+        titleLabel.adjustsFontForContentSizeCategory = true
+        titleLabel.textAlignment = .center
+        titleLabel.isUserInteractionEnabled = true
+        titleLabel.accessibilityHint = "Triple-tap to reveal hidden folders"
+        let hiddenGesture = UITapGestureRecognizer(target: self, action: #selector(revealHiddenDestinations))
+        hiddenGesture.numberOfTapsRequired = 3
+        titleLabel.addGestureRecognizer(hiddenGesture)
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        header.addSubview(titleLabel)
+
+        var addConfiguration = UIButton.Configuration.plain()
+        addConfiguration.title = "Add"
+        addConfiguration.baseForegroundColor = view.tintColor
+        addButton.configuration = addConfiguration
+        addButton.titleLabel?.font = .preferredFont(forTextStyle: .headline)
+        addButton.addTarget(self, action: #selector(addShare), for: .touchUpInside)
+        addButton.translatesAutoresizingMaskIntoConstraints = false
+        header.addSubview(addButton)
+
+        tableView.dataSource = self
+        tableView.delegate = self
+        tableView.backgroundColor = .clear
+        tableView.register(UITableViewCell.self, forCellReuseIdentifier: "Destination")
+        tableView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(tableView)
+
+        NSLayoutConstraint.activate([
+            header.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            header.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            header.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            header.heightAnchor.constraint(equalToConstant: 56),
+            cancelButton.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 10),
+            cancelButton.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+            addButton.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -10),
+            addButton.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+            titleLabel.leadingAnchor.constraint(greaterThanOrEqualTo: cancelButton.trailingAnchor, constant: 8),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: addButton.leadingAnchor, constant: -8),
+            titleLabel.centerXAnchor.constraint(equalTo: header.centerXAnchor),
+            titleLabel.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+            tableView.topAnchor.constraint(equalTo: header.bottomAnchor),
+            tableView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            tableView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            tableView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        ])
+    }
+
+    private func rebuildDestinationRows() {
+        let visible = allDestinations.filter { revealsHiddenDestinations || !$0.isHidden }
+        let byID = Dictionary(uniqueKeysWithValues: allDestinations.map { ($0.id, $0) })
+        func depth(of destination: VaultShareDestination) -> Int {
+            var result = 0
+            var parentID = destination.parentID
+            var visited = Set<UUID>()
+            while let id = parentID, visited.insert(id).inserted, let parent = byID[id] {
+                result += 1
+                parentID = parent.parentID
+            }
+            return result
+        }
+        func path(of destination: VaultShareDestination) -> String {
+            var names = [destination.name]
+            var parentID = destination.parentID
+            var visited = Set<UUID>()
+            while let id = parentID, visited.insert(id).inserted, let parent = byID[id] {
+                names.append(parent.name)
+                parentID = parent.parentID
+            }
+            return names.reversed().joined(separator: "\u{0}")
+        }
+        let sorted = visible.sorted { lhs, rhs in
+            if lhs.sortIndex != rhs.sortIndex,
+               lhs.parentID == rhs.parentID,
+               let left = lhs.sortIndex,
+               let right = rhs.sortIndex {
+                return left < right
+            }
+            return path(of: lhs).localizedStandardCompare(path(of: rhs)) == .orderedAscending
+        }
+        destinationRows = [DestinationRow(destination: nil, depth: 0)]
+            + sorted.map { DestinationRow(destination: $0, depth: depth(of: $0)) }
+        tableView.reloadData()
+    }
+
+    @objc private func cancelShare() {
+        extensionContext?.cancelRequest(withError: CocoaError(.userCancelled))
+    }
+
+    @objc private func addShare() {
+        guard !isSaving else { return }
+        isSaving = true
+        addButton.isEnabled = false
+        addButton.configuration?.showsActivityIndicator = true
+        tableView.isUserInteractionEnabled = false
         Task { await intakeAndComplete() }
     }
 
+    @objc private func revealHiddenDestinations() {
+        guard !revealsHiddenDestinations, allDestinations.contains(where: \.isHidden) else { return }
+        Task {
+            guard await VaultShareDestinationStore.authenticateHiddenDestinations() else { return }
+            revealsHiddenDestinations = true
+            rebuildDestinationRows()
+        }
+    }
+
+    func numberOfSections(in tableView: UITableView) -> Int { 1 }
+
+    func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+        destinationRows.count
+    }
+
+    func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
+        "Destination"
+    }
+
+    func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        let row = destinationRows[indexPath.row]
+        let cell = tableView.dequeueReusableCell(withIdentifier: "Destination", for: indexPath)
+        var configuration = cell.defaultContentConfiguration()
+        configuration.text = row.destination?.name ?? "Input"
+        configuration.secondaryText = row.destination == nil ? "Default" : nil
+        configuration.image = UIImage(systemName: row.destination?.iconName ?? "tray.full.fill")
+        configuration.directionalLayoutMargins.leading = CGFloat(row.depth) * 20
+        cell.contentConfiguration = configuration
+        cell.accessoryType = row.destination?.id == selectedDestinationID
+            || (row.destination == nil && selectedDestinationID == nil) ? .checkmark : .none
+        return cell
+    }
+
+    func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        selectedDestinationID = destinationRows[indexPath.row].destination?.id
+        tableView.reloadData()
+        tableView.deselectRow(at: indexPath, animated: true)
+    }
+
     private func intakeAndComplete() async {
+        let destinationFolderID = selectedDestinationID
         let extensionItems = extensionContext?.inputItems
             .compactMap { $0 as? NSExtensionItem } ?? []
         let providers = extensionItems.flatMap { $0.attachments ?? [] }
@@ -31,7 +208,8 @@ final class ShareViewController: UIViewController {
                         data: Data(sharedWebURL.absoluteString.utf8),
                         originalName: sharedWebURL.host ?? "X Post",
                         contentTypeIdentifier: UTType.url.identifier,
-                        sourceURL: sharedWebURL.absoluteString
+                        sourceURL: sharedWebURL.absoluteString,
+                        destinationFolderID: destinationFolderID
                     )
                 }
             } catch {
@@ -86,7 +264,8 @@ final class ShareViewController: UIViewController {
                         data: Data(url.absoluteString.utf8),
                         originalName: url.host ?? "Saved Link",
                         contentTypeIdentifier: UTType.url.identifier,
-                        sourceURL: url.absoluteString
+                        sourceURL: url.absoluteString,
+                        destinationFolderID: destinationFolderID
                     )
                 }
             } catch {
@@ -107,6 +286,7 @@ final class ShareViewController: UIViewController {
     }
 
     private func save(_ provider: NSItemProvider, provenanceURL: URL? = nil) async throws {
+        let destinationFolderID = selectedDestinationID
         let typeIdentifier = preferredType(for: provider)
         if typeIdentifier != UTType.url.identifier,
            typeIdentifier != UTType.plainText.identifier,
@@ -139,7 +319,8 @@ final class ShareViewController: UIViewController {
                     data: data,
                     originalName: savedName,
                     contentTypeIdentifier: savedTypeIdentifier,
-                    sourceURL: savedSourceURL
+                    sourceURL: savedSourceURL,
+                    destinationFolderID: destinationFolderID
                 )
             }
             return
@@ -152,7 +333,8 @@ final class ShareViewController: UIViewController {
                     data: Data(url.absoluteString.utf8),
                     originalName: url.host.map { "Queued-\($0).url" } ?? "Queued-Link.url",
                     contentTypeIdentifier: UTType.url.identifier,
-                    sourceURL: url.absoluteString
+                    sourceURL: url.absoluteString,
+                    destinationFolderID: destinationFolderID
                 )
             }
             return
@@ -177,7 +359,8 @@ final class ShareViewController: UIViewController {
                     data: Data(url.absoluteString.utf8),
                     originalName: url.host.map { "Queued-\($0).url" } ?? "Queued-Link.url",
                     contentTypeIdentifier: UTType.url.identifier,
-                    sourceURL: url.absoluteString
+                    sourceURL: url.absoluteString,
+                    destinationFolderID: destinationFolderID
                 )
             }
             return
@@ -195,7 +378,8 @@ final class ShareViewController: UIViewController {
                 data: savedData,
                 originalName: savedName,
                 contentTypeIdentifier: savedTypeIdentifier,
-                sourceURL: savedSourceURL
+                sourceURL: savedSourceURL,
+                destinationFolderID: destinationFolderID
             )
         }
     }
@@ -213,6 +397,7 @@ final class ShareViewController: UIViewController {
             name += ".\(ext)"
         }
         let finalName = name
+        let destinationFolderID = selectedDestinationID
         return try await withCheckedThrowingContinuation { continuation in
             provider.loadFileRepresentation(forTypeIdentifier: typeIdentifier) { url, error in
                 if let error {
@@ -229,7 +414,8 @@ final class ShareViewController: UIViewController {
                             fileAt: url,
                             originalName: finalName,
                             contentTypeIdentifier: declaredType.identifier,
-                            provenanceURL: provenanceURL?.absoluteString
+                            provenanceURL: provenanceURL?.absoluteString,
+                            destinationFolderID: destinationFolderID
                         )
                         continuation.resume(returning: true)
                     } catch {

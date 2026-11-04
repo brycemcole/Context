@@ -29,6 +29,38 @@ extension VaultStore {
 }
 
 final class VaultCryptoTests: XCTestCase {
+    func testFolderFavoritesIncludeSubfoldersAndExcludeOtherFolders() throws {
+        let parent = VaultFolder(id: UUID(), name: "Parent", createdAt: Date())
+        let child = VaultFolder(id: UUID(), name: "Child", createdAt: Date(), parentID: parent.id)
+        let other = VaultFolder(id: UUID(), name: "Other", createdAt: Date())
+        func entry(_ name: String, in folder: VaultFolder, favorite: Bool) -> VaultEntry {
+            var entry = VaultEntry(id: UUID(), originalName: name, contentTypeIdentifier: UTType.jpeg.identifier,
+                                   importedAt: Date(), plainByteCount: 1, encryptedByteCount: 1,
+                                   blobName: "\(name).vaultblob", kind: .photo, folderID: folder.id, deletedAt: nil)
+            entry.isFavorite = favorite
+            return entry
+        }
+        let manifest = VaultManifest(version: 4, updatedAt: Date(), entries: [
+            entry("parent-fav", in: parent, favorite: true),
+            entry("parent-plain", in: parent, favorite: false),
+            entry("child-fav", in: child, favorite: true),
+            entry("other-fav", in: other, favorite: true),
+        ], folders: [parent, child, other])
+        let index = try XCTUnwrap(VaultLibraryIndexSnapshot.build(manifest: manifest, unlockedFolderIDs: []))
+        let snapshot = VaultLibraryQuerySnapshot(manifest: manifest, foldersByID: index.foldersByID,
+            activeEntriesByFolderID: index.activeEntriesByFolderID,
+            childFolderIDsByParent: index.childFolderIDsByParent,
+            visibleFolderIDs: index.visibility.aggregateVisibleFolderIDs,
+            searchDocuments: index.searchDocumentsByID, searchReuseKeys: index.searchReuseKeysByID)
+        let names = { (folder: VaultFolder) in
+            Set(snapshot.build(folderID: folder.id, favorites: true, mediaFilter: .all,
+                               sortOrder: .newest, search: "").entries.map(\.originalName))
+        }
+        XCTAssertEqual(names(parent), ["parent-fav", "child-fav"])
+        XCTAssertEqual(names(child), ["child-fav"])
+        XCTAssertEqual(names(other), ["other-fav"])
+    }
+
     func testLargeLibraryProjectionKeepsPrivacyOrderingAndSearch() async throws {
         let visible = VaultFolder(id: UUID(), name: "Visible", createdAt: Date())
         let hidden = VaultFolder(id: UUID(), name: "Hidden", createdAt: Date(), isHidden: true)
@@ -414,6 +446,41 @@ final class VaultCryptoTests: XCTestCase {
         XCTAssertEqual(reader.totalPlaintextSize, UInt64(text.count))
         XCTAssertEqual(try reader.read(range: start..<(start + 50)), text[Int(start)..<(Int(start) + 50)])
         XCTAssertThrowsError(try VaultCrypto.decryptFile(at: blob, to: output, key: key, purpose: "blob:other"))
+    }
+
+    func testCompactEncodingIsSmallerAndRoundTrips() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CompactEncodingTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let key = try VaultCrypto.makeMasterKey()
+        var text = Data()
+        var seed: UInt64 = 42
+        while text.count < 5 * 1024 * 1024 {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            text.append(Data("record \(seed % 997) value=\(seed % 65_537) note: compressible archive text\n".utf8))
+        }
+        let source = root.appendingPathComponent("source.txt")
+        try text.write(to: source)
+
+        let standardBlob = root.appendingPathComponent("standard.vaultblob")
+        let compactBlob = root.appendingPathComponent("compact.vaultblob")
+        let output = root.appendingPathComponent("roundtrip.txt")
+        let standardSize = try VaultCrypto.encryptFile(at: source, to: standardBlob, key: key, purpose: "blob:test", compactEncoding: false)
+        let compactSize = try VaultCrypto.encryptFile(at: source, to: compactBlob, key: key, purpose: "blob:test", compactEncoding: true)
+        XCTAssertLessThan(compactSize, standardSize)
+
+        try VaultCrypto.decryptFile(at: compactBlob, to: output, key: key, purpose: "blob:test")
+        XCTAssertEqual(try Data(contentsOf: output), text)
+        let reader = try VaultCrypto.StreamingBlobReader(sourceURL: compactBlob, key: key, purpose: "blob:test")
+        let start = UInt64(4 * 1024 * 1024 - 10)
+        XCTAssertEqual(try reader.read(range: start..<(start + 50)), text[Int(start)..<(Int(start) + 50)])
+
+        let small = text.prefix(200_000)
+        let standardEnvelope = try VaultCrypto.encryptBlob(Data(small), key: key, purpose: "blob:small")
+        let compactEnvelope = try VaultCrypto.encryptBlob(Data(small), key: key, purpose: "blob:small", compactEncoding: true)
+        XCTAssertLessThanOrEqual(compactEnvelope.count, standardEnvelope.count)
+        XCTAssertEqual(try VaultCrypto.decryptBlob(compactEnvelope, key: key, purpose: "blob:small"), Data(small))
     }
 
     func testStreamingBlobRejectsAlteredPadding() throws {
@@ -1382,6 +1449,39 @@ final class VaultCryptoTests: XCTestCase {
         XCTAssertTrue(VaultStore.isEntryAvailableLocally(entry, folderURL: local))
     }
 
+    func testThumbnailPrefetchCopiesMaterializedCloudThumbnailsOnly() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VaultThumbnailPrefetch-\(UUID().uuidString)", isDirectory: true)
+        let localObjects = base.appendingPathComponent("local/objects", isDirectory: true)
+        let cloudObjects = base.appendingPathComponent("cloud/objects", isDirectory: true)
+        try FileManager.default.createDirectory(at: localObjects, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cloudObjects, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        try Data([1, 2, 3, 4]).write(to: cloudObjects.appendingPathComponent("ready.thumb.vaultblob"))
+        try Data([9]).write(to: localObjects.appendingPathComponent("local.thumb.vaultblob"))
+        try Data([5, 6]).write(to: cloudObjects.appendingPathComponent("local.thumb.vaultblob"))
+
+        VaultSyncService.prefetchThumbnails(
+            ["ready.thumb.vaultblob", "local.thumb.vaultblob", "missing.thumb.vaultblob"],
+            localRoot: base.appendingPathComponent("local", isDirectory: true),
+            cloudRoot: base.appendingPathComponent("cloud", isDirectory: true)
+        )
+
+        XCTAssertEqual(
+            try Data(contentsOf: localObjects.appendingPathComponent("ready.thumb.vaultblob")),
+            Data([1, 2, 3, 4])
+        )
+        XCTAssertEqual(
+            try Data(contentsOf: localObjects.appendingPathComponent("local.thumb.vaultblob")),
+            Data([9]),
+            "An existing local thumbnail is left for the visible path to validate"
+        )
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: localObjects.appendingPathComponent("missing.thumb.vaultblob").path
+        ))
+    }
+
     func testHydrateRepairsEmptyAndTruncatedCloudMirrorBodies() async throws {
         let base = FileManager.default.temporaryDirectory
             .appendingPathComponent("VaultHydrateRepairTests-\(UUID().uuidString)", isDirectory: true)
@@ -1980,17 +2080,32 @@ final class VaultCryptoTests: XCTestCase {
             estimatedOutputByteCount: 0,
             allowUnknownEstimate: false
         ))
-        XCTAssertEqual(LargeMediaCompressionService.adaptive720VideoBitRate(
+        let hd = LargeMediaCompressionService.VideoTarget(choice: .HD)
+        XCTAssertEqual(LargeMediaCompressionService.adaptiveVideoBitRate(
             originalByteCount: twoGigabytes,
             durationSeconds: 3_600,
-            audioBitRate: 128_000
-        ), 3_000_000)
-        let landscape = LargeMediaCompressionService.scaled720Dimensions(for: CGSize(width: 3_840, height: 2_160))
+            audioBitRate: 128_000,
+            target: hd
+        ), 2_072_000)
+        XCTAssertEqual(LargeMediaCompressionService.adaptiveVideoBitRate(
+            originalByteCount: twoGigabytes,
+            durationSeconds: 3_600,
+            audioBitRate: 128_000,
+            target: hd,
+            frameRate: 60
+        ), 2_735_311)
+        let landscape = LargeMediaCompressionService.scaledDimensions(for: CGSize(width: 3_840, height: 2_160), target: hd)
         XCTAssertEqual(landscape.width, 1_280)
         XCTAssertEqual(landscape.height, 720)
-        let portrait = LargeMediaCompressionService.scaled720Dimensions(for: CGSize(width: 1_080, height: 1_920))
+        let portrait = LargeMediaCompressionService.scaledDimensions(for: CGSize(width: 1_080, height: 1_920), target: hd)
         XCTAssertEqual(portrait.width, 720)
         XCTAssertEqual(portrait.height, 1_280)
+        let fullHD = LargeMediaCompressionService.scaledDimensions(
+            for: CGSize(width: 3_840, height: 2_160),
+            target: LargeMediaCompressionService.VideoTarget(choice: .fullHD)
+        )
+        XCTAssertEqual(fullHD.width, 1_920)
+        XCTAssertEqual(fullHD.height, 1_080)
     }
 
     func testPhotoCompressionDownsamplesAndKeepsOnlySmallerOutput() async throws {
@@ -2012,13 +2127,21 @@ final class VaultCryptoTests: XCTestCase {
         defer { LargeMediaCompressionService.cleanup(result) }
 
         XCTAssertTrue(result.usesCompressedFile)
-        XCTAssertEqual(result.contentType, .jpeg)
+        XCTAssertTrue([UTType.heic, .jpeg].contains(result.contentType))
         XCTAssertLessThan(result.outputByteCount, result.originalByteCount)
         let outputSource = try XCTUnwrap(CGImageSourceCreateWithURL(result.url as CFURL, nil))
         let properties = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(outputSource, 0, nil) as? [CFString: Any])
         let width = try XCTUnwrap(properties[kCGImagePropertyPixelWidth] as? Int)
         let height = try XCTUnwrap(properties[kCGImagePropertyPixelHeight] as? Int)
-        XCTAssertLessThanOrEqual(max(width, height), 2_560)
+        XCTAssertLessThanOrEqual(max(width, height), 3_024)
+
+        guard result.contentType == .heic else { return }
+        let second = try await LargeMediaCompressionService.compressedURL(
+            for: LargeMediaCandidate(url: result.url, byteCount: result.outputByteCount),
+            choice: .fullHD
+        )
+        defer { LargeMediaCompressionService.cleanup(second) }
+        XCTAssertFalse(second.usesCompressedFile, "An already-optimized photo must not be re-encoded again")
     }
 
     func test720CompressionActuallyDownscalesAndShrinks1080pVideo() async throws {
@@ -2595,7 +2718,7 @@ final class VaultCryptoTests: XCTestCase {
         ))
     }
 
-    func testInputDisplayIncludesVisibleSourceDescendantsButKeepsSourceViewsNarrow() {
+    func testFolderScopeIncludesUnlockedDescendants() {
         let input = VaultFolder(id: UUID(), name: "Input", createdAt: Date())
         let instagram = VaultFolder(id: UUID(), name: "Instagram", createdAt: Date(), parentID: input.id)
         let nested = VaultFolder(id: UUID(), name: "Saved", createdAt: Date(), parentID: instagram.id)
@@ -2621,24 +2744,29 @@ final class VaultCryptoTests: XCTestCase {
             input.id: [instagram.id, hidden.id],
             instagram.id: [nested.id]
         ]
-        let visible: Set<UUID> = [input.id, instagram.id, nested.id]
+        func scope(_ folder: VaultFolder, hidden: Set<UUID> = [], locked: Set<UUID> = []) -> Set<UUID> {
+            Set(VaultFolderDisplayEntries.scopeFolderIDs(
+                for: folder.id,
+                childFolderIDsByParent: children,
+                hiddenFolderIDs: hidden,
+                lockedFolderIDs: locked
+            ))
+        }
+        func ids(_ folders: Set<UUID>) -> Set<UUID> {
+            Set(VaultFolderDisplayEntries.entries(
+                inScope: Array(folders), activeEntriesByFolderID: entriesByFolder).map(\.id))
+        }
 
-        let inputEntries = VaultFolderDisplayEntries.entries(
-            for: input,
-            activeEntriesByFolderID: entriesByFolder,
-            childFolderIDsByParent: children,
-            aggregateVisibleFolderIDs: visible
-        )
-        XCTAssertEqual(Set(inputEntries.map(\.id)), Set([directEntry.id, instagramEntry.id, nestedEntry.id]))
-        XCTAssertFalse(inputEntries.contains(where: { $0.id == hiddenEntry.id }))
+        let hiddenIDs: Set<UUID> = [hidden.id]
+        XCTAssertEqual(ids(scope(input, hidden: hiddenIDs)), [directEntry.id, instagramEntry.id, nestedEntry.id])
+        XCTAssertEqual(ids(scope(instagram, hidden: hiddenIDs)), [instagramEntry.id, nestedEntry.id])
+        XCTAssertEqual(ids(scope(input, hidden: hiddenIDs, locked: [nested.id])),
+                       [directEntry.id, instagramEntry.id])
 
-        let sourceEntries = VaultFolderDisplayEntries.entries(
-            for: instagram,
-            activeEntriesByFolderID: entriesByFolder,
-            childFolderIDsByParent: children,
-            aggregateVisibleFolderIDs: visible
-        )
-        XCTAssertEqual(sourceEntries.map(\.id), [instagramEntry.id])
+        // Opened from inside the hidden hierarchy, its own subtree rolls up.
+        XCTAssertEqual(ids(scope(hidden, hidden: hiddenIDs)), [hiddenEntry.id])
+        XCTAssertEqual(ids(scope(input, hidden: [input.id, instagram.id, nested.id, hidden.id])),
+                       [directEntry.id, instagramEntry.id, nestedEntry.id, hiddenEntry.id])
     }
 
     func testShareAttachmentPolicyPrefersAllMediaForMultiAttachmentShares() {

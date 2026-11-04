@@ -59,8 +59,10 @@ struct RedditPostMedia: Equatable {
     let title: String
     let text: String
     let postedAt: Date?
-    let media: [SocialPostMediaReference]
-    let thumbnailURL: URL?
+    var media: [SocialPostMediaReference]
+    var thumbnailURL: URL?
+    var linkedURL: URL? = nil
+    var hlsPlaylistURL: URL? = nil
 
     var videoURLs: [URL] { media.compactMap { $0.kind == .photo ? nil : $0.url } }
     var imageURLs: [URL] { media.compactMap { $0.kind == .photo ? $0.url : nil } }
@@ -99,6 +101,16 @@ enum RedditMediaService {
         pattern: #"https://preview\.redd\.it/[^\s\"<]+"#)
     nonisolated(unsafe) private static let embedVideoURLPattern = try! NSRegularExpression(
         pattern: #"https://v\.redd\.it/[^\s\"<]+\.mp4[^\s\"<]*"#)
+    nonisolated(unsafe) private static let embedLinkedURLPattern = try! NSRegularExpression(
+        pattern: #"&quot;post&quot;:\{&quot;id&quot;:&quot;t3_[A-Za-z0-9]+&quot;,&quot;url&quot;:&quot;(https?://[^&"]+)&quot;"#)
+    nonisolated(unsafe) private static let embedPlayerTagPattern = try! NSRegularExpression(
+        pattern: #"(<shreddit-player[^>]*>)"#)
+    nonisolated(unsafe) private static let playerSourcePattern = try! NSRegularExpression(
+        pattern: #"\ssrc="(https://v\.redd\.it/[^"]+\.m3u8[^"]*)""#)
+    nonisolated(unsafe) private static let playerPosterPattern = try! NSRegularExpression(
+        pattern: #"\sposter="([^"]+)""#)
+    nonisolated(unsafe) private static let hlsVariantPattern = try! NSRegularExpression(
+        pattern: #"RESOLUTION=(\d+)x(\d+)[^\n]*\n([A-Za-z0-9_]+)\.m3u8"#)
     nonisolated(unsafe) private static let lineBreakPattern = try! NSRegularExpression(
         pattern: #"<br\s*/?>|</p>|</li>"#)
     nonisolated(unsafe) private static let htmlTagPattern = try! NSRegularExpression(
@@ -127,7 +139,8 @@ enum RedditMediaService {
         if let jsonURL = redditJSONURL(for: canonicalURL),
            let root = await fetchJSON(from: jsonURL),
            let parsed = parseJSONResponse(root, fallbackURL: canonicalURL) {
-            return parsed
+            let resolved = await resolveFullVideo(parsed)
+            if !resolved.media.isEmpty { return resolved }
         }
 
         // Anonymous JSON and the normal page are frequently blocked. Reddit's
@@ -136,7 +149,7 @@ enum RedditMediaService {
         if let embedURL = redditEmbedURL(for: canonicalURL),
            let embedHTML = await fetchHTML(from: embedURL),
            let parsed = parseEmbedHTML(embedHTML, fallbackURL: canonicalURL) {
-            return parsed
+            return await resolveFullVideo(parsed)
         }
 
         guard let html = firstResponse?.html else { return nil }
@@ -210,6 +223,56 @@ enum RedditMediaService {
         )
     }
 
+    /// Reddit posts that link to Redgifs, and Reddit-hosted video in general, only
+    /// expose a tiny hover-preview MP4 in page markup. Swap in the original Redgifs
+    /// file when linked, otherwise the highest rendition from the HLS playlist.
+    static func resolveFullVideo(_ post: RedditPostMedia) async -> RedditPostMedia {
+        var post = post
+        let poster = post.media.first(where: { $0.kind == .video })?.thumbnailURL ?? post.thumbnailURL
+
+        if let linked = post.linkedURL, RedgifsMediaService.isRedgifsURL(linked),
+           let redgifs = await RedgifsMediaService.fetchMedia(for: linked),
+           let video = redgifs.videoURLs.first {
+            let thumbnail = redgifs.thumbnailURL ?? poster
+            post.media = [SocialPostMediaReference(kind: .video, url: video, thumbnailURL: thumbnail,
+                                                   width: nil, height: nil)]
+            post.thumbnailURL = thumbnail ?? post.thumbnailURL
+            return post
+        }
+
+        guard let playlistURL = post.hlsPlaylistURL,
+              let playlist = await fetchHTML(from: playlistURL),
+              let best = bestHLSVariant(in: playlist) else { return post }
+        let pathParts = playlistURL.pathComponents.filter { $0 != "/" }
+        guard let videoID = pathParts.first,
+              let upgraded = URL(string: "https://v.redd.it/\(videoID)/\(best.name).mp4") else { return post }
+        let replacement = SocialPostMediaReference(kind: .video, url: upgraded, thumbnailURL: poster,
+                                                   width: best.width, height: best.height)
+        let existing = post.media.firstIndex {
+            $0.kind == .video && $0.url.host == "v.redd.it" && $0.url.pathComponents.contains(videoID)
+        }
+        if let existing {
+            post.media[existing] = replacement
+        } else {
+            post.media.insert(replacement, at: 0)
+        }
+        post.media = post.media.filter {
+            $0 == replacement || !($0.url.host == "v.redd.it" && $0.url.pathComponents.contains(videoID))
+        }
+        return post
+    }
+
+    static func bestHLSVariant(in playlist: String) -> (name: String, width: Int, height: Int)? {
+        hlsVariantPattern.matches(in: playlist, range: NSRange(playlist.startIndex..., in: playlist))
+            .compactMap { match -> (name: String, width: Int, height: Int)? in
+                guard let w = Range(match.range(at: 1), in: playlist).flatMap({ Int(playlist[$0]) }),
+                      let h = Range(match.range(at: 2), in: playlist).flatMap({ Int(playlist[$0]) }),
+                      let name = Range(match.range(at: 3), in: playlist).map({ String(playlist[$0]) }) else { return nil }
+                return (name, w, h)
+            }
+            .max { $0.width * $0.height < $1.width * $1.height }
+    }
+
     static func parseJSONResponse(_ root: Any, fallbackURL: URL) -> RedditPostMedia? {
         guard let listings = root as? [[String: Any]],
               let listing = listings.first,
@@ -280,7 +343,11 @@ enum RedditMediaService {
         let thumbnailURL = (post["thumbnail"] as? String).flatMap(URL.init(string:))
             ?? media.first?.thumbnailURL
             ?? media.first(where: { $0.kind == .photo })?.url
-        guard !media.isEmpty else { return nil }
+        let linkedURL = ((post["url_overridden_by_dest"] as? String) ?? (post["url"] as? String))
+            .map(decodedRedditURL).flatMap(URL.init(string:))
+            .flatMap { isRedditURL($0) ? nil : $0 }
+        let hlsURL = (redditVideo?["hls_url"] as? String).map(decodedRedditURL).flatMap(URL.init(string:))
+        guard !media.isEmpty || linkedURL.map(RedgifsMediaService.isRedgifsURL) == true else { return nil }
         return RedditPostMedia(
             postID: postID,
             author: author,
@@ -288,7 +355,9 @@ enum RedditMediaService {
             text: [title, body].filter { !$0.isEmpty }.joined(separator: "\n\n"),
             postedAt: postedAt,
             media: deduplicate(media),
-            thumbnailURL: thumbnailURL
+            thumbnailURL: thumbnailURL,
+            linkedURL: linkedURL,
+            hlsPlaylistURL: hlsURL
         )
     }
 
@@ -315,20 +384,35 @@ enum RedditMediaService {
         for scope in imageScopes {
             let candidates = allCaptures(embedPreviewURLPattern, in: scope)
                 .map(decodeHTML)
-            guard let best = candidates.compactMap(URL.init(string:)).max(by: { imageWidth($0) < imageWidth($1) }) else { continue }
-            media.append(.init(kind: best.pathExtension.lowercased() == "gif" ? .animatedGIF : .photo,
-                               url: best, thumbnailURL: nil, width: nil, height: nil))
+                .compactMap(URL.init(string:))
+            // GIF previews are only an MP4 or a PNG8 still of the upload, so
+            // save the original animation instead of either rendition.
+            if let original = candidates.lazy.compactMap(originalGIFURL(fromPreview:)).first {
+                media.append(.init(kind: .animatedGIF, url: original, thumbnailURL: nil, width: nil, height: nil))
+                continue
+            }
+            guard let best = candidates.max(by: { imageWidth($0) < imageWidth($1) }) else { continue }
+            media.append(.init(kind: .photo, url: best, thumbnailURL: nil, width: nil, height: nil))
         }
+
+        let playerTag = firstCapture(embedPlayerTagPattern, in: html)
+        let hlsURL = playerTag.flatMap { firstCapture(playerSourcePattern, in: $0) }
+            .map(decodeHTML).flatMap(URL.init(string:))
+        let poster = playerTag.flatMap { firstCapture(playerPosterPattern, in: $0) }
+            .map(decodeHTML).flatMap(URL.init(string:))
+        let linkedURL = firstCapture(embedLinkedURLPattern, in: html)
+            .flatMap(URL.init(string:))
+            .flatMap { isRedditURL($0) ? nil : $0 }
 
         for raw in allCaptures(embedVideoURLPattern, in: html) {
             if let videoURL = URL(string: decodeHTML(raw)) {
                 media.append(.init(kind: .video, url: videoURL,
-                                   thumbnailURL: media.first(where: { $0.kind == .photo })?.url,
+                                   thumbnailURL: poster ?? media.first(where: { $0.kind == .photo })?.url,
                                    width: nil, height: nil))
             }
         }
         media = deduplicateByAsset(media)
-        guard !media.isEmpty || !body.isEmpty else { return nil }
+        guard !media.isEmpty || !body.isEmpty || hlsURL != nil || linkedURL != nil else { return nil }
         return RedditPostMedia(
             postID: postID,
             author: author,
@@ -336,7 +420,9 @@ enum RedditMediaService {
             text: [title, body].filter { !$0.isEmpty }.joined(separator: "\n\n"),
             postedAt: postedAt,
             media: media,
-            thumbnailURL: media.first(where: { $0.kind == .photo })?.url ?? media.first?.thumbnailURL
+            thumbnailURL: media.first(where: { $0.kind == .photo })?.url ?? media.first?.thumbnailURL ?? poster,
+            linkedURL: linkedURL,
+            hlsPlaylistURL: hlsURL
         )
     }
 
@@ -404,6 +490,15 @@ enum RedditMediaService {
     private static func imageWidth(_ url: URL) -> Int {
         URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
             .first(where: { $0.name == "width" }).flatMap { $0.value }.flatMap(Int.init) ?? 0
+    }
+
+    /// `preview.redd.it/<slug>-v0-<id>.gif?format=mp4` → `i.redd.it/<id>.gif`.
+    static func originalGIFURL(fromPreview url: URL) -> URL? {
+        guard url.host?.lowercased() == "preview.redd.it",
+              url.pathExtension.lowercased() == "gif" else { return nil }
+        let name = url.lastPathComponent
+        let id = name.range(of: "-v0-", options: .backwards).map { String(name[$0.upperBound...]) } ?? name
+        return URL(string: "https://i.redd.it/\(id)")
     }
 
     private static func deduplicateByAsset(_ media: [SocialPostMediaReference]) -> [SocialPostMediaReference] {

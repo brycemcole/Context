@@ -2,13 +2,64 @@ import AVFoundation
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
+import VideoToolbox
+
+enum VaultStorageOptimization {
+    static let enabledDefaultsKey = VaultCrypto.compactEncodingDefaultsKey
+    static let mediaQualityDefaultsKey = "storage.optimizationMediaQuality"
+    static let libraryPassPendingDefaultsKey = "storage.optimizationLibraryPassPending"
+    static let currentVersion = 1
+    static let minimumPhotoByteCount: Int64 = 1_024 * 1_024
+    static let minimumVideoByteCount: Int64 = 5 * 1_024 * 1_024
+    static let minimumArchiveByteCount: Int64 = 1_024 * 1_024
+    static let minimumDocumentByteCount: Int64 = 16 * 1_024
+
+    static func isEnabled(defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: enabledDefaultsKey) as? Bool ?? true
+    }
+
+    static func mediaQuality(defaults: UserDefaults = .standard) -> MediaCompressionChoice {
+        let stored = defaults.string(forKey: mediaQualityDefaultsKey).flatMap(MediaCompressionChoice.init(rawValue:))
+        return stored == nil || stored == .original ? .fullHD : stored!
+    }
+
+    /// Photos are queued for re-encoding on import only while optimization is
+    /// on; videos keep honoring whatever the import flow requested.
+    static func importCompressionChoice(kind: VaultItemKind, contentType: UTType? = nil, requested: MediaCompressionChoice?) -> MediaCompressionChoice? {
+        guard requested != .original else { return nil }
+        if isSocialPostArchive(contentType) {
+            return isEnabled() ? requested ?? mediaQuality() : nil
+        }
+        switch kind {
+        case .video: return requested ?? (isEnabled() ? mediaQuality() : nil)
+        case .photo: return isEnabled() ? requested ?? mediaQuality() : nil
+        default: return nil
+        }
+    }
+
+    /// Non-media bodies imported with compact encoding are already optimal,
+    /// so the library pass can skip them. Archive posts stay queued for re-encoding.
+    static func importedVersion(kind: VaultItemKind, contentType: UTType? = nil) -> Int? {
+        isEnabled() && kind != .photo && kind != .video && !isSocialPostArchive(contentType) ? currentVersion : nil
+    }
+
+    static func isSocialPostArchive(_ type: UTType?) -> Bool {
+        type?.identifier == UTType.contextSocialPost.identifier
+    }
+
+    static func isPrecompressed(_ type: UTType) -> Bool {
+        type.conforms(to: .image) || type.conforms(to: .audiovisualContent) || type.conforms(to: .archive)
+    }
+}
 
 enum MediaCompressionChoice: String, CaseIterable, Identifiable, Codable, Sendable {
     case original
     case fullHD
     case HD
 
-    static let storageDefault: MediaCompressionChoice = .fullHD
+    static var storageDefault: MediaCompressionChoice {
+        VaultStorageOptimization.isEnabled() ? VaultStorageOptimization.mediaQuality() : .fullHD
+    }
 
     var id: String { rawValue }
 
@@ -76,6 +127,7 @@ struct MediaCompressionResult: Sendable {
         case requestedOriginal
         case outputNotSmaller
         case missingAudio
+        case alreadyOptimized
     }
 
     /// Always points to an app-owned file that is safe to upload.
@@ -243,14 +295,19 @@ enum LargeMediaCompressionService {
             )
         }
 
-        let asset = AVURLAsset(url: candidate.url)
-        if choice == .HD {
-            return try await compressed720VideoURL(
+        do {
+            return try await transcodedVideoURL(
                 sourceURL: candidate.url,
                 originalByteCount: originalByteCount,
+                target: VideoTarget(choice: choice),
                 onProgress: onProgress
             )
+        } catch CompressionError.unsupported where choice == .fullHD {
+            // Falls through to the system HEVC preset for sources the manual
+            // reader/writer pipeline cannot decode.
         }
+
+        let asset = AVURLAsset(url: candidate.url)
         let exporter = try await videoExporter(
             asset: asset,
             requestedPreset: preset,
@@ -258,10 +315,13 @@ enum LargeMediaCompressionService {
         )
 
         guard let exporter else {
-            return try await compressed720VideoURL(
-                sourceURL: candidate.url,
+            return MediaCompressionResult(
+                url: candidate.url,
                 originalByteCount: originalByteCount,
-                onProgress: onProgress
+                outputByteCount: originalByteCount,
+                usesCompressedFile: false,
+                isTemporaryFile: false,
+                retentionReason: .outputNotSmaller
             )
         }
 
@@ -416,7 +476,26 @@ enum LargeMediaCompressionService {
             throw CompressionError.unsupported
         }
         onProgress?(0.05)
-        let maxPixelSize = choice == .fullHD ? 2_560 : 1_920
+        let maxPixelSize = choice == .fullHD ? 3_024 : 2_048
+        let sourceProperties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] ?? [:]
+        let sourceLongEdge = max(
+            sourceProperties[kCGImagePropertyPixelWidth] as? Int ?? .max,
+            sourceProperties[kCGImagePropertyPixelHeight] as? Int ?? .max
+        )
+        let sourceType = CGImageSourceGetType(source).flatMap { UTType($0 as String) }
+        // Animated images would collapse to their first frame, and a HEIC that
+        // is already within the size cap would only lose quality.
+        if CGImageSourceGetCount(source) > 1
+            || (sourceType?.conforms(to: .heic) == true || sourceType?.conforms(to: .heif) == true) && sourceLongEdge <= maxPixelSize {
+            return MediaCompressionResult(
+                url: sourceURL,
+                originalByteCount: originalByteCount,
+                outputByteCount: originalByteCount,
+                usesCompressedFile: false,
+                isTemporaryFile: false,
+                retentionReason: .alreadyOptimized
+            )
+        }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
@@ -427,9 +506,9 @@ enum LargeMediaCompressionService {
             throw CompressionError.unsupported
         }
         onProgress?(0.45)
-        let outputType: UTType = hasAlpha(image) ? .png : .jpeg
+        let outputType: UTType = supportsHEICEncoding ? .heic : hasAlpha(image) ? .png : .jpeg
         let destination = workingDirectory.appendingPathComponent(
-            "compressed.\(outputType.preferredFilenameExtension ?? "jpg")"
+            "compressed.\(outputType.preferredFilenameExtension ?? "heic")"
         )
         guard let destinationSource = CGImageDestinationCreateWithURL(
             destination as CFURL,
@@ -439,9 +518,10 @@ enum LargeMediaCompressionService {
         ) else {
             throw CompressionError.unsupported
         }
-        let properties: [CFString: Any] = outputType == .jpeg
-            ? [kCGImageDestinationLossyCompressionQuality: choice == .fullHD ? 0.84 : 0.72]
-            : [:]
+        var properties = preservedImageMetadata(sourceProperties)
+        if outputType != .png {
+            properties[kCGImageDestinationLossyCompressionQuality] = choice == .fullHD ? 0.78 : 0.68
+        }
         CGImageDestinationAddImage(destinationSource, image, properties as CFDictionary)
         guard CGImageDestinationFinalize(destinationSource) else {
             throw CompressionError.exportFailed("Image encoding did not finish.")
@@ -449,7 +529,8 @@ enum LargeMediaCompressionService {
         onProgress?(0.9)
         let outputByteCount = try fileSize(at: destination)
         guard outputByteCount > 0 else { throw CompressionError.emptyOutput }
-        guard outputByteCount < originalByteCount else {
+        // Marginal savings are not worth a generation of lossy re-encoding.
+        guard outputByteCount < originalByteCount * 9 / 10 else {
             return MediaCompressionResult(
                 url: sourceURL,
                 originalByteCount: originalByteCount,
@@ -468,6 +549,25 @@ enum LargeMediaCompressionService {
             isTemporaryFile: true,
             retentionReason: nil
         )
+    }
+
+    private static let supportsHEICEncoding: Bool = {
+        let identifiers = CGImageDestinationCopyTypeIdentifiers() as? [String] ?? []
+        return identifiers.contains(UTType.heic.identifier)
+    }()
+
+    /// Keeps capture date, location and camera details. Orientation is reset
+    /// because the thumbnail pass already applied the source transform.
+    private static func preservedImageMetadata(_ source: [CFString: Any]) -> [CFString: Any] {
+        var metadata: [CFString: Any] = [kCGImagePropertyOrientation: 1]
+        for key in [kCGImagePropertyExifDictionary, kCGImagePropertyGPSDictionary, kCGImagePropertyIPTCDictionary] {
+            if let value = source[key] { metadata[key] = value }
+        }
+        if var tiff = source[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
+            tiff[kCGImagePropertyTIFFOrientation] = 1
+            metadata[kCGImagePropertyTIFFDictionary] = tiff
+        }
+        return metadata
     }
 
     private static func hasAlpha(_ image: CGImage) -> Bool {
@@ -664,19 +764,40 @@ enum LargeMediaCompressionService {
         return estimatedOutputByteCount <= originalByteCount * 95 / 100
     }
 
-    private static func compressed720VideoURL(
+    struct VideoTarget: Sendable, Equatable {
+        let longEdge: CGFloat
+        let shortEdge: CGFloat
+        let maxTotalBitRate: Double
+
+        init(longEdge: CGFloat, shortEdge: CGFloat, maxTotalBitRate: Double) {
+            self.longEdge = longEdge
+            self.shortEdge = shortEdge
+            self.maxTotalBitRate = maxTotalBitRate
+        }
+
+        init(choice: MediaCompressionChoice) {
+            switch choice {
+            case .HD: self.init(longEdge: 1_280, shortEdge: 720, maxTotalBitRate: 2_200_000)
+            case .fullHD, .original: self.init(longEdge: 1_920, shortEdge: 1_080, maxTotalBitRate: 5_000_000)
+            }
+        }
+    }
+
+    private static func transcodedVideoURL(
         sourceURL: URL,
         originalByteCount: Int64,
+        target: VideoTarget,
         onProgress: (@Sendable (Double) -> Void)?
     ) async throws -> MediaCompressionResult {
         let workingDirectory = try makeWorkingDirectory(named: "ContextCompression")
         let destination = workingDirectory.appendingPathComponent("compressed.mp4")
         do {
             let result = try await Task.detached(priority: .utility) {
-                try await transcode720Video(
+                try await transcodeVideo(
                     sourceURL: sourceURL,
                     destination: destination,
                     originalByteCount: originalByteCount,
+                    target: target,
                     onProgress: onProgress
                 )
             }.value
@@ -690,10 +811,11 @@ enum LargeMediaCompressionService {
         }
     }
 
-    private static func transcode720Video(
+    private static func transcodeVideo(
         sourceURL: URL,
         destination: URL,
         originalByteCount: Int64,
+        target: VideoTarget,
         onProgress: (@Sendable (Double) -> Void)?
     ) async throws -> MediaCompressionResult {
         let asset = AVURLAsset(url: sourceURL)
@@ -708,18 +830,52 @@ enum LargeMediaCompressionService {
         let naturalSize = try await videoTrack.load(.naturalSize)
         let preferredTransform = try await videoTrack.load(.preferredTransform)
         let nominalFrameRate = try await videoTrack.load(.nominalFrameRate)
-        let dimensions = scaled720Dimensions(for: naturalSize)
+        let formatDescription = try await videoTrack.load(.formatDescriptions).first
+        let dimensions = scaledDimensions(for: naturalSize, target: target)
         let audioTrack = try await asset.loadTracks(withMediaType: .audio).first
         let audioBitRate = audioTrack == nil ? 0 : 128_000
-        let videoBitRate = adaptive720VideoBitRate(
+        let frameRate = max(1, Int(nominalFrameRate.rounded()))
+
+        // Re-encoding a file that already fits the target would only stack
+        // another generation of loss for little or no saving.
+        let sourceBitRate = Double(originalByteCount) * 8 / durationSeconds
+        let fitsTarget = abs(naturalSize.width) <= CGFloat(dimensions.width) + 2
+            && abs(naturalSize.height) <= CGFloat(dimensions.height) + 2
+        if fitsTarget, sourceBitRate <= maxTotalBitRate(for: target, frameRate: frameRate) * 1.15 {
+            return MediaCompressionResult(
+                url: sourceURL,
+                originalByteCount: originalByteCount,
+                outputByteCount: originalByteCount,
+                usesCompressedFile: false,
+                isTemporaryFile: false,
+                retentionReason: .alreadyOptimized
+            )
+        }
+
+        let videoBitRate = adaptiveVideoBitRate(
             originalByteCount: originalByteCount,
             durationSeconds: durationSeconds,
-            audioBitRate: audioBitRate
+            audioBitRate: audioBitRate,
+            target: target,
+            frameRate: frameRate
+        )
+        let color = VideoColor(formatDescription)
+
+        let writer = try AVAssetWriter(outputURL: destination, fileType: .mp4)
+        writer.shouldOptimizeForNetworkUse = true
+        let settings = try videoWriterSettings(
+            writer: writer,
+            dimensions: dimensions,
+            bitRate: videoBitRate,
+            frameRate: frameRate,
+            color: color
         )
 
         let reader = try AVAssetReader(asset: asset)
         let videoOutput = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelBufferPixelFormatTypeKey as String: settings.isHDR
+                ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
             kCVPixelBufferWidthKey as String: dimensions.width,
             kCVPixelBufferHeightKey as String: dimensions.height
         ])
@@ -727,21 +883,7 @@ enum LargeMediaCompressionService {
         guard reader.canAdd(videoOutput) else { throw CompressionError.unsupported }
         reader.add(videoOutput)
 
-        let writer = try AVAssetWriter(outputURL: destination, fileType: .mp4)
-        writer.shouldOptimizeForNetworkUse = true
-        let frameRate = max(1, Int(nominalFrameRate.rounded()))
-        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
-            AVVideoCodecKey: AVVideoCodecType.h264,
-            AVVideoWidthKey: dimensions.width,
-            AVVideoHeightKey: dimensions.height,
-            AVVideoScalingModeKey: AVVideoScalingModeResizeAspect,
-            AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: videoBitRate,
-                AVVideoExpectedSourceFrameRateKey: frameRate,
-                AVVideoMaxKeyFrameIntervalKey: frameRate * 2,
-                AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel
-            ]
-        ])
+        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: settings.output)
         videoInput.transform = preferredTransform
         videoInput.expectsMediaDataInRealTime = false
         guard writer.canAdd(videoInput) else { throw CompressionError.unsupported }
@@ -835,7 +977,7 @@ enum LargeMediaCompressionService {
         didFinishWriting = true
         let outputByteCount = try fileSize(at: destination)
         guard outputByteCount > 0 else { throw CompressionError.emptyOutput }
-        guard outputByteCount < originalByteCount else {
+        guard outputByteCount < originalByteCount * 9 / 10 else {
             return MediaCompressionResult(
                 url: sourceURL,
                 originalByteCount: originalByteCount,
@@ -856,28 +998,102 @@ enum LargeMediaCompressionService {
         )
     }
 
-    static func adaptive720VideoBitRate(
+    static func maxTotalBitRate(for target: VideoTarget, frameRate: Int) -> Double {
+        frameRate > 40 ? target.maxTotalBitRate * 1.4 : target.maxTotalBitRate
+    }
+
+    static func adaptiveVideoBitRate(
         originalByteCount: Int64,
         durationSeconds: Double,
-        audioBitRate: Int
+        audioBitRate: Int,
+        target: VideoTarget,
+        frameRate: Int = 30
     ) -> Int {
+        let cap = maxTotalBitRate(for: target, frameRate: frameRate)
         guard originalByteCount > 0, durationSeconds.isFinite, durationSeconds > 0 else {
-            return 2_500_000
+            return Int(cap * 0.8)
         }
         let sourceBitRate = Double(originalByteCount) * 8 / durationSeconds
-        let targetTotalBitRate = min(3_128_000, sourceBitRate * 0.7)
+        let targetTotalBitRate = min(cap, sourceBitRate * 0.6)
         return max(100_000, Int(targetTotalBitRate) - audioBitRate)
     }
 
-    static func scaled720Dimensions(for naturalSize: CGSize) -> (width: Int, height: Int) {
+    static func scaledDimensions(for naturalSize: CGSize, target: VideoTarget) -> (width: Int, height: Int) {
         let width = max(2, abs(naturalSize.width))
         let height = max(2, abs(naturalSize.height))
         let longEdge = max(width, height)
         let shortEdge = min(width, height)
-        let scale = min(1, 1_280 / longEdge, 720 / shortEdge)
+        let scale = min(1, target.longEdge / longEdge, target.shortEdge / shortEdge)
         let scaledWidth = max(2, Int((width * scale).rounded(.down)) / 2 * 2)
         let scaledHeight = max(2, Int((height * scale).rounded(.down)) / 2 * 2)
         return (scaledWidth, scaledHeight)
+    }
+
+    struct VideoColor {
+        let primaries: String?
+        let transferFunction: String?
+        let matrix: String?
+
+        init(_ description: CMFormatDescription?) {
+            func value(_ key: CFString) -> String? {
+                description.flatMap { CMFormatDescriptionGetExtension($0, extensionKey: key) as? String }
+            }
+            primaries = value(kCMFormatDescriptionExtension_ColorPrimaries)
+            transferFunction = value(kCMFormatDescriptionExtension_TransferFunction)
+            matrix = value(kCMFormatDescriptionExtension_YCbCrMatrix)
+        }
+
+        var isHDR: Bool {
+            transferFunction == kCMFormatDescriptionTransferFunction_ITU_R_2100_HLG as String
+                || transferFunction == kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ as String
+        }
+
+        var writerProperties: [String: Any]? {
+            guard let primaries, let transferFunction, let matrix else { return nil }
+            return [
+                AVVideoColorPrimariesKey: primaries,
+                AVVideoTransferFunctionKey: transferFunction,
+                AVVideoYCbCrMatrixKey: matrix
+            ]
+        }
+    }
+
+    /// HEVC roughly halves H.264's size at equal quality. HDR sources stay
+    /// 10-bit HEVC; if that encoder is unavailable they are left untouched
+    /// rather than tone-mapped badly.
+    private static func videoWriterSettings(
+        writer: AVAssetWriter,
+        dimensions: (width: Int, height: Int),
+        bitRate: Int,
+        frameRate: Int,
+        color: VideoColor
+    ) throws -> (output: [String: Any], isHDR: Bool) {
+        func settings(codec: AVVideoCodecType, profile: String, colorProperties: [String: Any]?) -> [String: Any] {
+            var output: [String: Any] = [
+                AVVideoCodecKey: codec,
+                AVVideoWidthKey: dimensions.width,
+                AVVideoHeightKey: dimensions.height,
+                AVVideoScalingModeKey: AVVideoScalingModeResizeAspect,
+                AVVideoCompressionPropertiesKey: [
+                    AVVideoAverageBitRateKey: bitRate,
+                    AVVideoExpectedSourceFrameRateKey: frameRate,
+                    AVVideoMaxKeyFrameIntervalKey: frameRate * 2,
+                    AVVideoProfileLevelKey: profile
+                ]
+            ]
+            if let colorProperties { output[AVVideoColorPropertiesKey] = colorProperties }
+            return output
+        }
+        let hevc = settings(
+            codec: .hevc,
+            profile: (color.isHDR ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel) as String,
+            colorProperties: color.writerProperties
+        )
+        if writer.canApply(outputSettings: hevc, forMediaType: .video) {
+            return (hevc, color.isHDR)
+        }
+        guard !color.isHDR else { throw CompressionError.unsupported }
+        return (settings(codec: .h264, profile: AVVideoProfileLevelH264HighAutoLevel, colorProperties: color.writerProperties), false)
     }
 
     private static func audioSettings(

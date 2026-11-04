@@ -310,6 +310,38 @@ final class VaultSearchAndPolicyTests: XCTestCase {
         return VaultSearchDocument.make(entry: built, folderPath: "Library Archive")
     }
 
+    func testMeaningMatchesJoinKeywordResultsButKeepFiltersAndExclusions() {
+        let receipt = entry(name: "IMG_2041.jpg", kind: .photo)
+        let video = entry(name: "clip.mov", kind: .video)
+        let named = entry(name: "receipt scan.pdf")
+        var excluded = entry(name: "IMG_2042.jpg", kind: .photo)
+        excluded.userNotes = "draft"
+        let snapshot = VaultLibraryQuerySnapshot(
+            manifest: VaultManifest(version: 4, updatedAt: Date(), entries: [receipt, video, named, excluded], folders: []),
+            foldersByID: [:], activeEntriesByFolderID: [:], childFolderIDsByParent: [:],
+            visibleFolderIDs: [], searchDocuments: [:], searchReuseKeys: [:]
+        )
+        let meaning: [UUID: Float] = [receipt.id: 0.8, video.id: 0.8, excluded.id: 0.8]
+        func ids(_ search: String) -> [UUID] {
+            snapshot.build(folderID: nil, favorites: false, mediaFilter: .all, sortOrder: .newest,
+                           search: search, semanticScores: meaning).entries.map(\.id)
+        }
+        XCTAssertEqual(ids("receipt").first, named.id)
+        XCTAssertEqual(Set(ids("receipt")), [named.id, receipt.id, video.id, excluded.id])
+        XCTAssertEqual(Set(ids("receipt kind:photo")), [receipt.id, excluded.id])
+        XCTAssertEqual(Set(ids("receipt -notes:draft")), [named.id, receipt.id, video.id])
+    }
+
+    func testMeaningGateKeepsOnlyOutliersInALargeLibrary() {
+        var scores: [UUID: Float] = [:]
+        for index in 0..<200 { scores[UUID()] = 0.5 + Float(index % 10) * 0.01 }
+        let hit = UUID(), strong = UUID()
+        scores[hit] = 0.66
+        scores[strong] = 0.75
+        XCTAssertEqual(Set(VaultSemanticWorker.relevant(scores).keys), [hit, strong])
+        XCTAssertEqual(Set(VaultSemanticWorker.relevant([hit: 0.66, strong: 0.75]).keys), [strong])
+    }
+
     private func entry(
         name: String,
         kind: VaultItemKind = .document,

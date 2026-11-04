@@ -205,6 +205,9 @@ struct VaultEntry: Codable, Identifiable, Equatable, Hashable, Sendable {
     /// Set when the user asked for this body to stay on this iPhone via the
     /// long-press Download action. Optional so historical manifests decode.
     var pinnedLocally: Bool? = nil
+    /// Set once storage optimization has processed this body, so the library
+    /// pass never re-encodes it again. Optional so historical manifests decode.
+    var storageOptimizationVersion: Int? = nil
 
     var favorite: Bool { isFavorite == true }
     var ephemeralDuplicate: Bool { isEphemeralDuplicate == true }
@@ -239,7 +242,7 @@ struct VaultEntry: Codable, Identifiable, Equatable, Hashable, Sendable {
             return ShareAttachmentPolicy.isArchivablePostURL(url)
         }
         let lower = originalName.lowercased()
-        if lower.contains("instagram.com") || lower.contains("x.com") || lower.contains("twitter.com") || lower.contains("reddit.com") || lower.contains("threads.net") {
+        if lower.contains("instagram.com") || lower.contains("x.com") || lower.contains("twitter.com") || lower.contains("reddit.com") || lower.contains("threads.net") || lower.contains("tiktok.com") {
             return true
         }
         return false
@@ -264,12 +267,17 @@ struct VaultEntry: Codable, Identifiable, Equatable, Hashable, Sendable {
     /// Notes written in-app. Matched like `isBitcoinWallet` so notes imported
     /// by older builds (or written before the dedicated kind existed) still
     /// open in the note editor.
+    var isMarkdownFile: Bool {
+        ["md", "markdown", "mdown", "mkd"].contains(URL(fileURLWithPath: originalName).pathExtension.lowercased())
+            || contentTypeIdentifier == "net.daringfireball.markdown"
+    }
+
     var isSecureNote: Bool {
-        kind == .note
+        !isMarkdownFile && (kind == .note
             || contentTypeIdentifier == UTType.contextNote.identifier
             || URL(fileURLWithPath: originalName).pathExtension.caseInsensitiveCompare(
                 VaultNoteService.fileExtension
-            ) == .orderedSame
+            ) == .orderedSame)
     }
 
     var displaySystemImage: String {
@@ -485,6 +493,7 @@ enum VaultError: LocalizedError, Sendable {
 /// which tells the user nothing about what actually went wrong.
 enum VaultOperationError: LocalizedError, Sendable {
     case linkUnreachable(String)
+    case linkWithheld(provider: String, reason: String)
     case mediaUnavailable(String)
     case importFailed(count: Int)
     case downloadFailed(String)
@@ -493,6 +502,8 @@ enum VaultOperationError: LocalizedError, Sendable {
         switch self {
         case .linkUnreachable(let provider):
             "\(provider) didn’t return the post. It may be private, deleted, or rate limiting Context."
+        case .linkWithheld(let provider, let reason):
+            "\(provider) \(reason)"
         case .mediaUnavailable(let provider):
             "No downloadable media was found in this \(provider) post."
         case .importFailed(let count):

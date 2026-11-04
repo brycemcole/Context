@@ -37,6 +37,10 @@ enum ShareAttachmentPolicy {
            let threadsPost = urls.first(where: isThreadsPostURL) {
             return threadsPost
         }
+        if sourceHint?.localizedCaseInsensitiveContains("tiktok") == true,
+           let tiktokPost = urls.first(where: isTikTokPostURL) {
+            return tiktokPost
+        }
         return urls.first(where: isArchivablePostURL) ?? urls.first
     }
 
@@ -77,6 +81,12 @@ enum ShareAttachmentPolicy {
             && isArchivablePostURL(url)
     }
 
+    private static func isTikTokPostURL(_ url: URL) -> Bool {
+        let host = (url.host ?? "").lowercased()
+        return (host == "tiktok.com" || host.hasSuffix(".tiktok.com"))
+            && isArchivablePostURL(url)
+    }
+
     static func isArchivablePostURL(_ url: URL) -> Bool {
         let host = (url.host ?? "").lowercased()
         let xHosts = Set([
@@ -96,7 +106,14 @@ enum ShareAttachmentPolicy {
             for (index, component) in components.enumerated() {
                 let type = component.lowercased()
                 if ["p", "reel", "reels", "tv"].contains(type) {
-                    return components.indices.contains(index + 1) && !components[index + 1].isEmpty
+                    guard components.indices.contains(index + 1), !components[index + 1].isEmpty else { return false }
+                    // `/reels/audio/<id>/` and the sibling browsing surfaces are
+                    // not posts, so they never enter the archive pipeline.
+                    if type == "reels",
+                       ["audio", "trending", "explore", "search"].contains(components[index + 1].lowercased()) {
+                        return false
+                    }
+                    return true
                 }
                 if type == "share" {
                     if components.indices.contains(index + 2),
@@ -138,6 +155,20 @@ enum ShareAttachmentPolicy {
         }
 
         if normalizedHost == "redd.it" { return components.last?.isEmpty == false }
+        if normalizedHost == "tiktok.com" || normalizedHost.hasSuffix(".tiktok.com") {
+            // vm./vt. and /t/<token> share links redirect to /@user/video/<id>.
+            if normalizedHost.hasPrefix("vm.") || normalizedHost.hasPrefix("vt.") {
+                return components.first?.isEmpty == false
+            }
+            let lower = components.map { $0.lowercased() }
+            if lower.first == "t" { return components.count > 1 && !components[1].isEmpty }
+            for (index, component) in lower.enumerated()
+            where ["video", "photo", "v2", "v"].contains(component) && components.indices.contains(index + 1) {
+                let id = components[index + 1].replacingOccurrences(of: ".html", with: "")
+                if !id.isEmpty, id.allSatisfy(\.isNumber) { return true }
+            }
+            return false
+        }
         if normalizedHost == "threads.com" || normalizedHost == "threads.net" {
             // Share links (/share/<token>/) redirect server-side to the
             // canonical @user/post/<code> path.

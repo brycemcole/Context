@@ -63,7 +63,7 @@ enum VaultNoteService {
             contentType: .contextNote,
             kind: .note,
             displayTitle: document.title.isEmpty ? "New Note" : document.title,
-            displaySubtitle: displayPreview(for: document)
+            displaySubtitle: cardPreview(from: removingEmbeddedImageData(from: document.body))
         )
     }
 
@@ -86,19 +86,78 @@ enum VaultNoteService {
 
     /// Body text copied into `VaultEntry.ocrText` for encrypted search.
     static func searchableText(for document: NoteDocument) -> String? {
-        let body = document.body.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = removingEmbeddedImageData(from: document.body).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !body.isEmpty else { return nil }
         return String(body.prefix(maximumBodyCharacters))
     }
 
     /// A short single-line summary shown under the note title in list views.
     static func displayPreview(for document: NoteDocument) -> String? {
-        let firstLine = document.body
+        let firstLine = removingEmbeddedImageData(from: document.body)
             .components(separatedBy: .newlines)
             .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard let firstLine, !firstLine.isEmpty else { return nil }
         return String(firstLine.prefix(120))
+    }
+
+    static func cardPreview(from text: String) -> String? {
+        let source = String(text.prefix(2_048))
+            .replacingOccurrences(of: #"!\[([^\]]*)\]\([^)]*(?:\)|$)"#, with: "$1", options: .regularExpression)
+            .replacingOccurrences(of: #"(?m)^\s*(?:```|~~~)[^\n]*"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"(?m)^\s{0,3}(?:#{1,6}\s+|>\s?|[-*+]\s+(?:\[[ xX]\]\s*)?)"#, with: "", options: .regularExpression)
+        let parsed = try? AttributedString(markdown: source, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
+        let plain = parsed.map { String($0.characters) } ?? source
+        let preview = plain.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return preview.isEmpty ? nil : String(preview.prefix(320))
+    }
+
+    /// Replaces inline `![alt](data:...)` images with their alt text so base64
+    /// payloads never reach the search index or list previews.
+    static func removingEmbeddedImageData(from text: String) -> String {
+        guard text.contains("](data:") else { return text }
+        var output = ""
+        var cursor = text.startIndex
+        while let marker = text.range(of: "](data:", range: cursor..<text.endIndex) {
+            guard let closing = text[marker.upperBound...].firstIndex(of: ")"),
+                  let opening = text[cursor..<marker.lowerBound].range(of: "![", options: .backwards)
+            else {
+                output += text[cursor..<marker.upperBound]
+                cursor = marker.upperBound
+                continue
+            }
+            output += text[cursor..<opening.lowerBound]
+            output += text[opening.upperBound..<marker.lowerBound]
+            cursor = text.index(after: closing)
+        }
+        output += text[cursor...]
+        return output
+    }
+
+    static let markdownExtensions: Set<String> = ["md", "markdown", "mdown", "mkd"]
+
+    /// List title and preview for a raw Markdown file, so it reads like a note.
+    static func markdownSummary(forFileNamed name: String, data: Data) -> (title: String?, preview: String?)? {
+        guard markdownExtensions.contains(URL(fileURLWithPath: name).pathExtension.lowercased()) else { return nil }
+        return markdownSummary(String(decoding: data.prefix(64 * 1024), as: UTF8.self))
+    }
+
+    static func markdownSummary(_ text: String) -> (title: String?, preview: String?) {
+        var title: String?
+        var preview: String?
+        for raw in removingEmbeddedImageData(from: text).split(separator: "\n", omittingEmptySubsequences: true).prefix(60) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+            if title == nil, line.hasPrefix("#") {
+                let heading = line.drop(while: { $0 == "#" }).trimmingCharacters(in: .whitespaces)
+                if !heading.isEmpty { title = String(heading.prefix(maximumTitleCharacters)); continue }
+            }
+            if preview == nil, !line.hasPrefix("#"), !line.hasPrefix("---"), !line.hasPrefix("```") {
+                preview = String(line.replacingOccurrences(of: "**", with: "").prefix(120))
+            }
+            if title != nil, preview != nil { break }
+        }
+        return (title, preview)
     }
 
     static func normalizedTitle(_ title: String) -> String {

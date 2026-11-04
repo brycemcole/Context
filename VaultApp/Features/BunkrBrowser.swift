@@ -74,18 +74,25 @@ struct BunkrBrowserView: View {
         Array(repeating: GridItem(.flexible(minimum: 0), spacing: 12), count: min(4, max(2, gridColumnCount)))
     }
 
+    /// The link may have been moved since the album opened, so the save
+    /// destination always follows its current folder.
+    private var linkFolderID: UUID? {
+        (model.manifest.entries.first(where: { $0.id == request.entry.id }) ?? request.entry).folderID
+    }
+
     private var destinationName: String {
-        request.entry.folderID.flatMap { model.folder(withID: $0)?.name } ?? "Storage"
+        linkFolderID.flatMap { model.folder(withID: $0)?.name } ?? "Storage"
     }
 
     private var saveDestinations: [BunkrSaveDestination] {
         var values: [BunkrSaveDestination] = []
-        if let folderID = request.entry.folderID, let folder = model.folder(withID: folderID) {
-            values.append(BunkrSaveDestination(id: folderID, name: folder.name))
+        let folderID = linkFolderID
+        if let folderID {
+            values.append(BunkrSaveDestination(id: folderID, name: model.folder(withID: folderID)?.name ?? "This Folder"))
         }
         values.append(BunkrSaveDestination(id: nil, name: "Storage Home"))
         for folder in model.currentFolders
-        where folder.id != request.entry.folderID && !model.folderIsInHiddenHierarchy(folder) {
+        where folder.id != folderID && !model.folderIsInHiddenHierarchy(folder) {
             values.append(BunkrSaveDestination(id: folder.id, name: folder.name))
         }
         return values
@@ -206,6 +213,13 @@ struct BunkrBrowserView: View {
                     Button("Try Loading More") { loadNextPage() }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 16)
+                } else if !items.isEmpty {
+                    Text("Tap to view and swipe through the album. Touch and hold for save, folders, and favorites.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 16)
                 }
             }
             .padding(.horizontal, 12)
@@ -240,26 +254,20 @@ struct BunkrBrowserView: View {
         .id(item.id)
     }
 
+    @ViewBuilder
     private var footerView: some View {
-        VStack(spacing: 6) {
-            if isSavingAll, saveAllTotal > 0 {
-                ProgressView(
-                    "Saving \(saveAllCompleted) of \(saveAllTotal) to \(destinationName)",
-                    value: Double(saveAllCompleted),
-                    total: Double(saveAllTotal)
-                )
-                .font(.caption)
-            } else {
-                Text("Tap to view and swipe through the album. Touch and hold for save, folders, and favorites.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-            }
+        if isSavingAll, saveAllTotal > 0 {
+            ProgressView(
+                "Saving \(saveAllCompleted) of \(saveAllTotal) to \(destinationName)",
+                value: Double(saveAllCompleted),
+                total: Double(saveAllTotal)
+            )
+            .font(.caption)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity)
+            .background(.regularMaterial)
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 10)
-        .frame(maxWidth: .infinity)
-        .background(.regularMaterial)
     }
 
     private func openInBrowser(_ url: URL) {
@@ -309,7 +317,7 @@ struct BunkrBrowserView: View {
         savedEntries = BunkrAlbumSavedItemMatcher.savedEntries(
             items: items,
             entries: model.manifest.entries,
-            linkFolderID: request.entry.folderID
+            linkFolderID: linkFolderID
         )
     }
 
@@ -368,7 +376,7 @@ struct BunkrBrowserView: View {
         didFailNextPage = false
         saveAllCompleted = 0
         saveAllTotal = 0
-        let destination = request.entry.folderID
+        let destination = linkFolderID
         Task {
             guard await loadRemainingPages() else {
                 isSavingAll = false
@@ -569,7 +577,6 @@ private struct BunkrMediaPager: View {
 
     @State private var currentID: String
     @State private var safariRequest: BunkrSafariRequest?
-    @State private var isVideoFullscreen = false
 
     init(
         model: VaultViewModel,
@@ -606,14 +613,12 @@ private struct BunkrMediaPager: View {
                         model: model,
                         item: item,
                         sourceURL: sourceURL,
-                        savedEntry: savedEntries[item.id],
-                        onFullScreenChange: { isVideoFullscreen = $0 }
+                        savedEntry: savedEntries[item.id]
                     )
                     .tag(item.id)
                 }
             }
             .tabViewStyle(.page(indexDisplayMode: .never))
-            .disabled(isVideoFullscreen)
             .background(Color.black.ignoresSafeArea())
             .navigationTitle(currentItem?.name ?? "Bunkr")
             .navigationBarTitleDisplayMode(.inline)
@@ -637,11 +642,11 @@ private struct BunkrMediaPager: View {
                     .disabled(isCurrentSaved)
                     .accessibilityLabel(isCurrentSaved ? "Saved" : "Save to \(restDestinationName)")
                 }
-                ToolbarItem(placement: .bottomBar) { Spacer() }
+                ToolbarSpacer(.flexible, placement: .bottomBar)
                 ToolbarItem(placement: .bottomBar) {
                     ViewerPageIndicator(index: currentIndex, count: items.count)
                 }
-                ToolbarItem(placement: .bottomBar) { Spacer() }
+                ToolbarSpacer(.flexible, placement: .bottomBar)
                 ToolbarItem(placement: .bottomBar) {
                     Menu {
                         if let currentItem {
@@ -670,7 +675,7 @@ private struct BunkrMediaPager: View {
             }
         }
         .preferredColorScheme(.dark)
-        .modifier(ViewerSwipeToDismiss(isEnabled: !isVideoFullscreen))
+        .modifier(ViewerSwipeToDismiss())
         .sheet(item: $safariRequest) { request in
             InAppSafariView(url: request.url).ignoresSafeArea()
         }
@@ -682,18 +687,16 @@ private struct BunkrMediaPager: View {
 }
 
 private struct BunkrMediaPage: View {
-    @Environment(\.scenePhase) private var scenePhase
     @ObservedObject var model: VaultViewModel
     let item: BunkrAlbumItem
     let sourceURL: URL
     let savedEntry: VaultEntry?
-    let onFullScreenChange: (Bool) -> Void
 
     @State private var image: UIImage?
+    @State private var poster: UIImage?
     @State private var player: AVPlayer?
     @State private var retained: AnyObject?
     @State private var didFail = false
-    @State private var resumeWhenActive = false
 
     private static let videoExtensions: Set<String> = ["mp4", "webm", "mov", "m4v", "mkv", "ts"]
 
@@ -701,7 +704,9 @@ private struct BunkrMediaPage: View {
         GeometryReader { proxy in
             Group {
                 if let player {
-                    NativePlayerController(player: player, videoGravity: .resizeAspect, onFullScreenChange: onFullScreenChange)
+                    VideoPosterPlayButton(poster: poster) {
+                        NativeVideoPresenter.present(player, retaining: retained)
+                    }
                 } else if let image {
                     ZoomableImage(image: image)
                 } else if didFail {
@@ -716,26 +721,15 @@ private struct BunkrMediaPage: View {
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
         }
-        .task(id: item.id) { await load() }
+        .task(id: item.id) {
+            async let thumbnail = BunkrThumbnailPipeline.shared.image(for: item, sourceURL: sourceURL)
+            await load()
+            if poster == nil { poster = await thumbnail }
+        }
         .onDisappear {
             player?.pause()
             player = nil
             retained = nil
-        }
-        .onChange(of: scenePhase) { _, phase in
-            guard let player else { return }
-            switch phase {
-            case .inactive, .background:
-                if player.timeControlStatus == .playing { resumeWhenActive = true }
-                player.pause()
-            case .active:
-                if resumeWhenActive {
-                    player.play()
-                    resumeWhenActive = false
-                }
-            @unknown default:
-                break
-            }
         }
     }
 
@@ -797,10 +791,8 @@ private struct BunkrMediaPage: View {
     private func startPlayback(asset: AVAsset, retained: AnyObject?) {
         let player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
         player.allowsExternalPlayback = true
-        MediaPlaybackAudioSession.prepare(player)
         self.retained = retained
         self.player = player
-        player.play()
     }
 }
 
@@ -897,9 +889,10 @@ private struct BunkrCellVisibility: ViewModifier {
 
     func body(content: Content) -> some View {
         content.onGeometryChange(for: Bool.self, of: { proxy in
-            let frame = proxy.frame(in: .scrollView)
+            // bounds(of:) is expressed in this view's local space, so compare
+            // it against the local rect rather than the scroll-space frame.
             guard let viewport = proxy.bounds(of: .scrollView) else { return true }
-            return frame.intersects(viewport.insetBy(dx: 0, dy: -200))
+            return CGRect(origin: .zero, size: proxy.size).intersects(viewport.insetBy(dx: 0, dy: -200))
         }) { next in
             if isVisible != next { isVisible = next }
         }

@@ -145,7 +145,44 @@ enum VaultImageLoader {
         return CGImageSourceGetCount(source) > 1
     }
 
+    /// GIF or WebP with more than one frame; both play through ImageIO at the
+    /// file's own frame timing, so 60 fps WebP keeps its 16 ms cadence.
+    static func isAnimatedImage(at url: URL) -> Bool {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let type = CGImageSourceGetType(source) as String?,
+              type == "com.compuserve.gif" || type == "org.webmproject.webp" else { return false }
+        return CGImageSourceGetCount(source) > 1
+    }
+
+    /// Decoded cell images keyed by entry and derivative rather than by the
+    /// decrypted scratch file, so a cell that LazyVGrid recreated during a
+    /// scroll can paint synchronously before any async work starts.
+    private nonisolated(unsafe) static let displayedThumbnails: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 600
+        cache.totalCostLimit = 96 * 1_024 * 1_024
+        return cache
+    }()
+
+    private static func displayKey(entryID: UUID, thumbnailBlobName: String?, maxPixelSize: Int) -> NSString {
+        "\(entryID.uuidString)#\(thumbnailBlobName ?? "-")#\(maxPixelSize)" as NSString
+    }
+
+    static func displayedThumbnail(entryID: UUID, thumbnailBlobName: String?, maxPixelSize: Int) -> UIImage? {
+        displayedThumbnails.object(forKey: displayKey(entryID: entryID, thumbnailBlobName: thumbnailBlobName, maxPixelSize: maxPixelSize))
+    }
+
+    static func storeDisplayedThumbnail(_ image: UIImage, entryID: UUID, thumbnailBlobName: String?, maxPixelSize: Int) {
+        let cost = image.cgImage.map { $0.bytesPerRow * $0.height } ?? 0
+        displayedThumbnails.setObject(
+            image,
+            forKey: displayKey(entryID: entryID, thumbnailBlobName: thumbnailBlobName, maxPixelSize: maxPixelSize),
+            cost: cost
+        )
+    }
+
     static func clearCaches() async {
+        displayedThumbnails.removeAllObjects()
         await thumbnails.clear()
         await decodedImages.clear()
     }

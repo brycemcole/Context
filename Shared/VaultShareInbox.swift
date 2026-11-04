@@ -7,6 +7,7 @@ struct SharedInboxMetadata: Codable {
     let createdAt: Date
     let sourceURL: String?
     let sourceApplication: String?
+    let destinationFolderID: UUID?
 
     init(
         id: UUID,
@@ -14,7 +15,8 @@ struct SharedInboxMetadata: Codable {
         contentTypeIdentifier: String,
         createdAt: Date,
         sourceURL: String? = nil,
-        sourceApplication: String? = nil
+        sourceApplication: String? = nil,
+        destinationFolderID: UUID? = nil
     ) {
         self.id = id
         self.originalName = originalName
@@ -22,6 +24,7 @@ struct SharedInboxMetadata: Codable {
         self.createdAt = createdAt
         self.sourceURL = sourceURL
         self.sourceApplication = sourceApplication
+        self.destinationFolderID = destinationFolderID
     }
 }
 
@@ -39,7 +42,8 @@ enum VaultShareInbox {
         originalName: String,
         contentTypeIdentifier: String,
         sourceURL: String? = nil,
-        sourceApplication: String? = nil
+        sourceApplication: String? = nil,
+        destinationFolderID: UUID? = nil
     ) throws {
         let id = UUID()
         let directory = try inboxDirectory()
@@ -49,7 +53,8 @@ enum VaultShareInbox {
             contentTypeIdentifier: contentTypeIdentifier,
             createdAt: Date(),
             sourceURL: sourceURL,
-            sourceApplication: sourceApplication
+            sourceApplication: sourceApplication,
+            destinationFolderID: destinationFolderID
         )
         try data.write(
             to: directory.appendingPathComponent("\(id.uuidString).data"),
@@ -66,7 +71,8 @@ enum VaultShareInbox {
         originalName: String,
         contentTypeIdentifier: String,
         provenanceURL: String? = nil,
-        sourceApplication: String? = nil
+        sourceApplication: String? = nil,
+        destinationFolderID: UUID? = nil
     ) throws {
         let id = UUID()
         let directory = try inboxDirectory()
@@ -78,7 +84,8 @@ enum VaultShareInbox {
             contentTypeIdentifier: contentTypeIdentifier,
             createdAt: Date(),
             sourceURL: provenanceURL,
-            sourceApplication: sourceApplication
+            sourceApplication: sourceApplication,
+            destinationFolderID: destinationFolderID
         )
         try copyFileContents(at: sourceURL, to: dataURL)
         do {

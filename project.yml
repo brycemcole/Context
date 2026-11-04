@@ -17,6 +17,15 @@ packages:
   AMSMB2:
     url: https://github.com/amosavian/AMSMB2.git
     from: 4.0.3
+  MLXSwift:
+    url: https://github.com/ml-explore/mlx-swift
+    exactVersion: 0.32.3
+  SwiftTransformers:
+    url: https://github.com/huggingface/swift-transformers
+    exactVersion: 1.3.5
+  SwiftCollections:
+    url: https://github.com/apple/swift-collections.git
+    exactVersion: 1.3.0
 targets:
   BitcoinDevKit:
     type: framework
@@ -38,6 +47,8 @@ targets:
     platform: iOS
     sources:
       - path: VaultApp
+        excludes:
+          - Resources/IconVariants
       - path: Shared
       - path: ReadingActivityShared
     settings:
@@ -51,9 +62,12 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: "OrchidSoft OrchidSoftSparse OrchidInk OrchidInkSparse VandaPurple VandaCluster Blossom Sakura Pinwheel Bloom HalftonePurple HalftoneOcean HalftoneSunset HalftoneMint HalftoneGraphite HalftoneRose"
         IPHONEOS_DEPLOYMENT_TARGET: "26.0"
     dependencies:
       - target: StorageShare
+        embed: true
+      - target: AddToContext
         embed: true
       - target: ReadingActivity
         embed: true
@@ -62,12 +76,24 @@ targets:
       - package: ZIPFoundation
       - package: AMSMB2
         embed: true
+      - package: MLXSwift
+        product: MLX
+      - package: MLXSwift
+        product: MLXNN
+      - package: SwiftTransformers
+        product: Tokenizers
+      - package: SwiftCollections
+        product: OrderedCollections
       - sdk: AppIntents.framework
   StorageShare:
     type: app-extension
     platform: iOS
     sources:
       - path: ShareExtension
+        excludes:
+          - Info.plist
+          - InstantAction-Info.plist
+          - ActionIcon
       - path: Shared
     settings:
       base:
@@ -76,6 +102,31 @@ targets:
         CODE_SIGN_ENTITLEMENTS: ShareExtension/ShareExtension.entitlements
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: ShareExtension/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        MARKETING_VERSION: 1.0
+        CURRENT_PROJECT_VERSION: 7
+        SKIP_INSTALL: YES
+        TARGETED_DEVICE_FAMILY: "1,2"
+        IPHONEOS_DEPLOYMENT_TARGET: "26.0"
+  AddToContext:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: ShareExtension
+        excludes:
+          - Info.plist
+          - InstantAction-Info.plist
+          - Assets.xcassets
+      - path: ShareExtension/ActionIcon
+        buildPhase: resources
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_NAME: AddToContext
+        PRODUCT_BUNDLE_IDENTIFIER: com.bryce.vault.Files
+        CODE_SIGN_ENTITLEMENTS: ShareExtension/ShareExtension.entitlements
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: ShareExtension/InstantAction-Info.plist
         MARKETING_VERSION: 1.0
         CURRENT_PROJECT_VERSION: 7
         SKIP_INSTALL: YES

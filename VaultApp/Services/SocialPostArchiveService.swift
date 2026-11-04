@@ -1,4 +1,6 @@
+import AVFoundation
 import Foundation
+import ImageIO
 import UIKit
 import UniformTypeIdentifiers
 import ZIPFoundation
@@ -70,12 +72,19 @@ struct LoadedSocialPostArchive: Sendable {
         let metadata: SocialPostArchiveDocument.Media
         let fileURL: URL
         var extraction: SocialPostArchiveExtraction? = nil
+        var remoteResources: SocialPostRemoteResources? = nil
         var id: Int { metadata.id }
 
         func preparedFileURL() async throws -> URL {
             try Task.checkCancellation()
             if let extraction { return try await extraction.prepare(path: metadata.path) }
+            if let remoteResources { return try await remoteResources.file(for: fileURL) }
             return fileURL
+        }
+
+        func preparedPlaybackURL() async throws -> URL {
+            if remoteResources != nil, metadata.kind != .photo { return fileURL }
+            return try await preparedFileURL()
         }
     }
 
@@ -84,9 +93,38 @@ struct LoadedSocialPostArchive: Sendable {
     let media: [Media]
     let extractionRoot: URL
     var extraction: SocialPostArchiveExtraction? = nil
+    var remoteResources: SocialPostRemoteResources? = nil
 
     func removeExtractedFiles() {
         try? FileManager.default.removeItem(at: extractionRoot)
+    }
+}
+
+actor SocialPostRemoteResources {
+    private var files: [URL: VaultDownloadedFile] = [:]
+    private var tasks: [URL: Task<VaultDownloadedFile?, Never>] = [:]
+    private var closed = false
+
+    func file(for url: URL) async throws -> URL {
+        guard !closed else { throw CancellationError() }
+        if let file = files[url] { return file.url }
+        let task = tasks[url] ?? Task {
+            await VaultMediaDownloadService.download(from: url, headers: ["Referer": "https://x.com/"], maxAttempts: 1, allowsBackgroundTransfer: false)
+        }
+        tasks[url] = task
+        guard let file = await task.value else { throw URLError(.cannotLoadFromNetwork) }
+        tasks[url] = nil
+        guard !closed else { file.remove(); throw CancellationError() }
+        files[url] = file
+        return file.url
+    }
+
+    func close() {
+        closed = true
+        tasks.values.forEach { $0.cancel() }
+        tasks.removeAll()
+        files.values.forEach { $0.remove() }
+        files.removeAll()
     }
 }
 
@@ -106,13 +144,13 @@ actor SocialPostArchiveExtraction {
         try Task.checkCancellation()
         guard !isClosed else { throw CancellationError() }
         let destination = root.appendingPathComponent(path)
-        if preparedPaths.contains(path) { return destination }
+        if preparedPaths.contains(path) { return AnimatedGIFTranscoder.playableURL(for: destination) }
         let source = try archive ?? Archive(url: archiveURL, accessMode: .read)
         archive = source
         do {
             let url = try SocialPostArchiveService.extract(path: path, from: source, to: root, sourceURL: archiveURL)
             preparedPaths.insert(path)
-            return url
+            return AnimatedGIFTranscoder.playableURL(for: url)
         } catch {
             try? FileManager.default.removeItem(at: destination)
             throw error
@@ -171,7 +209,8 @@ enum SocialPostArchiveService {
     static func makeImportPayload(
         from post: SocialPostMetadata,
         capturedAt: Date? = nil,
-        requestHeaders: [String: String] = [:]
+        requestHeaders: [String: String] = [:],
+        allowsPartialMedia: Bool = false
     ) async -> ImportPayload? {
         guard !post.postID.isEmpty else { return nil }
         let workspace = FileManager.default.temporaryDirectory
@@ -183,20 +222,39 @@ enum SocialPostArchiveService {
 
             var sources: [MediaSource] = []
             var thumbnailData: Data?
-            for (index, reference) in post.media.enumerated() {
+            let prefetched = await downloadAll(post.media, headers: requestHeaders)
+            defer { prefetched.forEach { $0?.remove() } }
+            for (position, reference) in post.media.enumerated() {
                 guard !Task.isCancelled else { return nil }
-                guard let downloaded = await VaultMediaDownloadService.download(
-                    from: reference.url,
-                    headers: requestHeaders,
-                    maxAttempts: 3
-                ) else {
+                let index = sources.count
+                guard let downloaded = prefetched[position] else {
+                    // Captured web pages list every image they render; one
+                    // expired CDN URL should not discard the rest of the page.
+                    if allowsPartialMedia { continue }
                     // Never label a partial bundle as a complete post archive.
                     return nil
                 }
-                defer { downloaded.remove() }
 
-                let inferredType = UTType(filenameExtension: downloaded.url.pathExtension)
+                var sourceFile = downloaded.url
+                var byteCount = downloaded.byteCount
+                var inferredType = UTType(filenameExtension: downloaded.url.pathExtension)
                     ?? (reference.kind == .photo ? .jpeg : .mpeg4Movie)
+                if reference.kind == .animatedGIF {
+                    // Saved as a silent looping movie so the viewer can scrub it
+                    // like any other clip; hosts often hand out MP4 bytes under a
+                    // .gif name, which only needs the right extension.
+                    if VaultImageLoader.isAnimatedGIF(at: downloaded.url) {
+                        let movie = workspace.appendingPathComponent("gif-\(index).mp4")
+                        if await AnimatedGIFTranscoder.transcode(downloaded.url, to: movie),
+                           let size = try? FileManager.default.attributesOfItem(atPath: movie.path)[.size] as? NSNumber {
+                            sourceFile = movie
+                            byteCount = size.int64Value
+                            inferredType = .mpeg4Movie
+                        }
+                    } else if AnimatedGIFTranscoder.isMPEG4(at: downloaded.url) {
+                        inferredType = .mpeg4Movie
+                    }
+                }
                 let fileExtension = inferredType.preferredFilenameExtension
                     ?? (reference.kind == .photo ? "jpg" : "mp4")
                 let relativePath = String(format: "media/%02d.%@", index + 1, fileExtension)
@@ -205,15 +263,15 @@ enum SocialPostArchiveService {
                     at: localURL.deletingLastPathComponent(),
                     withIntermediateDirectories: true
                 )
-                try FileManager.default.copyItem(at: downloaded.url, to: localURL)
+                try FileManager.default.copyItem(at: sourceFile, to: localURL)
                 try applyFileProtection(to: localURL)
 
-                if thumbnailData == nil, reference.kind == .photo,
+                if thumbnailData == nil, reference.kind != .video,
                    let image = UIImage(contentsOfFile: localURL.path) {
                     thumbnailData = image.preparingThumbnail(of: CGSize(width: 640, height: 640))?
                         .jpegData(compressionQuality: 0.82)
                 }
-                if thumbnailData == nil, reference.kind == .video {
+                if thumbnailData == nil, reference.kind != .photo {
                     thumbnailData = VaultStore.videoThumbnailData(at: localURL)
                 }
 
@@ -223,12 +281,13 @@ enum SocialPostArchiveService {
                     path: relativePath,
                     sourceURL: reference.url.absoluteString,
                     contentTypeIdentifier: inferredType.identifier,
-                    byteCount: downloaded.byteCount,
+                    byteCount: byteCount,
                     width: reference.width,
                     height: reference.height
                 )
                 sources.append(MediaSource(metadata: metadata, fileURL: localURL))
             }
+            if allowsPartialMedia, !post.media.isEmpty, sources.isEmpty { return nil }
 
             if thumbnailData == nil,
                let remoteThumbnail = post.media.compactMap(\.thumbnailURL).first,
@@ -301,6 +360,45 @@ enum SocialPostArchiveService {
         }
     }
 
+    /// Fetches every item with bounded parallelism, keeping the post's order.
+    /// A gated or restricted item often keeps working on one CDN host while
+    /// the preferred URL answers 403, so each walks every published encoding.
+    private static func downloadAll(
+        _ media: [SocialPostMediaReference],
+        headers: [String: String],
+        maxConcurrent: Int = 4
+    ) async -> [VaultDownloadedFile?] {
+        var results = [VaultDownloadedFile?](repeating: nil, count: media.count)
+        await withTaskGroup(of: (Int, VaultDownloadedFile?).self) { group in
+            var next = 0
+            func enqueue() {
+                guard next < media.count else { return }
+                let position = next
+                let reference = media[position]
+                next += 1
+                group.addTask {
+                    for candidate in reference.downloadCandidates {
+                        guard !Task.isCancelled else { return (position, nil) }
+                        if let file = await VaultMediaDownloadService.download(
+                            from: candidate,
+                            headers: headers,
+                            maxAttempts: candidate == reference.url ? 3 : 1
+                        ) {
+                            return (position, file)
+                        }
+                    }
+                    return (position, nil)
+                }
+            }
+            for _ in 0..<min(maxConcurrent, media.count) { enqueue() }
+            for await (position, file) in group {
+                results[position] = file
+                enqueue()
+            }
+        }
+        return results
+    }
+
     static func loadArchive(at archiveURL: URL, extractMedia: Bool = true) throws -> LoadedSocialPostArchive {
         let archive = try Archive(url: archiveURL, accessMode: .read)
         guard let manifestEntry = archive[manifestPath], manifestEntry.type == .file else {
@@ -359,6 +457,119 @@ enum SocialPostArchiveService {
         }
     }
 
+    /// Re-encodes the photos and videos inside a saved post and writes a new
+    /// bundle. Each item that cannot be re-encoded keeps its original bytes,
+    /// and the bundle is kept only when it ends up smaller.
+    static func reencodedArchiveResult(
+        sourceURL: URL,
+        choice: MediaCompressionChoice,
+        onProgress: (@Sendable (Double) -> Void)? = nil
+    ) async throws -> MediaCompressionResult {
+        let originalByteCount = Int64((try? sourceURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        let workingDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ContextCompression", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: workingDirectory, withIntermediateDirectories: true)
+        var intermediates: [MediaCompressionResult] = []
+        defer {
+            intermediates.forEach(LargeMediaCompressionService.cleanup)
+        }
+        do {
+            let loaded = try loadArchive(at: sourceURL)
+            defer { loaded.removeExtractedFiles() }
+            let mediaCount = max(1, loaded.media.count)
+            var sources: [MediaSource] = []
+            var changed = false
+            for (position, item) in loaded.media.enumerated() {
+                try Task.checkCancellation()
+                onProgress?(Double(position) / Double(mediaCount))
+                let fileURL = try await item.preparedFileURL()
+                var reencoded: MediaCompressionResult?
+                do {
+                    let result = try await LargeMediaCompressionService.compressedURL(
+                        for: LargeMediaCandidate(url: fileURL, byteCount: item.metadata.byteCount),
+                        choice: choice
+                    )
+                    intermediates.append(result)
+                    reencoded = result
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    reencoded = nil
+                }
+                guard let result = reencoded, result.usesCompressedFile else {
+                    sources.append(MediaSource(metadata: item.metadata, fileURL: fileURL))
+                    continue
+                }
+                changed = true
+                let basePath = (item.metadata.path as NSString).deletingPathExtension
+                let path = "\(basePath).\(result.url.pathExtension)"
+                let metadata = SocialPostArchiveDocument.Media(
+                    id: item.metadata.id,
+                    kind: item.metadata.kind,
+                    path: path,
+                    sourceURL: item.metadata.sourceURL,
+                    contentTypeIdentifier: result.contentType.identifier,
+                    byteCount: result.outputByteCount,
+                    width: item.metadata.width,
+                    height: item.metadata.height
+                )
+                sources.append(MediaSource(metadata: metadata, fileURL: result.url))
+            }
+            guard changed else {
+                return MediaCompressionResult(
+                    url: sourceURL,
+                    originalByteCount: originalByteCount,
+                    outputByteCount: originalByteCount,
+                    usesCompressedFile: false,
+                    isTemporaryFile: false,
+                    retentionReason: .alreadyOptimized
+                )
+            }
+            let document = loaded.document
+            let rewritten = SocialPostArchiveDocument(
+                version: document.version,
+                platform: document.platform,
+                sourceURL: document.sourceURL,
+                postID: document.postID,
+                author: document.author,
+                text: document.text,
+                postedAt: document.postedAt,
+                media: sources.map(\.metadata)
+            )
+            let avatarData = loaded.avatarURL.flatMap { try? Data(contentsOf: $0) }
+            let data = try createArchiveData(document: rewritten, mediaSources: sources, avatarData: avatarData)
+            let outputURL = workingDirectory.appendingPathComponent("post.\(fileExtension)")
+            try data.write(to: outputURL, options: .atomic)
+            try applyFileProtection(to: outputURL)
+            let outputByteCount = Int64(data.count)
+            guard outputByteCount > 0 else { throw CocoaError(.fileWriteUnknown) }
+            onProgress?(1)
+            guard outputByteCount < originalByteCount else {
+                try? FileManager.default.removeItem(at: workingDirectory)
+                return MediaCompressionResult(
+                    url: sourceURL,
+                    originalByteCount: originalByteCount,
+                    outputByteCount: originalByteCount,
+                    usesCompressedFile: false,
+                    isTemporaryFile: false,
+                    retentionReason: .outputNotSmaller
+                )
+            }
+            return MediaCompressionResult(
+                url: outputURL,
+                originalByteCount: originalByteCount,
+                outputByteCount: outputByteCount,
+                usesCompressedFile: true,
+                isTemporaryFile: true,
+                retentionReason: nil
+            )
+        } catch {
+            try? FileManager.default.removeItem(at: workingDirectory)
+            throw error
+        }
+    }
+
     static func thumbnailData(forArchiveAt url: URL) -> Data? {
         do {
             let archive = try Archive(url: url, accessMode: .read)
@@ -384,9 +595,11 @@ enum SocialPostArchiveService {
                 }
             }
 
-            if let videoMedia = document.media.first(where: { $0.kind == .video }) {
-                if let videoURL = try? extract(path: videoMedia.path, from: archive, to: tempRoot, sourceURL: url),
-                   let thumb = VaultStore.videoThumbnailData(at: videoURL) {
+            if let motionMedia = document.media.first(where: { $0.kind != .photo }),
+               let extracted = try? extract(path: motionMedia.path, from: archive, to: tempRoot, sourceURL: url) {
+                let motionURL = AnimatedGIFTranscoder.playableURL(for: extracted)
+                if let thumb = VaultStore.videoThumbnailData(at: motionURL)
+                    ?? VaultImageLoader.thumbnailJPEGData(at: motionURL) {
                     return thumb
                 }
             }
@@ -733,4 +946,109 @@ enum SocialPostArchiveService {
         decoder.dateDecodingStrategy = .iso8601
         return decoder
     }()
+}
+
+enum AnimatedGIFTranscoder {
+    private static let maximumDimension = 1_920.0
+
+    static func isMPEG4(at url: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        guard let header = try? handle.read(upToCount: 8), header.count == 8 else { return false }
+        return header[4...7].elementsEqual("ftyp".utf8)
+    }
+
+    /// Posts archived before GIFs were transcoded can hold MP4 bytes named
+    /// `.gif`, which AVFoundation refuses to open by extension.
+    static func playableURL(for url: URL) -> URL {
+        guard url.pathExtension.lowercased() == "gif", isMPEG4(at: url) else { return url }
+        let movie = url.deletingPathExtension().appendingPathExtension("mp4")
+        if !FileManager.default.fileExists(atPath: movie.path) {
+            guard (try? FileManager.default.linkItem(at: url, to: movie)) != nil
+                    || (try? FileManager.default.copyItem(at: url, to: movie)) != nil else { return url }
+        }
+        return movie
+    }
+
+    static func transcode(_ source: URL, to destination: URL) async -> Bool {
+        guard let image = CGImageSourceCreateWithURL(source as CFURL, nil),
+              CGImageSourceGetCount(image) > 1,
+              let first = CGImageSourceCreateImageAtIndex(image, 0, nil) else { return false }
+        // H.264 needs even dimensions; the cap bounds encoder memory.
+        let scale = min(1, maximumDimension / Double(max(first.width, first.height)))
+        let width = max(2, Int(Double(first.width) * scale) & ~1)
+        let height = max(2, Int(Double(first.height) * scale) & ~1)
+
+        try? FileManager.default.removeItem(at: destination)
+        guard let writer = try? AVAssetWriter(outputURL: destination, fileType: .mp4) else { return false }
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height
+        ])
+        input.expectsMediaDataInRealTime = false
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: width,
+            kCVPixelBufferHeightKey as String: height
+        ])
+        guard writer.canAdd(input) else { return false }
+        writer.add(input)
+        guard writer.startWriting() else { return false }
+        writer.startSession(atSourceTime: .zero)
+
+        var time = CMTime.zero
+        for index in 0..<CGImageSourceGetCount(image) {
+            guard !Task.isCancelled,
+                  let frame = CGImageSourceCreateImageAtIndex(image, index, nil),
+                  let buffer = pixelBuffer(from: adaptor.pixelBufferPool, drawing: frame, width: width, height: height) else {
+                writer.cancelWriting()
+                return false
+            }
+            while !input.isReadyForMoreMediaData {
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+            guard adaptor.append(buffer, withPresentationTime: time) else {
+                writer.cancelWriting()
+                return false
+            }
+            time = time + CMTime(seconds: frameDelay(of: image, at: index), preferredTimescale: 600)
+        }
+        input.markAsFinished()
+        writer.endSession(atSourceTime: time)
+        await writer.finishWriting()
+        return writer.status == .completed
+    }
+
+    /// Browsers play GIF delays under 20 ms at 100 ms; match what people saw.
+    private static func frameDelay(of image: CGImageSource, at index: Int) -> Double {
+        let properties = CGImageSourceCopyPropertiesAtIndex(image, index, nil) as? [CFString: Any]
+        let gif = properties?[kCGImagePropertyGIFDictionary] as? [CFString: Any]
+        let delay = (gif?[kCGImagePropertyGIFUnclampedDelayTime] as? Double)
+            ?? (gif?[kCGImagePropertyGIFDelayTime] as? Double)
+            ?? 0.1
+        return delay < 0.02 ? 0.1 : delay
+    }
+
+    private static func pixelBuffer(from pool: CVPixelBufferPool?, drawing frame: CGImage, width: Int, height: Int) -> CVPixelBuffer? {
+        guard let pool else { return nil }
+        var buffer: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer) == kCVReturnSuccess, let buffer else { return nil }
+        CVPixelBufferLockBaseAddress(buffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+        guard let context = CGContext(
+            data: CVPixelBufferGetBaseAddress(buffer),
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        ) else { return nil }
+        context.setFillColor(UIColor.black.cgColor)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        context.interpolationQuality = .high
+        context.draw(frame, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return buffer
+    }
 }
