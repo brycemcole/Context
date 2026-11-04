@@ -16,8 +16,28 @@ struct WebPageArchiveReaderView: View {
     let request: WebPageArchiveRequest
 
     @State private var heroImage: UIImage?
+    @State private var scrollID: Int?
+    @State private var positionSave: Task<Void, Never>?
+    @AppStorage("archive.reader.font") private var fontRaw = ArchiveReaderFont.serif.rawValue
+    @AppStorage("archive.reader.size") private var sizeRaw = ArchiveReaderSize.standard.rawValue
+    @AppStorage("archive.reader.spacing") private var spacingRaw = ArchiveReaderSpacing.standard.rawValue
+    @ScaledMetric(relativeTo: .body) private var baseSize: CGFloat = 17
+    private var textStyle: ArchiveTextStyle {
+        ArchiveTextStyle(
+            font: ArchiveReaderFont(rawValue: fontRaw) ?? .serif,
+            size: ArchiveReaderSize(rawValue: sizeRaw) ?? .standard,
+            spacing: ArchiveReaderSpacing(rawValue: spacingRaw) ?? .standard,
+            base: baseSize
+        )
+    }
 
     @State private var repairedDocument: WebPageArchiveDocument?
+    private static func publishedDate(_ value: String) -> Date? {
+        let plain = ISO8601DateFormatter()
+        if let date = plain.date(from: value) { return date }
+        plain.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return plain.date(from: value)
+    }
     private var document: WebPageArchiveDocument { repairedDocument ?? request.page.document }
     private var needsRepair: Bool { WebPageArchiveService.needsRenderedContent(title: document.title, paragraphs: document.paragraphs) }
 
@@ -36,7 +56,7 @@ struct WebPageArchiveReaderView: View {
                     }
                     VStack(alignment: .leading, spacing: 14) {
                         Text(document.title)
-                            .font(.system(.title2, design: .serif).weight(.bold))
+                            .font(textStyle.title)
                         HStack(spacing: 6) {
                             if let siteName = document.siteName {
                                 Text(siteName)
@@ -48,6 +68,10 @@ struct WebPageArchiveReaderView: View {
                         }
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(.secondary)
+                        if let published = document.publishedAt, let date = Self.publishedDate(published) {
+                            Text("Published \(date.formatted(date: .long, time: .omitted))")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                         Text("Archived \(document.fetchedAt.formatted(date: .long, time: .omitted))")
                             .font(.caption2)
                             .foregroundStyle(.tertiary)
@@ -57,11 +81,19 @@ struct WebPageArchiveReaderView: View {
                             Text("Waiting for the website to load its content below.")
                                 .font(.subheadline).foregroundStyle(.secondary)
                         }
-                        ForEach(Array((needsRepair ? [] : document.paragraphs).enumerated()), id: \.offset) { _, paragraph in
-                            Text(paragraph)
-                                .font(.system(.body, design: .serif))
-                                .lineSpacing(5)
-                                .padding(.bottom, 8)
+                        if document.blocks != nil && !needsRepair {
+                            ArchivedPageBlocksView(document: document, root: request.page.extractionRoot, style: textStyle)
+                        } else {
+                            VStack(alignment: .leading, spacing: 0) {
+                                ForEach(Array((needsRepair ? [] : document.paragraphs).enumerated()), id: \.offset) { index, paragraph in
+                                    Text(paragraph)
+                                        .font(textStyle.body())
+                                        .lineSpacing(textStyle.lineSpacing)
+                                        .padding(.bottom, 8)
+                                        .id(index)
+                                }
+                            }
+                            .scrollTargetLayout()
                         }
                         Divider()
                         .padding(.vertical, 10)
@@ -83,6 +115,16 @@ struct WebPageArchiveReaderView: View {
                     .padding(.bottom, 32)
                 }
             }
+            .scrollPosition(id: $scrollID, anchor: .top)
+            .onChange(of: scrollID) { _, value in
+                positionSave?.cancel()
+                positionSave = Task {
+                    try? await Task.sleep(for: .seconds(1.2))
+                    guard !Task.isCancelled else { return }
+                    await model.saveReadingState(entryID: request.entry.id, page: value ?? 0)
+                }
+            }
+            .scrollEdgeEffectStyle(.soft, for: .all)
             .background(Color(.systemBackground))
             .navigationTitle("Saved Page")
             .navigationBarTitleDisplayMode(.inline)
@@ -92,6 +134,24 @@ struct WebPageArchiveReaderView: View {
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
+                        Menu {
+                            Picker("Font", selection: $fontRaw) {
+                                ForEach(ArchiveReaderFont.allCases) { Text($0.title).tag($0.rawValue) }
+                            }
+                            Picker("Size", selection: $sizeRaw) {
+                                ForEach(ArchiveReaderSize.allCases) { Text($0.title).tag($0.rawValue) }
+                            }
+                            Picker("Line Spacing", selection: $spacingRaw) {
+                                ForEach(ArchiveReaderSpacing.allCases) { Text($0.title).tag($0.rawValue) }
+                            }
+                            Button("Reset Text Style", systemImage: "arrow.counterclockwise") {
+                                fontRaw = ArchiveReaderFont.serif.rawValue
+                                sizeRaw = ArchiveReaderSize.standard.rawValue
+                                spacingRaw = ArchiveReaderSpacing.standard.rawValue
+                            }
+                        } label: {
+                            Label("Text", systemImage: "textformat.size")
+                        }
                         Button {
                             if let url = URL(string: document.sourceURL) {
                                 openURL(url)
@@ -112,6 +172,7 @@ struct WebPageArchiveReaderView: View {
                 }
             }
         }
+        .scrollEdgeEffectStyle(.soft, for: .all)
         .task {
             if heroImage == nil, let heroURL = request.page.heroURL {
                 heroImage = UIImage(contentsOfFile: heroURL.path)
@@ -119,8 +180,17 @@ struct WebPageArchiveReaderView: View {
             if heroImage == nil, let thumbnailURL = await model.thumbnailURL(for: request.entry) {
                 heroImage = UIImage(contentsOfFile: thumbnailURL.path)
             }
+            if scrollID == nil, let saved = request.entry.lastPageIndex, saved > 0 {
+                try? await Task.sleep(for: .milliseconds(400))
+                scrollID = saved
+            }
         }
         .onDisappear {
+            positionSave?.cancel()
+            if let scrollID {
+                let entryID = request.entry.id
+                Task { await model.saveReadingState(entryID: entryID, page: scrollID) }
+            }
             request.page.removeExtractedFiles()
         }
     }

@@ -12,6 +12,30 @@ struct SocialPostMediaReference: Equatable, Sendable {
     let thumbnailURL: URL?
     let width: Int?
     let height: Int?
+    /// Sibling encodings of the same item. Instagram publishes one URL per
+    /// resolution tier and per CDN host, and a single entry routinely answers
+    /// 403 while its siblings still serve the identical bytes.
+    let alternateURLs: [URL]
+
+    init(
+        kind: SocialPostMediaKind,
+        url: URL,
+        thumbnailURL: URL?,
+        width: Int?,
+        height: Int?,
+        alternateURLs: [URL] = []
+    ) {
+        self.kind = kind
+        self.url = url
+        self.thumbnailURL = thumbnailURL
+        self.width = width
+        self.height = height
+        self.alternateURLs = alternateURLs
+    }
+
+    var downloadCandidates: [URL] {
+        alternateURLs.isEmpty ? [url] : [url] + alternateURLs
+    }
 }
 
 struct TweetLinkMetadata: Equatable {

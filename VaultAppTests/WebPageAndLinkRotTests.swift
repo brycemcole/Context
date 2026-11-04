@@ -348,4 +348,29 @@ final class WebPageAndLinkRotTests: XCTestCase {
         try archive.addEntry(with: "page.json", relativeTo: contentRoot)
         return try Data(contentsOf: archiveURL)
     }
+
+    func testRichBlocksKeepStructureAndOlderArchivesStillDecode() throws {
+        let raw: [[String: Any]] = [
+            ["t": "h", "x": "Method", "l": 2],
+            ["t": "p", "x": "See the figure.", "m": "See the **figure**."],
+            ["t": "img", "s": 0, "a": "Chart", "c": "Loss by epoch", "iw": 400, "ih": 220],
+            ["t": "table", "r": [["a", "b"], ["1", "2"]], "th": true],
+            ["t": "ol", "i": ["one", "two"]]
+        ]
+        let blocks = WebPageArchiveService.blocks(from: raw)
+        XCTAssertEqual(blocks.map(\.kind), [.heading, .paragraph, .image, .table, .orderedList])
+        XCTAssertEqual(blocks[2].url, "snap:0")
+        XCTAssertEqual(blocks[1].markdown, "See the **figure**.")
+        let text = WebPageArchiveService.plainText(of: blocks, product: WebPageProduct(name: "Widget"))
+        XCTAssertEqual(text.first, "Widget")
+        XCTAssertTrue(text.contains("Loss by epoch"))
+        XCTAssertTrue(text.contains("a | b"))
+        XCTAssertEqual(WebPageArchiveService.imageKey("https://x.com/a_600x.jpg?v=3"), WebPageArchiveService.imageKey("https://x.com/a_1600x.jpg"))
+
+        let legacy = Data(#"{"version":1,"title":"Old","sourceURL":"https://example.com","fetchedAt":1,"paragraphs":["Body text"]}"#.utf8)
+        let decoder = JSONDecoder()
+        let document = try decoder.decode(WebPageArchiveDocument.self, from: legacy)
+        XCTAssertNil(document.blocks)
+        XCTAssertEqual(document.paragraphs, ["Body text"])
+    }
 }

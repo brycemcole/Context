@@ -79,6 +79,79 @@ final class SocialPostArchiveTests: XCTestCase {
         XCTAssertFalse(ShareAttachmentPolicy.isArchivablePostURL(try XCTUnwrap(URL(string: "https://gofile.io/d/example"))))
     }
 
+    func testTikTokLinksAreArchivablePosts() throws {
+        let archivable = [
+            "https://www.tiktok.com/t/ZTykvrE6B/",
+            "https://vm.tiktok.com/ZMabc123/",
+            "https://vt.tiktok.com/ZSabc123/",
+            "https://www.tiktok.com/@iwishihadacat/video/7166060211088756010?_r=1&_t=ZT-9A4",
+            "https://www.tiktok.com/@someone/photo/7300000000000000000",
+            "https://m.tiktok.com/v/7166060211088756010.html"
+        ]
+        for raw in archivable {
+            let url = try XCTUnwrap(URL(string: raw))
+            XCTAssertTrue(ShareAttachmentPolicy.isArchivablePostURL(url), raw)
+            XCTAssertTrue(TikTokMediaService.isTikTokURL(url), raw)
+        }
+        for raw in ["https://www.tiktok.com/@iwishihadacat", "https://www.tiktok.com/foryou", "https://www.tiktok.com/"] {
+            XCTAssertFalse(ShareAttachmentPolicy.isArchivablePostURL(try XCTUnwrap(URL(string: raw))), raw)
+        }
+        let video = try XCTUnwrap(URL(string: "https://www.tiktok.com/@a/video/7166060211088756010"))
+        XCTAssertEqual(TikTokMediaService.postID(from: video), "7166060211088756010")
+        XCTAssertNil(TikTokMediaService.postID(from: try XCTUnwrap(URL(string: "https://www.tiktok.com/t/ZTykvrE6B/"))))
+    }
+
+    func testTikTokPageParsesVideoItem() throws {
+        let html = """
+        <html><body><script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">{"__DEFAULT_SCOPE__":{"webapp.video-detail":{"statusCode":0,"itemInfo":{"itemStruct":{"id":"7166060211088756010","desc":"#stitch with @friend ","createTime":"1668478422","author":{"uniqueId":"iwishihadacat","nickname":"7","avatarLarger":"https://cdn.example/avatar.jpeg"},"video":{"width":576,"height":1024,"playAddr":"https://v16-webapp-prime.us.tiktok.com/video/clean/?a=1","downloadAddr":"https://v16-webapp-prime.us.tiktok.com/video/wm/?a=1","originCover":"https://cdn.example/cover.jpeg","bitrateInfo":[{"PlayAddr":{"UrlList":["https://v16-webapp-prime.us.tiktok.com/video/clean/?a=1","https://v19-webapp-prime.us.tiktok.com/video/clean/?a=1"]}}]}}}}}}</script></body></html>
+        """
+        let sourceURL = try XCTUnwrap(URL(string: "https://www.tiktok.com/@iwishihadacat/video/7166060211088756010"))
+        let post = try XCTUnwrap(TikTokMediaService.parsePageHTML(html, sourceURL: sourceURL))
+        XCTAssertEqual(post.postID, "7166060211088756010")
+        XCTAssertEqual(post.handle, "iwishihadacat")
+        XCTAssertEqual(post.author, "7")
+        XCTAssertEqual(post.text, "#stitch with @friend")
+        XCTAssertEqual(post.postedAt, Date(timeIntervalSince1970: 1_668_478_422))
+        XCTAssertEqual(post.sourceURL, sourceURL)
+        XCTAssertEqual(post.media.map(\.kind), [.video])
+        XCTAssertEqual(post.media.first?.url.absoluteString, "https://v16-webapp-prime.us.tiktok.com/video/clean/?a=1")
+        XCTAssertEqual(post.media.first?.alternateURLs.map(\.absoluteString), [
+            "https://v19-webapp-prime.us.tiktok.com/video/clean/?a=1",
+            "https://v16-webapp-prime.us.tiktok.com/video/wm/?a=1"
+        ])
+        XCTAssertEqual(post.media.first?.width, 576)
+        XCTAssertEqual(post.socialPost.platform, "TikTok")
+        XCTAssertEqual(post.socialPost.authorProfileURL?.absoluteString, "https://www.tiktok.com/@iwishihadacat")
+    }
+
+    func testTikTokPageParsesOrderedSlideshow() throws {
+        let html = """
+        <script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">{"__DEFAULT_SCOPE__":{"webapp.video-detail":{"itemInfo":{"itemStruct":{"id":"7300000000000000000","desc":"trip","author":{"uniqueId":"someone","nickname":""},"imagePost":{"images":[{"imageURL":{"urlList":["https://cdn.example/1.jpeg","https://cdn2.example/1.jpeg"]},"imageWidth":1080,"imageHeight":1440},{"imageURL":{"urlList":["https://cdn.example/2.jpeg"]}}]},"video":{"playAddr":""}}}}}}</script>
+        """
+        let sourceURL = try XCTUnwrap(URL(string: "https://www.tiktok.com/@someone/video/7300000000000000000"))
+        let post = try XCTUnwrap(TikTokMediaService.parsePageHTML(html, sourceURL: sourceURL))
+        XCTAssertEqual(post.media.map(\.kind), [.photo, .photo])
+        XCTAssertEqual(post.media.map(\.url.absoluteString), ["https://cdn.example/1.jpeg", "https://cdn.example/2.jpeg"])
+        XCTAssertEqual(post.media.first?.alternateURLs.map(\.absoluteString), ["https://cdn2.example/1.jpeg"])
+        XCTAssertEqual(post.author, "someone")
+        XCTAssertEqual(post.sourceURL.absoluteString, "https://www.tiktok.com/@someone/photo/7300000000000000000")
+    }
+
+    func testTikTokFallbackParsesTikwmResponse() throws {
+        let json = """
+        {"code":0,"msg":"success","data":{"id":"7166060211088756010","title":"caption","cover":"https://cdn.example/c.jpeg","play":"https://cdn.example/play.mp4","hdplay":"/video/media/hdplay/7166060211088756010.mp4","wmplay":"https://cdn.example/wm.mp4","create_time":1668478422,"author":{"unique_id":"iwishihadacat","nickname":"7","avatar":"https://cdn.example/a.jpeg"}}}
+        """
+        let sourceURL = try XCTUnwrap(URL(string: "https://www.tiktok.com/t/ZTykvrE6B/"))
+        let post = try XCTUnwrap(TikTokMediaService.parseTikwmJSON(Data(json.utf8), sourceURL: sourceURL))
+        XCTAssertEqual(post.media.first?.url.absoluteString, "https://cdn.example/play.mp4")
+        XCTAssertEqual(post.media.first?.alternateURLs.map(\.absoluteString), [
+            "https://www.tikwm.com/video/media/hdplay/7166060211088756010.mp4",
+            "https://cdn.example/wm.mp4"
+        ])
+        XCTAssertEqual(post.sourceURL.absoluteString, "https://www.tiktok.com/@iwishihadacat/video/7166060211088756010")
+        XCTAssertNil(TikTokMediaService.parseTikwmJSON(Data(#"{"code":-1,"msg":"Url parsing is failed!"}"#.utf8), sourceURL: sourceURL))
+    }
+
     func testThreadsMediaParsesEmbeddedPost() throws {
         let html = """
         <html><head><title>Post</title>
@@ -154,6 +227,388 @@ final class SocialPostArchiveTests: XCTestCase {
             "https://cdninstagram.example/photo.jpg",
             "https://cdninstagram.example/clip.mp4"
         ])
+    }
+
+    func testInstagramLinkClassifierCoversEveryShareSurface() throws {
+        func kind(_ raw: String) -> InstagramLinkKind {
+            InstagramMediaService.link(from: URL(string: raw)!).kind
+        }
+
+        XCTAssertEqual(kind("https://www.instagram.com/p/Carousel123/?igsh=test"), .post(shortcode: "Carousel123"))
+        XCTAssertEqual(kind("https://www.instagram.com/reel/DcHgDGvsBB9/"), .post(shortcode: "DcHgDGvsBB9"))
+        XCTAssertEqual(kind("https://www.instagram.com/reels/DcHgDGvsBB9/"), .post(shortcode: "DcHgDGvsBB9"))
+        XCTAssertEqual(kind("https://www.instagram.com/tv/Abc123/"), .post(shortcode: "Abc123"))
+        XCTAssertEqual(kind("https://www.instagram.com/share/reel/BAiXMQnHdg/"), .shareToken("BAiXMQnHdg"))
+        XCTAssertEqual(
+            kind("https://www.instagram.com/stories/ll0som_samoyed/3183740529338670063/?igsh=x"),
+            .story(username: "ll0som_samoyed", mediaID: "3183740529338670063")
+        )
+        XCTAssertEqual(
+            kind("https://www.instagram.com/stories/highlights/17980925219387285/"),
+            .highlight(reelID: "highlight:17980925219387285")
+        )
+        XCTAssertEqual(
+            kind("https://www.instagram.com/s/aGlnaGxpZ2h0OjE3OTgwOTI1MjE5Mzg3Mjg1"),
+            .highlight(reelID: "highlight:17980925219387285")
+        )
+        XCTAssertEqual(
+            kind("https://www.instagram.com/s/c3Rvcnk6NTk0NjQwNTk0MjozMTgzNzQwNTI5MzM4NjcwMDYz"),
+            .story(username: "5946405942", mediaID: "3183740529338670063")
+        )
+        XCTAssertEqual(kind("https://www.instagram.com/adamfuhrer/"), .profile(username: "adamfuhrer"))
+        XCTAssertEqual(kind("https://www.instagram.com/reels/audio/1794567890/"), .unsupported)
+        XCTAssertEqual(kind("https://www.instagram.com/explore/tags/samoyed/"), .unsupported)
+        XCTAssertEqual(kind("https://www.instagram.com/stories/ll0som_samoyed/"), .unsupported)
+
+        // Tracking parameters never change which post is addressed.
+        let tracked = InstagramMediaService.canonicalRequestURL(
+            try XCTUnwrap(URL(string: "https://www.instagram.com/p/Carousel123/?igsh=test&img_index=2"))
+        )
+        XCTAssertEqual(tracked.absoluteString, "https://www.instagram.com/p/Carousel123/")
+        let sharedStory = InstagramMediaService.canonicalRequestURL(
+            try XCTUnwrap(URL(string: "https://www.instagram.com/s/aGlnaGxpZ2h0OjE3OTA0Nzc0MTA4MTkyOTc4?story_media_id=3670243527834196827&stkn=tracking"))
+        )
+        XCTAssertEqual(
+            sharedStory.absoluteString,
+            "https://www.instagram.com/s/aGlnaGxpZ2h0OjE3OTA0Nzc0MTA4MTkyOTc4?story_media_id=3670243527834196827"
+        )
+        XCTAssertFalse(ShareAttachmentPolicy.isArchivablePostURL(
+            try XCTUnwrap(URL(string: "https://www.instagram.com/reels/audio/1794567890/"))
+        ))
+    }
+
+    func testInstagramMediaIdentityConversionRoundTrips() throws {
+        // Shortcodes are base64url encodings of the numeric media id, which is
+        // what lets a story PK resolve through the post queries.
+        XCTAssertEqual(InstagramMediaService.shortcode(fromMediaID: "3965278947812315261"), "DcHgDGvsBB9")
+        XCTAssertEqual(InstagramMediaService.shortcode(fromMediaID: "3183740529338670063"), "Cwu6ySsPtvv")
+        XCTAssertEqual(InstagramMediaService.shortcode(fromMediaID: "3512825792088534654"), "DDAEHI3RG5-")
+        XCTAssertNil(InstagramMediaService.shortcode(fromMediaID: "not-a-number"))
+
+        let storyURL = try XCTUnwrap(URL(string: "https://www.instagram.com/stories/ll0som_samoyed/3183740529338670063/"))
+        XCTAssertEqual(InstagramMediaService.queryMediaID(from: storyURL), "3183740529338670063")
+        XCTAssertEqual(InstagramMediaService.postIdentifier(from: storyURL), "3183740529338670063")
+        XCTAssertNil(InstagramMediaService.storyMediaID(from: try XCTUnwrap(
+            URL(string: "https://www.instagram.com/stories/highlights/17980925219387285/")
+        )))
+
+        let postURL = try XCTUnwrap(URL(string: "https://www.instagram.com/reel/DcHgDGvsBB9/?igsh=test"))
+        XCTAssertEqual(InstagramMediaService.queryMediaID(from: postURL), "3965278947812315261")
+    }
+
+    func testInstagramStoryResponseParsesGatedStoryMedia() throws {
+        let json = #"""
+        {
+          "data": {
+            "xig_polaris_media": {
+              "__typename": "XIGPolarisImageMedia",
+              "pk": "3183740529338670063",
+              "code": "Cwu6ySsPtvv",
+              "gating_ruling": null,
+              "if_not_gated_logged_out": {
+                "__typename": "XIGPolarisImageMedia",
+                "media_type": 1,
+                "taken_at": 1693751466,
+                "original_width": 1080,
+                "original_height": 1920,
+                "user": {"username": "ll0som_samoyed", "profile_pic_url": "https://cdninstagram.example/avatar.jpg"},
+                "image_versions2": {"candidates": [
+                  {"url": "https://scontent.example/photo-1080.jpg", "width": 1080, "height": 1920},
+                  {"url": "https://scontent.example/photo-640.jpg", "width": 640, "height": 1136}
+                ]}
+              }
+            }
+          }
+        }
+        """#
+        let sourceURL = try XCTUnwrap(URL(string: "https://www.instagram.com/stories/ll0som_samoyed/3183740529338670063/"))
+
+        let post = try XCTUnwrap(InstagramMediaService.parseGraphQLResponse(Data(json.utf8), sourceURL: sourceURL))
+
+        XCTAssertEqual(post.postID, "3183740529338670063")
+        XCTAssertEqual(post.author, "ll0som_samoyed")
+        XCTAssertEqual(post.postedAt, Date(timeIntervalSince1970: 1_693_751_466))
+        XCTAssertEqual(post.media.map(\.kind), [.photo])
+        XCTAssertEqual(post.media.first?.url.absoluteString, "https://scontent.example/photo-1080.jpg")
+        XCTAssertEqual(post.media.first?.alternateURLs.map(\.absoluteString), ["https://scontent.example/photo-640.jpg"])
+        XCTAssertTrue(post.isComplete)
+    }
+
+    func testInstagramGatedResponseFindsNestedMedia() throws {
+        let json = #"""
+        {
+          "data": {
+            "xig_polaris_media": {
+              "__typename": "XIGPolarisAgeRestrictedMedia",
+              "pk": "3965278947812315261",
+              "code": "DcHgDGvsBB9",
+              "gating_ruling": "AGE_RESTRICTED",
+              "media": {
+                "media_type": 2,
+                "taken_at": 1785754304,
+                "user": {"username": "roommaker"},
+                "caption": {"text": "Age restricted reel"},
+                "image_versions2": {"candidates": [{"url": "https://cdninstagram.example/poster.jpg", "width": 720, "height": 1280}]},
+                "video_versions": [{"url": "https://cdninstagram.example/reel.mp4", "width": 720, "height": 1280}]
+              }
+            }
+          }
+        }
+        """#
+        let sourceURL = try XCTUnwrap(URL(string: "https://www.instagram.com/reel/DcHgDGvsBB9/"))
+
+        let post = try XCTUnwrap(InstagramMediaService.parseGraphQLResponse(Data(json.utf8), sourceURL: sourceURL))
+
+        XCTAssertEqual(post.author, "roommaker")
+        XCTAssertEqual(post.caption, "Age restricted reel")
+        XCTAssertEqual(post.media.map(\.kind), [.video])
+        XCTAssertEqual(post.media.first?.url.absoluteString, "https://cdninstagram.example/reel.mp4")
+        XCTAssertEqual(post.media.first?.thumbnailURL?.absoluteString, "https://cdninstagram.example/poster.jpg")
+    }
+
+    func testInstagramCarouselSlideCountMismatchMarksPartialResult() throws {
+        func payload(childCount: Int, advertised: Int) -> Data {
+            let children = (0..<childCount).map { index in
+                #"{"media_type": 1, "image_versions2": {"candidates": [{"url": "https://cdninstagram.example/slide\#(index).jpg", "width": 1080, "height": 1350}]}}"#
+            }.joined(separator: ",")
+            let json = #"""
+            {"data": {"xdt_api__v1__media__shortcode__web_info": {"items": [{
+              "code": "DDAEHI3RG5-",
+              "pk": "3512825792088534654",
+              "media_type": 8,
+              "carousel_media_count": \#(advertised),
+              "user": {"username": "roommaker"},
+              "caption": {"text": "eight slides"},
+              "carousel_media": [\#(children)]
+            }]}}}
+            """#
+            return Data(json.utf8)
+        }
+        let sourceURL = try XCTUnwrap(URL(string: "https://www.instagram.com/p/DDAEHI3RG5-/"))
+
+        let truncated = try XCTUnwrap(InstagramMediaService.parsePolarisPostResponse(payload(childCount: 2, advertised: 8), sourceURL: sourceURL))
+        XCTAssertEqual(truncated.media.count, 2)
+        XCTAssertFalse(truncated.isComplete)
+        XCTAssertTrue(truncated.hasImages)
+
+        let whole = try XCTUnwrap(InstagramMediaService.parsePolarisPostResponse(payload(childCount: 2, advertised: 2), sourceURL: sourceURL))
+        XCTAssertEqual(whole.media.count, 2)
+        XCTAssertTrue(whole.isComplete)
+    }
+
+    func testInstagramReelsMediaResolvesLegacyArrayShapeAndHighlightCover() throws {
+        let json = #"""
+        {
+          "status": "ok",
+          "reels_media": [
+            {
+              "id": "highlight:17980925219387285",
+              "title": "Trip",
+              "latest_reel_media": 1695654241,
+              "cover_media": {"cropped_image_version": {"url": "https://cdninstagram.example/cover.jpg", "width": 640, "height": 640}},
+              "user": {"username": "ll0som_samoyed"},
+              "items": [
+                {"media_type": 2, "pk": "3185221453909665758", "video_versions": [
+                  {"url": "https://cdninstagram.example/clip-1080.mp4", "width": 1080, "height": 1920},
+                  {"url": "https://cdninstagram.example/clip-720.mp4", "width": 720, "height": 1280}
+                ]},
+                {"media_type": 1, "pk": "3183740529338670063", "image_versions2": {"candidates": [
+                  {"url": "https://cdninstagram.example/photo.jpg", "width": 1080, "height": 1920}
+                ]}}
+              ]
+            }
+          ]
+        }
+        """#
+        let sourceURL = try XCTUnwrap(URL(string: "https://www.instagram.com/stories/highlights/17980925219387285/"))
+
+        let highlight = try XCTUnwrap(InstagramMediaService.parseReelsMediaResponse(
+            Data(json.utf8),
+            reelID: "highlight:17980925219387285",
+            sourceURL: sourceURL
+        ))
+        XCTAssertEqual(highlight.postID, "17980925219387285")
+        XCTAssertEqual(highlight.author, "ll0som_samoyed")
+        XCTAssertEqual(highlight.media.map(\.kind), [.video, .photo])
+        // A withheld poster falls back to the highlight's own cover art.
+        XCTAssertEqual(highlight.media.first?.thumbnailURL?.absoluteString, "https://cdninstagram.example/cover.jpg")
+        XCTAssertEqual(highlight.media.first?.alternateURLs.map(\.absoluteString), ["https://cdninstagram.example/clip-720.mp4"])
+        XCTAssertTrue(highlight.isComplete)
+
+        // A story link names one media inside the reel, not the whole set.
+        let single = try XCTUnwrap(InstagramMediaService.parseReelsMediaResponse(
+            Data(json.utf8),
+            reelID: "highlight:17980925219387285",
+            matchID: "3183740529338670063",
+            sourceURL: sourceURL
+        ))
+        XCTAssertEqual(single.postID, "3183740529338670063")
+        XCTAssertEqual(single.media.map(\.kind), [.photo])
+        XCTAssertEqual(single.media.first?.url.absoluteString, "https://cdninstagram.example/photo.jpg")
+
+        // A story expires before the highlight that holds it does, so a share
+        // link can name an id the reel no longer carries; that falls back to
+        // the highlight instead of failing the whole retry.
+        let missingStory = try XCTUnwrap(InstagramMediaService.parseReelsMediaResponse(
+            Data(json.utf8),
+            reelID: "highlight:17980925219387285",
+            matchID: "999",
+            sourceURL: sourceURL
+        ))
+        XCTAssertEqual(missingStory.media.count, 2)
+        XCTAssertTrue(missingStory.caption.contains("no longer in this highlight"))
+
+        // A plain story link has no highlight to fall back on and still fails.
+        XCTAssertNil(InstagramMediaService.parseReelsMediaResponse(
+            Data(json.utf8),
+            reelID: "user:5946405942",
+            matchID: "999",
+            sourceURL: try XCTUnwrap(URL(string: "https://www.instagram.com/stories/ll0som_samoyed/3183740529338670063/"))
+        ))
+    }
+
+    func testInstagramHighlightShareCarriesTheSharedStoryID() throws {
+        // The share sheet points at the highlight and names the story it opened.
+        let storyShare = try XCTUnwrap(URL(string:
+            "https://www.instagram.com/s/aGlnaGxpZ2h0OjE3OTA0Nzc0MTA4MTkyOTc4?story_media_id=3670243527834196827&stkn=Ym91MGhidWk0MTFy"
+        ))
+        let link = InstagramMediaService.link(from: storyShare)
+        XCTAssertEqual(link.kind, .highlight(reelID: "highlight:17904774108192978"))
+        XCTAssertEqual(link.storyMediaID, "3670243527834196827")
+
+        let highlightShare = try XCTUnwrap(URL(string:
+            "https://www.instagram.com/s/aGlnaGxpZ2h0OjE3OTA0Nzc0MTA4MTkyOTc4?stkn=Ym91MGhidWk0MTFy"
+        ))
+        XCTAssertEqual(InstagramMediaService.link(from: highlightShare).kind, .highlight(reelID: "highlight:17904774108192978"))
+        XCTAssertNil(InstagramMediaService.link(from: highlightShare).storyMediaID)
+
+        let storyPage = try XCTUnwrap(URL(string:
+            "https://www.instagram.com/stories/highlights/17904774108192978/?story_media_id=3670243527834196827"
+        ))
+        XCTAssertEqual(InstagramMediaService.link(from: storyPage).storyMediaID, "3670243527834196827")
+    }
+
+    func testInstagramHighlightReelKeepsNewestStoriesWithinBudget() throws {
+        let items = (0..<30).map { index in
+            #"{"media_type": 1, "pk": "\#(3183740529338670063 + index)", "image_versions2": {"candidates": [{"url": "https://cdninstagram.example/story-\#(index).jpg", "width": 1080, "height": 1920}]}}"#
+        }.joined(separator: ",")
+        let json = #"""
+        {
+          "status": "ok",
+          "reels": {
+            "highlight:17904774108192978": {
+              "id": "highlight:17904774108192978",
+              "title": "Ethel",
+              "reel_type": "highlight_reel",
+              "user": {"username": "slspropertiesinc"},
+              "items": [\#(items)]
+            }
+          }
+        }
+        """#
+        let sourceURL = try XCTUnwrap(URL(string:
+            "https://www.instagram.com/s/aGlnaGxpZ2h0OjE3OTA0Nzc0MTA4MTkyOTc4?stkn=Ym91MGhidWk0MTFy"
+        ))
+
+        let highlight = try XCTUnwrap(InstagramMediaService.parseReelsMediaResponse(Data(json.utf8), sourceURL: sourceURL))
+        let budget = InstagramMediaService.highlightArchiveBudget
+        XCTAssertEqual(highlight.media.count, budget)
+        // Reels arrive oldest first, so the tail — the newest stories — is kept.
+        XCTAssertEqual(highlight.media.last?.url.absoluteString, "https://cdninstagram.example/story-29.jpg")
+        XCTAssertEqual(highlight.media.first?.url.absoluteString, "https://cdninstagram.example/story-\(30 - budget).jpg")
+        XCTAssertTrue(highlight.caption.contains("Ethel"))
+        XCTAssertTrue(highlight.caption.contains("newest \(budget) of 30 stories"))
+    }
+
+    func testInstagramSharedStoryResolvesToOneStoryInsideTheHighlight() throws {
+        let items = (0..<30).map { index in
+            #"{"media_type": 1, "pk": "\#(3183740529338670063 + index)", "image_versions2": {"candidates": [{"url": "https://cdninstagram.example/story-\#(index).jpg", "width": 1080, "height": 1920}]}}"#
+        }.joined(separator: ",")
+        let json = #"""
+        {
+          "status": "ok",
+          "reels": {
+            "highlight:17904774108192978": {
+              "id": "highlight:17904774108192978",
+              "title": "Ethel",
+              "user": {"username": "slspropertiesinc"},
+              "items": [\#(items)]
+            }
+          }
+        }
+        """#
+        let sourceURL = try XCTUnwrap(URL(string:
+            "https://www.instagram.com/s/aGlnaGxpZ2h0OjE3OTA0Nzc0MTA4MTkyOTc4?story_media_id=3183740529338670063&stkn=Ym91MGhidWk0MTFy"
+        ))
+        let sharedStoryID = try XCTUnwrap(InstagramMediaService.link(from: sourceURL).storyMediaID)
+
+        let story = try XCTUnwrap(InstagramMediaService.parseReelsMediaResponse(
+            Data(json.utf8),
+            reelID: "highlight:17904774108192978",
+            matchID: sharedStoryID,
+            sourceURL: sourceURL
+        ))
+
+        XCTAssertEqual(story.postID, sharedStoryID)
+        XCTAssertEqual(story.media.count, 1)
+        XCTAssertEqual(story.media.first?.url.absoluteString, "https://cdninstagram.example/story-0.jpg")
+        XCTAssertEqual(story.caption, "Ethel")
+        XCTAssertEqual(story.author, "slspropertiesinc")
+    }
+
+    func testInstagramUnavailabilityReasonsNameTheRealBlocker() throws {
+        // Instagram answers oEmbed for posts its media routes refuse to serve,
+        // and the payload names the reason.
+        let geoblocked = Data(#"""
+        {"message":"geoblock_required","gating_type":"unappealable","title":"This content isn't available to everyone"}
+        """#.utf8)
+        XCTAssertEqual(
+            InstagramMediaService.unavailabilityReason(fromOEmbed: geoblocked, statusCode: 400),
+            "is restricting this post by region or age, so it can’t be downloaded while logged out."
+        )
+
+        let deleted = Data(#"{"message":"No Media Match"}"#.utf8)
+        XCTAssertEqual(
+            InstagramMediaService.unavailabilityReason(fromOEmbed: deleted, statusCode: 404),
+            "no longer has this post; it was deleted or made private."
+        )
+
+        let throttled = Data(#"{"message":"Please wait a few minutes before you try again."}"#.utf8)
+        XCTAssertEqual(
+            InstagramMediaService.unavailabilityReason(fromOEmbed: throttled, statusCode: 429),
+            "is rate limiting Context right now. Try again in a few minutes."
+        )
+
+        // A healthy oEmbed answer with no downloadable media is the logged-out
+        // wall, not a deleted post.
+        let previewOnly = Data(#"{"version":"1.0","title":"proximity spheres","thumbnail_url":"https://scontent.cdninstagram.com/poster.jpg"}"#.utf8)
+        let reason = try XCTUnwrap(InstagramMediaService.unavailabilityReason(fromOEmbed: previewOnly, statusCode: 200))
+        XCTAssertTrue(reason.contains("stopped publishing"))
+
+        // Anything unclassified keeps the original wording.
+        XCTAssertNil(InstagramMediaService.unavailabilityReason(
+            fromOEmbed: Data(#"{"message":"something new"}"#.utf8),
+            statusCode: 500
+        ))
+    }
+
+    func testInstagramUnavailableAndLoginWallPagesAreRejected() throws {
+        let loginWall = #"""
+        <html><head><title>Login • Instagram</title>
+        <meta property="og:image" content="https://scontent.cdninstagram.com/v/t51/logo.jpg">
+        </head><body>Log in to Instagram</body></html>
+        """#
+        XCTAssertNil(InstagramMediaService.parseHTML(
+            loginWall,
+            sourceURL: try XCTUnwrap(URL(string: "https://www.instagram.com/stories/expireduser/123456789/"))
+        ))
+        XCTAssertTrue(InstagramMediaService.isUnavailablePage(loginWall))
+
+        let removed = "<html><body><h2>Sorry, this page isn't available.</h2></body></html>"
+        XCTAssertNil(InstagramMediaService.parseHTML(
+            removed,
+            sourceURL: try XCTUnwrap(URL(string: "https://www.instagram.com/p/Deleted123/"))
+        ))
     }
 
     func testSharePolicyFindsRedditURLInsideShareSheetText() throws {
@@ -637,6 +1092,102 @@ final class SocialPostArchiveTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: extracted), videoData)
     }
 
+    @MainActor
+    func testDuplicateRetryLeavesRunningArchiveOperationUntouched() async throws {
+        let sourceURL = try XCTUnwrap(URL(string: "https://x.com/example/status/1234567890"))
+        let fixture = try makeRetryFixture(sourceURL: sourceURL)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+
+        await VaultNetworkFetchGate.shared.acquire(for: sourceURL)
+        var holdsFetchGate = true
+        defer {
+            if holdsFetchGate {
+                Task { await VaultNetworkFetchGate.shared.release(for: sourceURL) }
+            }
+        }
+        let firstRetry = Task {
+            await fixture.model.retrySocialPostArchive(fixture.entry)
+        }
+        defer { firstRetry.cancel() }
+
+        let runningOperationID: UUID
+        for _ in 0..<100 where fixture.model.entryTransferState.operations.isEmpty {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        runningOperationID = try XCTUnwrap(fixture.model.entryTransferState.operations.first?.id)
+        XCTAssertEqual(fixture.model.entryTransferState.operations.count, 1)
+        XCTAssertEqual(fixture.model.entryTransferState.activeOperationCount, 1)
+
+        let duplicateRetry = Task {
+            await fixture.model.retrySocialPostArchive(fixture.entry)
+        }
+        await duplicateRetry.value
+
+        XCTAssertEqual(fixture.model.entryTransferState.operations.map(\.id), [runningOperationID])
+        XCTAssertEqual(fixture.model.entryTransferState.activeOperationCount, 1)
+
+        firstRetry.cancel()
+        holdsFetchGate = false
+        await VaultNetworkFetchGate.shared.release(for: sourceURL)
+        await firstRetry.value
+
+        XCTAssertEqual(fixture.model.entryTransferState.operations.map(\.id), [runningOperationID])
+        XCTAssertEqual(fixture.model.entryTransferState.operations.count, 1)
+        XCTAssertFalse(fixture.model.entryTransferState.operations.first?.isActive ?? true)
+        XCTAssertTrue(fixture.model.entryTransferState.operations.first?.isError ?? false)
+    }
+
+    @MainActor
+    func testRetryLockIsReleasedAfterInvalidSourceFailure() async throws {
+        let sourceURL = try XCTUnwrap(URL(string: "https://example.com/not-a-social-post"))
+        let fixture = try makeRetryFixture(sourceURL: sourceURL)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+
+        await fixture.model.retrySocialPostArchive(fixture.entry)
+        await fixture.model.retrySocialPostArchive(fixture.entry)
+
+        XCTAssertEqual(fixture.model.entryTransferState.operations.count, 2)
+        XCTAssertEqual(
+            fixture.model.entryTransferState.operations.filter(\.isError).count,
+            2
+        )
+    }
+
+    @MainActor
+    func testRetryReturnsItsOwnUnsupportedSourceFailureWithoutNetwork() async throws {
+        let sourceURL = try XCTUnwrap(URL(string: "https://example.com/not-a-social-post"))
+        let fixture = try makeRetryFixture(sourceURL: sourceURL)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+
+        let outcome = await fixture.model.retrySocialPostArchiveReportingOutcome(fixture.entry)
+
+        XCTAssertEqual(outcome, .failed("This item doesn’t point at a post Context can archive."))
+        XCTAssertEqual(fixture.model.entryTransferState.operations.count, 1)
+        XCTAssertTrue(fixture.model.entryTransferState.operations[0].isError)
+    }
+
+    @MainActor
+    private func makeRetryFixture(sourceURL: URL) throws -> (root: URL, model: VaultViewModel, entry: VaultEntry) {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SocialPostArchiveRetryTests", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        var manifest = try VaultStore.createVault(in: root, passphrase: "123456")
+        let key = try VaultStore.unlockVault(in: root, passphrase: "123456").1
+        manifest = try VaultStore.importPayloads([
+            ImportPayload(
+                data: Data(sourceURL.absoluteString.utf8),
+                originalName: sourceURL.host ?? sourceURL.absoluteString,
+                contentType: .url,
+                kind: .link,
+                sourceURL: sourceURL.absoluteString
+            )
+        ], folderURL: root, key: key, currentManifest: manifest)
+        let entry = try XCTUnwrap(manifest.entries.first)
+        let model = VaultViewModel(testFolderURL: root, key: key, manifest: manifest)
+        return (root, model, entry)
+    }
+
     func testContextPostArchiveRoundTripsTextAuthorAndEveryMediaFile() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("SocialPostArchiveTests", isDirectory: true)
@@ -905,9 +1456,15 @@ final class SocialPostArchiveTests: XCTestCase {
             post.media.first?.url.absoluteString,
             "https://scontent-lga3-2.cdninstagram.com/v/t51.82787-15/778852690_poster.jpg"
         )
+        // A poster is enough for an initial import, which keeps the entry
+        // viewable when Instagram withholds the video.
         XCTAssertTrue(InstagramMediaService.satisfiesMediaRequirement(post, for: sourceURL))
+        // Retry Archive asks for video explicitly and must refuse the still.
         XCTAssertFalse(InstagramMediaService.satisfiesMediaRequirement(post, for: sourceURL, requiresVideo: true))
         XCTAssertTrue(InstagramMediaService.isVideoPostURL(sourceURL))
+        let sharedReel = try XCTUnwrap(URL(string: "https://www.instagram.com/share/reel/BAiXMQnHdg/"))
+        XCTAssertTrue(InstagramMediaService.isVideoPostURL(sharedReel))
+        XCTAssertFalse(InstagramMediaService.satisfiesMediaRequirement(post, for: sharedReel, requiresVideo: true))
         XCTAssertFalse(post.caption.localizedCaseInsensitiveContains("instagram"))
         XCTAssertTrue(post.caption.contains("proximity spheres"))
     }
@@ -1027,6 +1584,92 @@ final class SocialPostArchiveTests: XCTestCase {
         XCTAssertEqual(post.postedAt, ISO8601DateFormatter().date(from: "2026-08-11T16:00:00Z"))
     }
 
+    func testTumblrExtractsOnlyRequestedStructuredPostMedia() throws {
+        let html = #"""
+        <html><body>
+        <img src="https://64.media.tumblr.com/sidebar.jpg">
+        <script type="application/json">{"posts":[
+          {"id":"111111","content":[{"type":"image","media":[{"url":"https://64.media.tumblr.com/other.jpg","width":1000}]}]},
+          {"id":"987654321","content":[
+            {"type":"image","media":[{"url":"https://64.media.tumblr.com/small.jpg","width":100},{"url":"https://64.media.tumblr.com/full.jpg","width":1600}]},
+            {"type":"video","url":"https://va.media.tumblr.com/movie.mp4","poster":[{"url":"https://64.media.tumblr.com/poster.jpg"}]},
+            {"type":"image","media":[{"url":"https://64.media.tumblr.com/second.jpg","width":800}]}
+          ]}
+        ]}</script>
+        <article><img src="https://64.media.tumblr.com/recommendation.jpg"></article>
+        </body></html>
+        """#
+        let url = try XCTUnwrap(URL(string: "https://www.tumblr.com/blog/987654321/title"))
+        let post = try XCTUnwrap(TumblrMediaService.parseHTML(html, fallbackURL: url))
+        XCTAssertEqual(post.media.map(\.url.absoluteString), [
+            "https://64.media.tumblr.com/full.jpg", "https://va.media.tumblr.com/movie.mp4", "https://64.media.tumblr.com/second.jpg"
+        ])
+    }
+
+    @MainActor
+    func testTumblrGalleryPaginationUsesTimestampNotOffset() {
+        let items = TumblrAPIConnection.galleryQueryItems(clientID: "test", before: 1_609_459_200)
+        XCTAssertEqual(items.first(where: { $0.name == "before" })?.value, "1609459200")
+        XCTAssertNil(items.first(where: { $0.name == "offset" }))
+        XCTAssertEqual(items.first(where: { $0.name == "reblog_info" })?.value, "true")
+    }
+
+    func testTumblrGalleryKeepsOriginalAttributionAndReblogText() throws {
+        let data = Data(#"""
+        {"response":{"posts":[{"id_string":"123456","blog_name":"collector","timestamp":1000,"note_count":42,"tags":["art"],"trail":[{"blog":{"name":"artist"},"post":{"id":"111111"},"content":[{"type":"text","text":"Original caption"},{"type":"image","media":[{"url":"https://64.media.tumblr.com/art.jpg","width":1000}]}]}],"content":[{"type":"text","text":"Reblog comment"}]},{"id_string":"222222","blog_name":"collector","trail":[],"content":[{"type":"image","media":[{"url":"https://64.media.tumblr.com/own.jpg","width":1000}]}]}]}}
+        """#.utf8)
+        let posts = try XCTUnwrap(TumblrMediaService.parseGalleryPage(data, blog: "collector")).posts
+        XCTAssertEqual(posts.count, 2)
+        XCTAssertEqual(posts[0].originalAuthor, "artist")
+        XCTAssertEqual(posts[0].originalPostURL?.absoluteString, "https://www.tumblr.com/artist/111111")
+        XCTAssertEqual(posts[0].sections.map(\.text), ["Original caption", "Reblog comment"])
+        XCTAssertEqual(posts[0].sections.map(\.author), ["artist", "collector"])
+        XCTAssertEqual(posts[0].isReblog, true)
+        XCTAssertEqual(posts[1].isReblog, false)
+        XCTAssertEqual(posts[0].tags, ["art"])
+        XCTAssertEqual(posts[0].noteCount, 42)
+    }
+
+    func testTumblrGalleryPageCountsTextPostsAndPreservesMediaOrder() throws {
+        let data = Data(#"""
+        {"response":{"posts":[{"id_string":"100001","timestamp":1000,"content":[{"type":"text","text":"Caption"},{"type":"image","media":[{"url":"https://64.media.tumblr.com/small.jpg","width":100},{"url":"https://64.media.tumblr.com/full.jpg","width":1200}]},{"type":"video","url":"https://va.media.tumblr.com/clip.mp4"}]},{"id_string":"100002","content":[{"type":"text","text":"No media"}]}]}}
+        """#.utf8)
+        let page = try XCTUnwrap(TumblrMediaService.parseGalleryPage(data, blog: "photoblog"))
+        XCTAssertEqual(page.count, 2)
+        XCTAssertEqual(page.posts.count, 1)
+        XCTAssertEqual(page.posts[0].media.map(\.url.absoluteString), ["https://64.media.tumblr.com/full.jpg", "https://va.media.tumblr.com/clip.mp4"])
+        XCTAssertEqual(page.posts[0].sections.first?.text, "Caption")
+        XCTAssertEqual(page.posts[0].postedAt, Date(timeIntervalSince1970: 1000))
+    }
+
+    func testTumblrAPIResponseSelectsRequestedPost() throws {
+        let data = Data(#"""
+        {"response":{"posts":[{"id_string":"123456","content":[{"type":"image","media":[{"url":"https://64.media.tumblr.com/other.jpg","width":1000}]}]},{"id_string":"987654321","blog_name":"photoblog","content":[{"type":"text","text":"A caption"},{"type":"image","media":[{"url":"https://64.media.tumblr.com/small.jpg","width":100},{"url":"https://64.media.tumblr.com/full.jpg","width":1200}]}]}]}}
+        """#.utf8)
+        let url = try XCTUnwrap(URL(string: "https://www.tumblr.com/photoblog/987654321/title"))
+        let post = try XCTUnwrap(TumblrMediaService.parseAPIResponse(data, sourceURL: url))
+        XCTAssertEqual(post.author, "photoblog")
+        XCTAssertEqual(post.sections.first?.text, "A caption")
+        XCTAssertEqual(post.imageURLs.map(\.absoluteString), ["https://64.media.tumblr.com/full.jpg"])
+        XCTAssertEqual(TumblrMediaService.apiPostAddress(url)?.blog, "photoblog")
+        let viewURL = try XCTUnwrap(URL(string: "https://www.tumblr.com/blog/view/photoblog/987654321"))
+        XCTAssertEqual(TumblrMediaService.apiPostAddress(viewURL)?.blog, "photoblog")
+    }
+
+    func testTumblrScopesHTMLToTargetArticleAndUsesLargestSrcset() throws {
+        let html = #"""
+        <img src="https://64.media.tumblr.com/avatar.jpg">
+        <article data-post-id="123456"><img src="https://64.media.tumblr.com/other.jpg"></article>
+        <article data-post-id="987654321">
+        <video src="https://va.media.tumblr.com/movie.mp4"></video>
+        <img src="https://64.media.tumblr.com/thumb.jpg" srcset="https://64.media.tumblr.com/small.jpg 100w, https://64.media.tumblr.com/full.jpg 1200w">
+        </article>
+        """#
+        let url = try XCTUnwrap(URL(string: "https://blog.tumblr.com/post/987654321/title"))
+        let post = try XCTUnwrap(TumblrMediaService.parseHTML(html, fallbackURL: url))
+        XCTAssertEqual(post.media.map(\.url.absoluteString), ["https://va.media.tumblr.com/movie.mp4", "https://64.media.tumblr.com/full.jpg"])
+    }
+
     func testRedditJSONParserPreservesAuthorTextAndGalleryOrder() throws {
         let json = #"""
         [
@@ -1101,6 +1744,94 @@ final class SocialPostArchiveTests: XCTestCase {
             "https://preview.redd.it/second.jpg?width=640&s=c"
         ])
         XCTAssertNotNil(post.postedAt)
+    }
+
+    func testRedditEmbedParserCapturesLinkedRedgifsAndFullVideoPlaylist() throws {
+        let html = #"""
+        <div id="t3_1wsq3n7-embed-wrapper">
+          <faceplate-tracker data="{&quot;post&quot;:{&quot;id&quot;:&quot;t3_1wsq3n7&quot;,&quot;url&quot;:&quot;https://www.redgifs.com/watch/hardwellgroomedaustraliankestrel&quot;,&quot;nsfw&quot;:true}}"></faceplate-tracker>
+          <h1>Clip</h1>
+          <shreddit-player src="https://v.redd.it/24yyp0zjnbsh1/HLSPlaylist.m3u8?f=hd%2ChlsSpecOrder&amp;v=1" class="block" poster="https://external-preview.redd.it/poster.jpeg?width=640&amp;s=x" preview="https://v.redd.it/24yyp0zjnbsh1/CMAF_96.mp4"></shreddit-player>
+        </div>
+        """#
+        let url = try XCTUnwrap(URL(string: "https://www.reddit.com/r/test/comments/1wsq3n7/clip/"))
+        let post = try XCTUnwrap(RedditMediaService.parseEmbedHTML(html, fallbackURL: url))
+
+        XCTAssertEqual(post.linkedURL?.absoluteString, "https://www.redgifs.com/watch/hardwellgroomedaustraliankestrel")
+        XCTAssertEqual(post.hlsPlaylistURL?.host, "v.redd.it")
+        XCTAssertEqual(post.media.first?.thumbnailURL?.absoluteString, "https://external-preview.redd.it/poster.jpeg?width=640&s=x")
+
+        let playlist = """
+        #EXTM3U
+        #EXT-X-STREAM-INF:BANDWIDTH=1886117,RESOLUTION=1280x720,FRAME-RATE=30
+        CMAF_720.m3u8
+        #EXT-X-STREAM-INF:BANDWIDTH=3886117,RESOLUTION=1920x1080,FRAME-RATE=30
+        CMAF_1080.m3u8
+        #EXT-X-STREAM-INF:BANDWIDTH=149556,RESOLUTION=391x220,FRAME-RATE=30
+        CMAF_220.m3u8
+        """
+        let best = try XCTUnwrap(RedditMediaService.bestHLSVariant(in: playlist))
+        XCTAssertEqual(best.name, "CMAF_1080")
+        XCTAssertEqual(best.height, 1080)
+    }
+
+    func testRedditEmbedParserSavesOriginalGIFInsteadOfMP4Rendition() throws {
+        let html = #"""
+        <div id="canonical-url-updater" value="https://www.reddit.com/r/gifs/comments/1wf5r60/happiness_can_be_bought/"></div>
+        <div id="t3_1wf5r60-embed-wrapper">
+          <h1>Happiness can be bought</h1>
+          <shreddit-player src="https://preview.redd.it/9csqho9u1aph1.gif?width=480&amp;format=mp4&amp;s=065b" autoplay gif post-id="t3_1wf5r60" poster="https://preview.redd.it/happiness-can-be-bought-v0-9csqho9u1aph1.gif?format=png8&amp;s=9f3a"></shreddit-player>
+        </div>
+        """#
+        let url = try XCTUnwrap(URL(string: "https://www.reddit.com/r/gifs/comments/1wf5r60/happiness_can_be_bought/"))
+        let post = try XCTUnwrap(RedditMediaService.parseEmbedHTML(html, fallbackURL: url))
+
+        XCTAssertEqual(post.media.map(\.kind), [.animatedGIF])
+        XCTAssertEqual(post.media.first?.url.absoluteString, "https://i.redd.it/9csqho9u1aph1.gif")
+    }
+
+    func testAnimatedGIFTranscodesToScrubbableMovie() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let gif = root.appendingPathComponent("clip.gif")
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(gif as CFURL, UTType.gif.identifier as CFString, 4, nil))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        for color in [UIColor.red, .green, .blue, .yellow] {
+            let frame = UIGraphicsImageRenderer(size: CGSize(width: 61, height: 40), format: format).image { context in
+                color.setFill()
+                context.fill(CGRect(x: 0, y: 0, width: 61, height: 40))
+            }
+            let properties = [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: 0.25]] as CFDictionary
+            CGImageDestinationAddImage(destination, try XCTUnwrap(frame.cgImage), properties)
+        }
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+
+        let movie = root.appendingPathComponent("clip.mp4")
+        let transcoded = await AnimatedGIFTranscoder.transcode(gif, to: movie)
+        XCTAssertTrue(transcoded)
+        XCTAssertTrue(AnimatedGIFTranscoder.isMPEG4(at: movie))
+
+        let asset = AVURLAsset(url: movie)
+        let duration = try await asset.load(.duration).seconds
+        XCTAssertEqual(duration, 1.0, accuracy: 0.05)
+        let tracks = try await asset.loadTracks(withMediaType: .video)
+        let track = try XCTUnwrap(tracks.first)
+        let size = try await track.load(.naturalSize)
+        XCTAssertEqual(size, CGSize(width: 60, height: 40))
+
+        // A movie archived under a .gif name opens through a playable alias.
+        let misnamed = root.appendingPathComponent("legacy.gif")
+        try FileManager.default.copyItem(at: movie, to: misnamed)
+        XCTAssertEqual(AnimatedGIFTranscoder.playableURL(for: misnamed).pathExtension, "mp4")
+        XCTAssertEqual(AnimatedGIFTranscoder.playableURL(for: gif), gif)
+    }
+
+    func testTikTokPhotoPostsFetchTheVideoPathThatCarriesItemData() throws {
+        let photo = try XCTUnwrap(URL(string: "https://www.tiktok.com/@mens.guidance/photo/7467226363544554770"))
+        XCTAssertEqual(TikTokMediaService.pageURL(for: photo).absoluteString,
+                       "https://www.tiktok.com/@mens.guidance/video/7467226363544554770")
     }
 
     @MainActor
@@ -1183,5 +1914,325 @@ final class SocialPostArchiveTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
         XCTAssertNotNil(UIImage(contentsOfFile: url.path))
         XCTAssertNotNil(model.manifest.entries.first?.thumbnailBlobName)
+    }
+
+    // MARK: - Instagram resolver payloads
+
+    func testSocialResolverParsesSinglePhotoPost() throws {
+        // Shape returned by aiograpi-rest GET /media: an aiograpi Media model.
+        let payload = Data(#"""
+        {
+          "pk": 3018631686377054838,
+          "id": "3018631686377054838_111111",
+          "code": "CnkVYZ-PiJ2",
+          "taken_at": "2026-09-01T12:34:56+00:00",
+          "media_type": 1,
+          "image_versions2": {
+            "candidates": [
+              {"url": "https://scontent.cdninstagram.com/small.jpg", "width": 320, "height": 400},
+              {"url": "https://scontent.cdninstagram.com/large.jpg", "width": 1080, "height": 1350}
+            ]
+          },
+          "thumbnail_url": "https://scontent.cdninstagram.com/thumb.jpg",
+          "caption_text": "proximity spheres",
+          "user": {"pk": "111111", "username": "someone", "profile_pic_url": "https://scontent.cdninstagram.com/avatar.jpg"}
+        }
+        """#.utf8)
+        let media = try XCTUnwrap(SocialResolver.parseMediaResponse(
+            payload,
+            sourceURL: URL(string: "https://www.instagram.com/p/CnkVYZ-PiJ2/")!
+        ))
+        XCTAssertEqual(media.postID, "CnkVYZ-PiJ2")
+        XCTAssertEqual(media.author, "someone")
+        XCTAssertEqual(media.caption, "proximity spheres")
+        XCTAssertTrue(media.isComplete)
+        let item = try XCTUnwrap(media.media.first)
+        XCTAssertEqual(item.kind, .photo)
+        // The widest tier wins and the rest stay as download alternates.
+        XCTAssertEqual(item.url.absoluteString, "https://scontent.cdninstagram.com/large.jpg")
+        XCTAssertEqual(item.width, 1080)
+        XCTAssertEqual(item.alternateURLs.map(\.absoluteString), ["https://scontent.cdninstagram.com/small.jpg"])
+        XCTAssertNotNil(media.postedAt)
+    }
+
+    func testSocialResolverParsesVideoPostWithPoster() throws {
+        let payload = Data(#"""
+        {
+          "pk": 3857210379155884400,
+          "code": "DWHkGdJiUlw",
+          "media_type": 2,
+          "video_url": "https://scontent.cdninstagram.com/clip.mp4",
+          "thumbnail_url": "https://scontent.cdninstagram.com/poster.jpg",
+          "caption_text": "reel caption",
+          "user": {"pk": "222222", "username": "creator"}
+        }
+        """#.utf8)
+        let media = try XCTUnwrap(SocialResolver.parseMediaResponse(
+            payload,
+            sourceURL: URL(string: "https://www.instagram.com/reel/DWHkGdJiUlw/")!
+        ))
+        XCTAssertEqual(media.author, "creator")
+        let item = try XCTUnwrap(media.media.first)
+        XCTAssertEqual(item.kind, .video)
+        XCTAssertEqual(item.url.absoluteString, "https://scontent.cdninstagram.com/clip.mp4")
+        XCTAssertEqual(item.thumbnailURL?.absoluteString, "https://scontent.cdninstagram.com/poster.jpg")
+        XCTAssertTrue(media.hasVideo)
+    }
+
+    func testSocialResolverKeepsCarouselOrderAndFlagsAMissingSlide() throws {
+        let complete = Data(#"""
+        {
+          "pk": 900,
+          "code": "Carousel1",
+          "media_type": 8,
+          "carousel_media_count": 3,
+          "caption_text": "three slides",
+          "user": {"pk": "333", "username": "gallery"},
+          "resources": [
+            {"pk": "901", "media_type": 1, "thumbnail_url": "https://scontent.cdninstagram.com/1.jpg"},
+            {"pk": "902", "media_type": 2, "video_url": "https://scontent.cdninstagram.com/2.mp4", "thumbnail_url": "https://scontent.cdninstagram.com/2.jpg"},
+            {"pk": "903", "media_type": 1, "thumbnail_url": "https://scontent.cdninstagram.com/3.jpg"}
+          ]
+        }
+        """#.utf8)
+        let media = try XCTUnwrap(SocialResolver.parseMediaResponse(
+            complete,
+            sourceURL: URL(string: "https://www.instagram.com/p/Carousel1/")!
+        ))
+        XCTAssertTrue(media.isComplete)
+        XCTAssertEqual(media.media.map(\.kind), [.photo, .video, .photo])
+        XCTAssertEqual(
+            media.media.map(\.url.absoluteString),
+            [
+                "https://scontent.cdninstagram.com/1.jpg",
+                "https://scontent.cdninstagram.com/2.mp4",
+                "https://scontent.cdninstagram.com/3.jpg"
+            ]
+        )
+
+        // Instagram advertised three slides but published two, so the archive
+        // must not claim to be a complete copy.
+        let partial = Data(#"""
+        {
+          "pk": 900,
+          "code": "Carousel1",
+          "media_type": 8,
+          "carousel_media_count": 3,
+          "user": {"pk": "333", "username": "gallery"},
+          "resources": [
+            {"pk": "901", "media_type": 1, "thumbnail_url": "https://scontent.cdninstagram.com/1.jpg"},
+            {"pk": "903", "media_type": 1, "thumbnail_url": "https://scontent.cdninstagram.com/3.jpg"}
+          ]
+        }
+        """#.utf8)
+        let gated = try XCTUnwrap(SocialResolver.parseMediaResponse(
+            partial,
+            sourceURL: URL(string: "https://www.instagram.com/p/Carousel1/")!
+        ))
+        XCTAssertFalse(gated.isComplete)
+        XCTAssertEqual(gated.media.count, 2)
+    }
+
+    func testSocialResolverIgnoresErrorPayloads() throws {
+        let error = Data(#"{"detail":"Session ID required"}"#.utf8)
+        XCTAssertNil(SocialResolver.parseMediaResponse(
+            error,
+            sourceURL: URL(string: "https://www.instagram.com/p/Whatever/")!
+        ))
+    }
+
+    @MainActor
+    func testInstagramSessionOnlyAcceptsTheRequestedPost() throws {
+        let data = Data(#"""
+        {"data":{"xdt_api__v1__media__shortcode__web_info":{"items":[{
+          "pk":"123", "code":"ABC123", "media_type":1,
+          "user":{"username":"private_account"},
+          "image_versions2":{"candidates":[{"url":"https://scontent.cdninstagram.com/photo.jpg","width":1080,"height":1080}]}
+        }]}}}
+        """#.utf8)
+        let url = try XCTUnwrap(URL(string: "https://www.instagram.com/p/ABC123/"))
+        let result = try XCTUnwrap(InstagramWebSession.parseCapturedResponse(data, code: "ABC123", url: url))
+        XCTAssertEqual(result.author, "private_account")
+        XCTAssertEqual(result.media.count, 1)
+        XCTAssertNil(InstagramWebSession.parseCapturedResponse(data, code: "OTHER", url: url))
+        let nested = Data(#"""
+        {"data":{"some_new_response":{"post":{"code":"ABC123","pk":"123","media_type":1,
+          "user":{"username":"private_account"},
+          "image_versions2":{"candidates":[{"url":"https://scontent.cdninstagram.com/photo.jpg","width":1080,"height":1080}]}
+        }}}}
+        """#.utf8)
+        XCTAssertEqual(InstagramWebSession.parseCapturedResponse(nested, code: "ABC123", url: url)?.author, "private_account")
+        XCTAssertNil(InstagramWebSession.parseCapturedResponse(nested, code: "OTHER", url: url))
+    }
+
+    func testSocialResolverParsesPrivateApiItemsEnvelope() throws {
+        // Shape returned by Instagram's private media endpoint, which the
+        // resolver forwards verbatim.
+        let payload = Data(#"""
+        {
+          "num_results": 1,
+          "items": [{
+            "pk": 3018631686377054838,
+            "code": "CnkVYZ-PiJ2",
+            "taken_at": 1674072000,
+            "media_type": 8,
+            "carousel_media_count": 2,
+            "caption": {"text": "I know you noticed I've changed."},
+            "user": {"pk": "283368048", "username": "cocoahon3y", "profile_pic_url": "https://scontent.cdninstagram.com/a.jpg"},
+            "carousel_media": [
+              {
+                "pk": "1", "media_type": 1,
+                "image_versions2": {"candidates": [
+                  {"url": "https://scontent.cdninstagram.com/1a.jpg", "width": 640, "height": 800},
+                  {"url": "https://scontent.cdninstagram.com/1b.jpg", "width": 1080, "height": 1350}
+                ]}
+              },
+              {
+                "pk": "2", "media_type": 2,
+                "image_versions2": {"candidates": [
+                  {"url": "https://scontent.cdninstagram.com/2poster.jpg", "width": 640, "height": 800}
+                ]},
+                "video_versions": [
+                  {"url": "https://scontent.cdninstagram.com/2small.mp4", "width": 480, "height": 600},
+                  {"url": "https://scontent.cdninstagram.com/2large.mp4", "width": 1080, "height": 1350}
+                ]
+              }
+            ]
+          }]
+        }
+        """#.utf8)
+        let media = try XCTUnwrap(SocialResolver.parseMediaResponse(
+            payload,
+            sourceURL: URL(string: "https://www.instagram.com/p/CnkVYZ-PiJ2/")!
+        ))
+        XCTAssertEqual(media.postID, "CnkVYZ-PiJ2")
+        XCTAssertEqual(media.author, "cocoahon3y")
+        XCTAssertEqual(media.caption, "I know you noticed I've changed.")
+        XCTAssertEqual(media.media.map(\.kind), [.photo, .video])
+        XCTAssertEqual(media.media[0].url.absoluteString, "https://scontent.cdninstagram.com/1b.jpg")
+        // The widest video rendition is chosen, with the poster alongside it.
+        XCTAssertEqual(media.media[1].url.absoluteString, "https://scontent.cdninstagram.com/2large.mp4")
+        XCTAssertEqual(media.media[1].thumbnailURL?.absoluteString, "https://scontent.cdninstagram.com/2poster.jpg")
+        XCTAssertTrue(media.isComplete)
+        XCTAssertNotNil(media.postedAt)
+    }
+
+    func testSocialResolverNeedsBothURLAndKeyAndAnEmptyURLOptsOut() {
+        let key = SocialResolver.baseURLDefaultsKey
+        let previous = UserDefaults.standard.string(forKey: key)
+        defer {
+            if let previous { UserDefaults.standard.set(previous, forKey: key) }
+            else { UserDefaults.standard.removeObject(forKey: key) }
+        }
+
+        // Absent key falls back to the prefilled resolver, but a URL alone is
+        // never enough — without an access key nothing is configured.
+        UserDefaults.standard.removeObject(forKey: key)
+        XCTAssertEqual(SocialResolver.baseURL?.absoluteString, SocialResolver.defaultBaseURL)
+        XCTAssertFalse(SocialResolver.isConfigured)
+
+        // Clearing the field opts out entirely.
+        UserDefaults.standard.set("", forKey: key)
+        XCTAssertNil(SocialResolver.baseURL)
+        XCTAssertFalse(SocialResolver.isConfigured)
+    }
+
+    func testInstagramUnavailabilityClassifiesResolverFixableGates() {
+        let gated = Data(#"{"message":"geoblock_required","gating_type":"unappealable"}"#.utf8)
+        XCTAssertEqual(
+            InstagramMediaService.unavailability(fromOEmbed: gated, statusCode: 400),
+            .regionOrAge
+        )
+        XCTAssertTrue(InstagramMediaService.unavailability(fromOEmbed: gated, statusCode: 400)!
+            .isArchiveableWithResolver)
+
+        let withheld = Data(#"{"version":"1.0","thumbnail_url":"https://scontent.cdninstagram.com/p.jpg"}"#.utf8)
+        XCTAssertEqual(
+            InstagramMediaService.unavailability(fromOEmbed: withheld, statusCode: 200),
+            .mediaWithheld
+        )
+
+        // A deleted post or a rate limit is not something a session can fix.
+        let deleted = Data(#"{"message":"No Media Match"}"#.utf8)
+        XCTAssertFalse(InstagramMediaService.unavailability(fromOEmbed: deleted, statusCode: 404)!
+            .isArchiveableWithResolver)
+        let throttled = Data(#"{"message":"rate limit"}"#.utf8)
+        XCTAssertFalse(InstagramMediaService.unavailability(fromOEmbed: throttled, statusCode: 429)!
+            .isArchiveableWithResolver)
+    }
+
+    func testTumblrLoginWallIsRecognisedAndNotArchivedAsThePost() throws {
+        let postURL = URL(string: "https://example.tumblr.com/post/123456/some-post")!
+
+        XCTAssertTrue(TumblrMediaService.isLoginWall(
+            html: "You’ll need to be on Tumblr to see this particular blog",
+            url: postURL
+        ))
+
+        // A real post page is not a wall, however it is shaped.
+        let post = #"""
+        <html><head><meta property="og:title" content="A post"></head>
+        <body><img src="https://64.media.tumblr.com/abc123/tumblr_xyz.jpg"></body></html>
+        """#
+        XCTAssertFalse(TumblrMediaService.isLoginWall(html: post, url: postURL))
+        XCTAssertNotNil(TumblrMediaService.parseHTML(post, fallbackURL: postURL))
+
+        // Tumblr answers a logged-out visitor with its login screen, which
+        // carries this marker and would otherwise be scraped as the post text.
+        let wall = #"""
+        <html><body><form id="login_form" action="/login"><input name="password"></form>
+        <script>window.__data = {"error":"login_required"};</script></body></html>
+        """#
+        XCTAssertTrue(TumblrMediaService.isLoginWall(html: wall, url: postURL))
+
+        // A redirect that lands on the login path is a wall even when the body
+        // carries none of the markers.
+        XCTAssertTrue(TumblrMediaService.isLoginWall(
+            html: "<html><body>Sign in</body></html>",
+            url: URL(string: "https://www.tumblr.com/login")!
+        ))
+
+        // An unrelated page on a tumblr.com host is not treated as a wall.
+        XCTAssertFalse(TumblrMediaService.isLoginWall(
+            html: "<html><body>hello</body></html>",
+            url: URL(string: "https://www.tumblr.com/dashboard")!
+        ))
+
+        // The wall is recognised by its leading path component, so a post whose
+        // slug merely contains the word "login" still archives.
+        XCTAssertTrue(TumblrMediaService.isLoginWall(
+            html: "<html><body>Sign in</body></html>",
+            url: URL(string: "https://www.tumblr.com/login_required/prettyandmean")!
+        ))
+        XCTAssertFalse(TumblrMediaService.isLoginWall(
+            html: #"<html><body><img src="https://64.media.tumblr.com/a/tumblr_x.jpg"></body></html>"#,
+            url: URL(string: "https://example.tumblr.com/post/123/login-required-tips")!
+        ))
+    }
+
+    func testResolverReceivesDecodedStoryAndHighlightURLs() throws {
+        let highlight = InstagramMediaService.link(from: try XCTUnwrap(URL(
+            string: "https://www.instagram.com/s/aGlnaGxpZ2h0OjE3OTI3NzQ4MTIxNzA5ODI0?obrf=ZDd0N3l5ODdrYWdw"
+        )))
+        XCTAssertEqual(
+            InstagramMediaService.resolverRequestURL(for: highlight).absoluteString,
+            "https://www.instagram.com/stories/highlights/17927748121709824/"
+        )
+        let story = InstagramMediaService.link(from: try XCTUnwrap(URL(
+            string: "https://www.instagram.com/stories/someone/4005687062296331746?utm_source=ig_story_item_share"
+        )))
+        XCTAssertEqual(
+            InstagramMediaService.resolverRequestURL(for: story).absoluteString,
+            "https://www.instagram.com/stories/someone/4005687062296331746/"
+        )
+        let post = InstagramMediaService.link(from: try XCTUnwrap(URL(string: "https://www.instagram.com/p/C537TSQubIc/")))
+        XCTAssertEqual(InstagramMediaService.resolverRequestURL(for: post).absoluteString, "https://www.instagram.com/p/C537TSQubIc/")
+    }
+
+    func testHighlightLinkNamesSingleStoryWithUserSuffixedMediaID() throws {
+        let link = InstagramMediaService.link(from: try XCTUnwrap(URL(
+            string: "https://www.instagram.com/stories/highlights/17927748121709824/?story_media_id=3670243527834196827_12345&igsh=x"
+        )))
+        XCTAssertEqual(link.storyMediaID, "3670243527834196827")
     }
 }

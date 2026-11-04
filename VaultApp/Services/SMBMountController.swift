@@ -50,6 +50,12 @@ final class SMBMountController: ObservableObject {
                 SMBRemoteItem(path: "/Season 1", name: "Season 1", isDirectory: true, byteCount: 0),
                 SMBRemoteItem(path: "/Episode 1.mkv", name: "Episode 1.mkv", isDirectory: false, byteCount: 500_000_000)
             ]
+            self.mediaMetadata[fixture.id.uuidString + "|media|/Episode 1.mkv"] = SMBMediaMetadata(
+                title: "The Hidden Archive",
+                show: "Network Stories",
+                seasonNumber: 1,
+                episodeNumber: 1
+            )
         }
     }
 

@@ -1,4 +1,6 @@
 import XCTest
+import CryptoKit
+import UniformTypeIdentifiers
 @testable import VaultApp
 
 final class VaultControlSizingTests: XCTestCase {
@@ -14,6 +16,265 @@ final class VaultControlSizingTests: XCTestCase {
         )
     }
 }
+
+@MainActor
+final class VaultShareDestinationTests: XCTestCase {
+    func testDestinationCatalogOmitsInputAndProtectedHierarchies() {
+        let input = VaultFolder(id: UUID(), name: "Input", createdAt: Date())
+        let ordinary = VaultFolder(id: UUID(), name: "Trips", createdAt: Date(), iconName: "airplane")
+        let hidden = VaultFolder(id: UUID(), name: "Hidden", createdAt: Date(), isHidden: true)
+        let hiddenChild = VaultFolder(id: UUID(), name: "Receipts", createdAt: Date(), parentID: hidden.id)
+        let privateFolder = VaultFolder(id: UUID(), name: "Private", createdAt: Date(), isPrivate: true)
+        let privateChild = VaultFolder(id: UUID(), name: "Child", createdAt: Date(), parentID: privateFolder.id)
+        let pinned = VaultFolder(id: UUID(), name: "PIN", createdAt: Date(), pinHash: "hash")
+
+        let result = VaultViewModel.shareDestinations(from: [
+            input, ordinary, hidden, hiddenChild, privateFolder, privateChild, pinned
+        ])
+
+        XCTAssertEqual(Set(result.map(\.id)), Set([ordinary.id, hidden.id, hiddenChild.id]))
+        XCTAssertEqual(result.first(where: { $0.id == ordinary.id })?.isHidden, false)
+        XCTAssertEqual(result.first(where: { $0.id == hidden.id })?.isHidden, true)
+        XCTAssertEqual(result.first(where: { $0.id == hiddenChild.id })?.isHidden, true)
+    }
+
+    func testExplicitDestinationWinsAndMissingDestinationFallsBackToInput() {
+        let input = VaultFolder(id: UUID(), name: "Input", createdAt: Date())
+        let destination = VaultFolder(id: UUID(), name: "Reading", createdAt: Date())
+        let requested = SharedInboxMetadata(
+            id: UUID(),
+            originalName: "example.com",
+            contentTypeIdentifier: "public.url",
+            createdAt: Date(),
+            destinationFolderID: destination.id
+        )
+        XCTAssertEqual(
+            VaultViewModel.requestedSharedDestinationID(
+                metadata: requested,
+                folders: [input, destination],
+                inputFolderID: input.id
+            ),
+            destination.id
+        )
+
+        let missing = SharedInboxMetadata(
+            id: UUID(),
+            originalName: "example.com",
+            contentTypeIdentifier: "public.url",
+            createdAt: Date(),
+            destinationFolderID: UUID()
+        )
+        XCTAssertEqual(
+            VaultViewModel.requestedSharedDestinationID(
+                metadata: missing,
+                folders: [input, destination],
+                inputFolderID: input.id
+            ),
+            input.id
+        )
+    }
+
+    func testInstantShareWithoutDestinationKeepsAutomaticInputRouting() {
+        let input = VaultFolder(id: UUID(), name: "Input", createdAt: Date())
+        let metadata = SharedInboxMetadata(
+            id: UUID(),
+            originalName: "example.com",
+            contentTypeIdentifier: "public.url",
+            createdAt: Date()
+        )
+        XCTAssertNil(
+            VaultViewModel.requestedSharedDestinationID(
+                metadata: metadata,
+                folders: [input],
+                inputFolderID: input.id
+            )
+        )
+    }
+}
+
+#if DEBUG
+@MainActor
+final class VaultSaveFirstSharedImportTests: XCTestCase {
+    func testAllLinksPersistBeforeDeferredResolverStartsAndFailureKeepsLinks() async throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let items = try makeLinkItems(in: fixture.root, urls: [
+            "https://example.invalid/one", "https://example.invalid/two"
+        ], destinationID: fixture.destination.id)
+        let started = expectation(description: "Deferred resolver started")
+        let finished = expectation(description: "Blocked deferred attempt finished")
+        let release = AsyncTestGate()
+        var resolverCalls = 0
+        fixture.model.testDeferredSharedLinkResolver = { (_: VaultEntry) async -> ImportPayload? in
+            resolverCalls += 1
+            if resolverCalls == 1 {
+                started.fulfill()
+                await release.wait()
+                finished.fulfill()
+            }
+            return nil
+        }
+
+        await fixture.model.testDrainSharedInbox(items)
+        await fulfillment(of: [started], timeout: 5)
+
+        XCTAssertEqual(fixture.model.manifest.entries.count, 2)
+        XCTAssertTrue(fixture.model.manifest.entries.allSatisfy { $0.kind == .link })
+        XCTAssertTrue(fixture.model.manifest.entries.allSatisfy { $0.folderID == fixture.destination.id })
+        let persisted = try VaultStore.unlockVault(in: fixture.root, key: fixture.key).2
+        XCTAssertEqual(persisted.entries.count, 2, "Links must be encrypted and committed before enrichment begins.")
+        release.open()
+        await fulfillment(of: [finished], timeout: 5)
+        XCTAssertTrue(fixture.model.manifest.entries.allSatisfy { $0.kind == .link })
+        let afterFailure = try VaultStore.unlockVault(in: fixture.root, key: fixture.key).2
+        XCTAssertEqual(afterFailure.entries.count, 2)
+        XCTAssertTrue(afterFailure.entries.allSatisfy { $0.kind == .link })
+    }
+
+    func testSuccessfulDeferredResolutionReplacesSameEntryInPlace() async throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let items = try makeLinkItems(in: fixture.root, urls: ["https://example.invalid/photo"], destinationID: fixture.destination.id)
+        let started = expectation(description: "Deferred resolver started")
+        let finished = expectation(description: "Deferred resolver finished")
+        let release = AsyncTestGate()
+        fixture.model.testDeferredSharedLinkResolver = { (_: VaultEntry) async -> ImportPayload? in
+            started.fulfill()
+            await release.wait()
+            finished.fulfill()
+            return ImportPayload(data: Data("resolved media".utf8), originalName: "photo.jpg", contentType: .jpeg, kind: .photo)
+        }
+
+        await fixture.model.testDrainSharedInbox(items)
+        await fulfillment(of: [started], timeout: 5)
+        let original = try XCTUnwrap(fixture.model.manifest.entries.first)
+        XCTAssertEqual(original.kind, .link)
+        release.open()
+        for _ in 0..<200 {
+            if fixture.model.manifest.entries.first?.kind == .photo { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        XCTAssertEqual(fixture.model.manifest.entries.count, 1)
+        let replacement = try XCTUnwrap(fixture.model.manifest.entries.first)
+        XCTAssertEqual(replacement.id, original.id)
+        XCTAssertEqual(replacement.kind, .photo)
+        XCTAssertEqual(replacement.folderID, fixture.destination.id)
+        XCTAssertEqual(replacement.capturedAt, items[0].metadata.createdAt)
+        XCTAssertEqual(replacement.sourceApplication, "Test")
+        await fulfillment(of: [finished], timeout: 5)
+    }
+
+    func testSharedTumblrPostArchivesAutomaticallyWithoutOpening() async throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let setting = "privacy.fetchLinkPreviews"
+        let previous = UserDefaults.standard.object(forKey: setting)
+        UserDefaults.standard.set(false, forKey: setting)
+        defer {
+            if let previous { UserDefaults.standard.set(previous, forKey: setting) }
+            else { UserDefaults.standard.removeObject(forKey: setting) }
+        }
+        let source = "https://www.tumblr.com/photoblog/987654321/title"
+        let items = try makeLinkItems(in: fixture.root, urls: [source], destinationID: fixture.destination.id)
+        let document = SocialPostArchiveDocument(version: 1, platform: "Tumblr", sourceURL: source,
+            postID: "987654321", author: .init(displayName: "photoblog", handle: "photoblog", profileURL: nil, avatarPath: nil),
+            text: "Post", postedAt: nil, media: [])
+        let archive = try SocialPostArchiveService.createArchiveDataForTesting(document: document, mediaFiles: [])
+        let attempted = expectation(description: "Tumblr archived in background")
+        fixture.model.testSocialArchiveResolver = { url in
+            XCTAssertEqual(url.absoluteString, source)
+            attempted.fulfill()
+            return ImportPayload(data: archive, originalName: "post.contextpost", contentType: .contextSocialPost,
+                                 kind: .document, sourceURL: source)
+        }
+        await fixture.model.testDrainSharedInbox(items)
+        let originalID = try XCTUnwrap(fixture.model.manifest.entries.first?.id)
+        await fulfillment(of: [attempted], timeout: 5)
+        for _ in 0..<200 {
+            if fixture.model.manifest.entries.first?.isSocialPostArchive == true { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let entry = try XCTUnwrap(fixture.model.manifest.entries.first)
+        XCTAssertTrue(entry.isSocialPostArchive)
+        XCTAssertEqual(entry.id, originalID)
+        XCTAssertEqual(entry.folderID, fixture.destination.id)
+        XCTAssertEqual(try VaultStore.unlockVault(in: fixture.root, key: fixture.key).2.entries.first?.id, originalID)
+    }
+
+    func testManifestSaveFailureKeepsInboxRetryableAndRetryDoesNotDuplicate() async throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let item = try XCTUnwrap(makeLinkItems(in: fixture.root, urls: ["https://example.invalid/retry"], destinationID: fixture.destination.id).first)
+        let resolverStarted = expectation(description: "Resolver starts only after retry commits")
+        let release = AsyncTestGate()
+        fixture.model.testDeferredSharedLinkResolver = { (_: VaultEntry) async -> ImportPayload? in
+            resolverStarted.fulfill()
+            await release.wait()
+            return nil
+        }
+        fixture.model.testManifestPersistFailureCount = 1
+
+        await fixture.model.testDrainSharedInbox([item])
+        XCTAssertEqual(fixture.model.manifest.entries.count, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: item.dataURL.path))
+        XCTAssertTrue(fixture.model.entryTransferState.operations.contains(where: \.isError))
+        XCTAssertTrue((fixture.model.statusMessage ?? "").contains("waiting for the vault save"))
+        XCTAssertEqual(try VaultStore.unlockVault(in: fixture.root, key: fixture.key).2.entries.count, 0)
+
+        await fixture.model.testDrainSharedInbox([item])
+        await fulfillment(of: [resolverStarted], timeout: 5)
+        XCTAssertEqual(fixture.model.manifest.entries.count, 1)
+        XCTAssertEqual(try VaultStore.unlockVault(in: fixture.root, key: fixture.key).2.entries.count, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: item.dataURL.path))
+        release.open()
+    }
+
+    private func makeFixture() throws -> (root: URL, key: SymmetricKey, model: VaultViewModel, destination: VaultFolder) {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("SaveFirstImport-\(UUID().uuidString)", isDirectory: true)
+        let (_, key, empty, _) = try VaultStore.createVault(in: root)
+        let destination = VaultFolder(id: UUID(), name: "Reading", createdAt: Date())
+        var manifest = empty
+        manifest.folders = [destination]
+        _ = try VaultStore.saveManifest(manifest, folderURL: root, key: key)
+        return (root, key, VaultViewModel(testFolderURL: root, key: key, manifest: manifest), destination)
+    }
+
+    private func makeLinkItems(in root: URL, urls: [String], destinationID: UUID) throws -> [SharedInboxItem] {
+        try urls.enumerated().map { index, rawURL in
+            let id = UUID()
+            let dataURL = root.appendingPathComponent("inbox-\(id).data")
+            let metadataURL = root.appendingPathComponent("inbox-\(id).json")
+            try Data(rawURL.utf8).write(to: dataURL)
+            return SharedInboxItem(
+                metadata: SharedInboxMetadata(id: id, originalName: "link-\(index)", contentTypeIdentifier: UTType.url.identifier,
+                                              createdAt: Date().addingTimeInterval(Double(index)), sourceURL: rawURL,
+                                              sourceApplication: "Test", destinationFolderID: destinationID),
+                dataURL: dataURL,
+                metadataURL: metadataURL
+            )
+        }
+    }
+}
+
+@MainActor
+private final class AsyncTestGate {
+    private var continuations: [CheckedContinuation<Void, Never>] = []
+    private var isOpen = false
+
+    func wait() async {
+        guard !isOpen else { return }
+        await withCheckedContinuation { continuations.append($0) }
+    }
+
+    func open() {
+        isOpen = true
+        let waiting = continuations
+        continuations.removeAll()
+        for continuation in waiting { continuation.resume() }
+    }
+}
+#endif
 
 @MainActor
 final class VaultEntryTransferStateTests: XCTestCase {

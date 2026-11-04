@@ -1,5 +1,6 @@
 import AMSMB2
 import AVFoundation
+import CryptoKit
 import Foundation
 import ImageIO
 import UIKit
@@ -203,7 +204,7 @@ private actor SMBSessionPool {
         var username: String
         var share: String
         var encrypted: Bool
-        var passwordFingerprint: Int
+        var passwordFingerprint: Data
     }
 
     private struct Entry {
@@ -304,10 +305,8 @@ private actor SMBSessionPool {
             username: mount.username.isEmpty ? "guest" : mount.username,
             share: mount.share,
             encrypted: mount.requiresEncryption,
-            // A cheap rolling hash keeps the password out of the key while
-            // still distinguishing credentials; the manager holds the real
-            // credential either way.
-            passwordFingerprint: password.unicodeScalars.reduce(5381) { ($0 &* 33) &+ Int($1.value) }
+            // Keep the raw password out of the key while distinguishing credentials.
+            passwordFingerprint: Data(SHA256.hash(data: Data(password.utf8)))
         )
     }
 }

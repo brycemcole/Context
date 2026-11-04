@@ -7,16 +7,27 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		0144E6822B5C7E0B55BB06A7 /* Blossom.icon in Resources */ = {isa = PBXBuildFile; fileRef = 7AF47C77210F874C4A201DA0 /* Blossom.icon */; };
+		024EABD44643886294359919 /* HalftoneGraphite.icon in Resources */ = {isa = PBXBuildFile; fileRef = 9A91A86D045842EB4D5109DC /* HalftoneGraphite.icon */; };
+		02F98E6D60992572584E8199 /* SemanticSearchStatusPill.swift in Sources */ = {isa = PBXBuildFile; fileRef = 82BCB5FB35D28DB982070ED3 /* SemanticSearchStatusPill.swift */; };
+		06221EF22EC1D3F29CD324D1 /* HalftoneSunset.icon in Resources */ = {isa = PBXBuildFile; fileRef = 3C9CE749B3E54C2AAC33084C /* HalftoneSunset.icon */; };
 		067F6DC132F112DF669A9572 /* MangaSourceBrowserView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C0A3F513F55AAF9F4CA07C4 /* MangaSourceBrowserView.swift */; };
+		0AE3D269850CFD03E8348423 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = ADDD29195DF0358990C64370 /* Assets.xcassets */; };
 		0D4D5A8213DE9ACA186212B1 /* WebPageArchiveReaderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 72DD047F5D6F31025C06C2EE /* WebPageArchiveReaderView.swift */; };
 		0EEFCFFFEF10098C5DE5A2FE /* VaultLargeImportMemoryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9D6B0E573087E3B2351A4E65 /* VaultLargeImportMemoryTests.swift */; };
+		0F6B68005142F4F6FA10AF8D /* HalftoneMint.icon in Resources */ = {isa = PBXBuildFile; fileRef = 2100BAFFD2CA02ECED6E85DE /* HalftoneMint.icon */; };
+		10853C4CDEC917488BB8DB94 /* OrchidInkSparse.icon in Resources */ = {isa = PBXBuildFile; fileRef = 96D0B476CC10269637CFCCC2 /* OrchidInkSparse.icon */; };
+		10F29D9D9A7759DFFAE6E27F /* XMediaBrowser.swift in Sources */ = {isa = PBXBuildFile; fileRef = FAF9C2917BEC4E2587D30EF9 /* XMediaBrowser.swift */; };
 		12CAA13E0B920CB8C19C9984 /* SMBMountEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C4738D604651699436375885 /* SMBMountEditorView.swift */; };
 		197050DC53D7C7A88BCE8219 /* TweetMetadataService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B4C7DAA7F100F446035245C /* TweetMetadataService.swift */; };
+		19990599B59D2C7FE3225B36 /* SocialResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 42CF152DD70F5D247878681E /* SocialResolver.swift */; };
 		1A5F2759CB307A2FDA426F23 /* SMBMountStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = E50C2BABAFE6CDC22A659025 /* SMBMountStore.swift */; };
 		1BECF2C00C72F362A2F99F89 /* VaultFunctionalIntegrityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 265B6B0BF14092577CF77D42 /* VaultFunctionalIntegrityTests.swift */; };
 		1D820295535A90C4672917CC /* BookArchiveService.swift in Sources */ = {isa = PBXBuildFile; fileRef = C64502B8CA640CBA53406A7D /* BookArchiveService.swift */; };
 		2047C303397801B5C09E9436 /* MangaReadingActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 25033E86FFF62FAC7E0868DC /* MangaReadingActivityAttributes.swift */; };
+		20D09FECA2283411F2706E9A /* ActionIcon.png in Resources */ = {isa = PBXBuildFile; fileRef = 65B314A06B2BEC9D0A854888 /* ActionIcon.png */; };
 		219F11429EBD252992261D27 /* VaultPrivacyLogTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B43E72A89CE7B66DD5B50993 /* VaultPrivacyLogTests.swift */; };
+		21FB7C78002FA2170A0DBC41 /* Sakura.icon in Resources */ = {isa = PBXBuildFile; fileRef = E64741138CCE239292AB8685 /* Sakura.icon */; };
 		2258AD72F2F3F1BE5042FD57 /* WaybackMachineService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 21A162C8D909A41F5AD0CE3F /* WaybackMachineService.swift */; };
 		23613F64783273A9AA82EC54 /* VaultPresentationUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6EE997F74D52136CDCE44E0E /* VaultPresentationUITests.swift */; };
 		24A98F90DCF31238B8F656F2 /* MangaSourceServerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1CCA10EA92C22B587AE47608 /* MangaSourceServerTests.swift */; };
@@ -28,26 +39,39 @@
 		2D4079681824E573DEB45A50 /* VaultVideoStreamingLoader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C3129CA35EBA9F1AFC0D847 /* VaultVideoStreamingLoader.swift */; };
 		2DA6B52CF76315E64A76A4FE /* VaultMediaDownloadService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9878E53FCF3459584008BE5 /* VaultMediaDownloadService.swift */; };
 		2DDAAA17BA2B323D02B0AF97 /* MangaImportPipeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C29263133628E365DFA64D8 /* MangaImportPipeline.swift */; };
+		2E09A3FE4E3FBE34B499D7A5 /* ActionIcon@3x.png in Resources */ = {isa = PBXBuildFile; fileRef = 8B56576ECA7C6C550577CCA7 /* ActionIcon@3x.png */; };
+		31FF6A2E027D4D2D2271CAB5 /* SocialPostSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = C562732F20624CB6C68C575E /* SocialPostSource.swift */; };
 		3690379A373CE05DDAEB0810 /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = 6E38CE42465363991961F237 /* AppIcon.icon */; };
+		36D5B49C75C7DC8D7B4E4B5E /* VaultShareDestinationCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8714146242099A413E027D7D /* VaultShareDestinationCatalog.swift */; };
+		37EF14F17E071D6EAF7011E7 /* VaultShareDestinationCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8714146242099A413E027D7D /* VaultShareDestinationCatalog.swift */; };
 		3CE2B102A4B07E380C8344BF /* VaultBackgroundDownloader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2DB6C220229DE0505E6FCAD8 /* VaultBackgroundDownloader.swift */; };
+		3DFB8D4F08CC7D614EE96FB2 /* XWebSessionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EEA0F2E529176273DE8A2211 /* XWebSessionTests.swift */; };
 		40D4E01640E59327E781AE71 /* VaultSearchIndex.swift in Sources */ = {isa = PBXBuildFile; fileRef = 935EB7A510BEEADA8D6FA731 /* VaultSearchIndex.swift */; };
 		43AB0C16765743FFF6CEE7CE /* BitcoinWalletService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 508CE14B60465CC8990A5EF6 /* BitcoinWalletService.swift */; };
+		43D9C8C71132F67067E1A438 /* AppIconPickerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 39DB4685A325D745D15AE0A0 /* AppIconPickerView.swift */; };
 		4465A8DD0C08B7F0D4D6C27D /* MediaLinkServices.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5CED4747D5F0F93A1524586A /* MediaLinkServices.swift */; };
 		450A7FFC4313F87FF0B29144 /* VaultOCRService.swift in Sources */ = {isa = PBXBuildFile; fileRef = EBFA254176B38A16A9F24762 /* VaultOCRService.swift */; };
 		45A420B814C5913BF958BD6C /* VaultShareInbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C1DD3986B6F67D7D9BD421B /* VaultShareInbox.swift */; };
 		4756F6B17955A2B84EF1595A /* ContextSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F3E475A6AC79E0F5CDF0154 /* ContextSettingsView.swift */; };
 		476392CE55362E0A65DF3A79 /* VaultTranscriptionService.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2035EF723429D15FA0AABA /* VaultTranscriptionService.swift */; };
 		4771B8F96FC18DE302078354 /* AudioPlayerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E36EBFBE85377E5C5A5B134 /* AudioPlayerView.swift */; };
+		4860D3536238C31E30C63839 /* ShareAttachmentPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD682240BC8B36C109AE2E8D /* ShareAttachmentPolicy.swift */; };
 		48C03AAEF1D2B4151DA518BD /* VoiceMemoService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2E7C2483293978CDFA210862 /* VoiceMemoService.swift */; };
+		48D7D1C7D5B8C76E801699BE /* VaultShareInbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C1DD3986B6F67D7D9BD421B /* VaultShareInbox.swift */; };
+		4921BE9FAC607FFB341A7523 /* AddToContext.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 88A30A446F6EA0D9E6E10DF7 /* AddToContext.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		4BFEA043FADBD86B5F106D41 /* VaultNoteTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAC66C0D2D251917B3B4998C /* VaultNoteTests.swift */; };
 		4D5E91417C73BC6AA16E2A55 /* BitcoinDevKit.swift in Sources */ = {isa = PBXBuildFile; fileRef = 73F5BE020056D6E6B919CF73 /* BitcoinDevKit.swift */; };
 		4DEAF17E9C28558A8315A53A /* MangaReadingActivityController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E5B55D9AE39C72AD077B8DC /* MangaReadingActivityController.swift */; };
+		512473FE59D0408C7A6F15B3 /* OrderedCollections in Frameworks */ = {isa = PBXBuildFile; productRef = A335C7EF9FB940CE2D668BD8 /* OrderedCollections */; };
 		52AB6FD35F5B7362762A2996 /* VaultNoteService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 67B6556B3A20CA7E4ABB603D /* VaultNoteService.swift */; };
+		53D2BBEF348586C6FD17E16A /* TikTokMediaService.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5E150D90191FADC6997B11C /* TikTokMediaService.swift */; };
 		54BB0CE82F6841D81A995889 /* MangaRateLimiter.swift in Sources */ = {isa = PBXBuildFile; fileRef = FDB176E4C4B95113707E4EA0 /* MangaRateLimiter.swift */; };
 		54EC966E9E82A3BFFF661BDD /* AMSMB2 in Embed Frameworks */ = {isa = PBXBuildFile; productRef = F625F40EE8FB48CF4930684E /* AMSMB2 */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		55EFA726AC27467D195B8CFF /* VaultReadFootprintBisectTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6737800EBA3BB6EB8F564C22 /* VaultReadFootprintBisectTests.swift */; };
 		5B9BF22324D7D71F840B8EBE /* bdkFFI.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 0B70F548534658FBD9DA0596 /* bdkFFI.xcframework */; };
 		5BE429C2D5B253CACBA62E49 /* NativeMangaReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = CCD13D649CBA8F9ABABF6A3C /* NativeMangaReader.swift */; };
+		5E1EBCD6959BD539F506A963 /* VaultSemanticSearch.swift in Sources */ = {isa = PBXBuildFile; fileRef = 76AEF340EFEBFD17478D762B /* VaultSemanticSearch.swift */; };
+		5E82154BDB004D74DC635414 /* ActionIcon@2x.png in Resources */ = {isa = PBXBuildFile; fileRef = AAAF951E30670B81EC5341AA /* ActionIcon@2x.png */; };
 		63282B912C6E7A9265C3B289 /* InstagramMediaService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 91DCC52B36169DAA329459F4 /* InstagramMediaService.swift */; };
 		67C0F957CA6B7A1C991C3AFE /* SocialPostArchiveView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5DD5A0E887D6A102EB1AA761 /* SocialPostArchiveView.swift */; };
 		6B522DBFAEA3F724FC7C15F7 /* SocialPostArchiveService.swift in Sources */ = {isa = PBXBuildFile; fileRef = D977E7BCC5595794885C5DDD /* SocialPostArchiveService.swift */; };
@@ -55,16 +79,21 @@
 		6CDD56B5E098BBE273FBADE3 /* BitcoinWalletScanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC20363D35CD678215E8BC31 /* BitcoinWalletScanner.swift */; };
 		6E613197F430FEB7A2359E91 /* VaultCryptoTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1E01AD373F132A9C5E8B2024 /* VaultCryptoTests.swift */; };
 		6F63A74D621C5DCC3BC8053D /* SMBRemoteBrowserContent.swift in Sources */ = {isa = PBXBuildFile; fileRef = 29613D7141F1E0FF2D78EF8F /* SMBRemoteBrowserContent.swift */; };
+		70B3F15EE55914C5AC09A987 /* SocialPostSourceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F8DDFB222397408852B3CE8 /* SocialPostSourceTests.swift */; };
 		756513A8652C1338505EABF5 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3C0692705CE0A20281AC93CD /* ContentView.swift */; };
+		75B0FB2866DA01FDEAA28959 /* MarkdownView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5CDFE675B25DA825C4DC7DE /* MarkdownView.swift */; };
 		75D99896B9DC15E318765CB5 /* FolderSymbols.json in Resources */ = {isa = PBXBuildFile; fileRef = 81519AD503D3CAC63549FEA7 /* FolderSymbols.json */; };
 		761D26E77494DA7AEE01430E /* MangaSourceImport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2972EABF7DD63BFCB0110216 /* MangaSourceImport.swift */; };
 		764CBD052FEDF971FD31C281 /* VaultFileAccess.swift in Sources */ = {isa = PBXBuildFile; fileRef = 93E47FCCAF8D9CA546F1CDD7 /* VaultFileAccess.swift */; };
 		77B4A953903A25458209AE6F /* VaultBackupTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 67EE5A00F01AE1E43549C914 /* VaultBackupTests.swift */; };
+		78389284EB0128126CC47270 /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E2555C10AFB62CE5BA7A65B /* ShareViewController.swift */; };
 		79C3890F293298E006D7B71E /* ReadingActivity.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 5149E03EAAD2CA481DB9487A /* ReadingActivity.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		7ACC61AB4C61EB9196B31EC1 /* VaultBiometrics.swift in Sources */ = {isa = PBXBuildFile; fileRef = A929060268E20B17F4F5FB37 /* VaultBiometrics.swift */; };
 		7AF0059F5F1863D1757A069C /* VoiceMemoRecorderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2C8A728197DC2A1B0382D300 /* VoiceMemoRecorderView.swift */; };
 		7C7B6435D678925240E255E0 /* MangaDexSourceClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE7C8E109BB114DBD9C2C1E8 /* MangaDexSourceClient.swift */; };
+		7D6226026078ABCB5632F1DA /* WebPageMediaCaptureService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 541537E217A22453FAEB4D78 /* WebPageMediaCaptureService.swift */; };
 		7DF26EF53816FAE5575476BA /* MangaSourceModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 709FE2950D838F7A1A8407B7 /* MangaSourceModels.swift */; };
+		80EE6C88EB8A500F90B9845A /* MLX in Frameworks */ = {isa = PBXBuildFile; productRef = E960261E19AFFD1BB717FD96 /* MLX */; };
 		81097F113BF625B55F524904 /* VaultStorageReclaimService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 23EA28AFEBE284F6F761DCD1 /* VaultStorageReclaimService.swift */; };
 		826277E80A19B61F1651DB74 /* VaultSyncService.swift in Sources */ = {isa = PBXBuildFile; fileRef = CCF9479B50E40CA3984C7B5F /* VaultSyncService.swift */; };
 		8311FE7960C4C5134097CFB6 /* PhotoImportCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 481F91329104415E145EF2DB /* PhotoImportCoordinator.swift */; };
@@ -79,12 +108,17 @@
 		8B797A16637BA6945F4BA116 /* ShareAttachmentPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD682240BC8B36C109AE2E8D /* ShareAttachmentPolicy.swift */; };
 		8D460D315BC7CEBFAC8467D9 /* VaultPrivacyLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E57279C7F43FCF513702B78 /* VaultPrivacyLog.swift */; };
 		8E430D560CC5A4760B8DB9C8 /* MangaGapReportView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D37B44F0A33EBEFD0F93924D /* MangaGapReportView.swift */; };
+		8E5F859E9EA86395C0766226 /* XWebSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE9D52001FEC8B042BF017E8 /* XWebSession.swift */; };
+		8FE6834E4E4CFE17F97C9014 /* HalftoneRose.icon in Resources */ = {isa = PBXBuildFile; fileRef = 9CDBE56AE06070C40BDB18B5 /* HalftoneRose.icon */; };
+		9124236AAC5111E45F15F34C /* OrchidInk.icon in Resources */ = {isa = PBXBuildFile; fileRef = D0D863E92497F02EE6382B5B /* OrchidInk.icon */; };
 		91946C0AD33EB25AF6697570 /* VaultLinkHealthService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7EE23CFB0D520FB4A4A14713 /* VaultLinkHealthService.swift */; };
 		935BD4D9524DB40D24F90EFE /* BitcoinDevKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 152ECFECBFA972F59FFD8160 /* BitcoinDevKit.framework */; };
 		93D3FF7BA9E7AA58C7D30BE8 /* VaultThumbnailCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = D902FEA8B5767FFD370ED4F3 /* VaultThumbnailCache.swift */; };
 		950C02A8D929BACF182B6929 /* BitcoinWalletViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 75A2CE20A1576663BF08A13A /* BitcoinWalletViews.swift */; };
+		97135864425E458E0089FB85 /* WebPageMediaCaptureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F4D11B3B605A27FE247CE02 /* WebPageMediaCaptureTests.swift */; };
 		98111C1FA37E454B74C70647 /* VaultBackupService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F52ECD0A3851BCDCA6875C3 /* VaultBackupService.swift */; };
 		9855A23A79394EAF9ED3CF49 /* MangaSourceDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4DFE5188D2DB1122E641EB52 /* MangaSourceDetailView.swift */; };
+		98F4238DC32DBE497633880B /* SharedContentSniffer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 23FD6F60964C8FCDD0189B2D /* SharedContentSniffer.swift */; };
 		9B6BD05050F606F3D8C1F65A /* VaultApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = FDA3CD6EE2706B823274CD44 /* VaultApp.swift */; };
 		9BFFE05FF9FE45B5868087BF /* MediaPlaybackAudioSessionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F6E2FDA4DB969CFF5A938FE /* MediaPlaybackAudioSessionTests.swift */; };
 		9CA470F240B58BD601073125 /* WebPageArchiveService.swift in Sources */ = {isa = PBXBuildFile; fileRef = DBB5E09E5106FDC7B2290DC0 /* WebPageArchiveService.swift */; };
@@ -93,14 +127,21 @@
 		A249AC57FA9DBD88048E4C4B /* SmartFileNamingService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 72FD2E02897EAF6514BBE963 /* SmartFileNamingService.swift */; };
 		A445D68609675F41799947A6 /* MediaPlaybackAudioSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 125081898F1CE7EBE3329F72 /* MediaPlaybackAudioSession.swift */; };
 		A6B248E779EADBCBDE5386C4 /* TumblrMediaService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6648504D01B728739CB2B87D /* TumblrMediaService.swift */; };
+		A7A88D067FA082C9788E6B20 /* Bloom.icon in Resources */ = {isa = PBXBuildFile; fileRef = C5A82876581A04515624DADA /* Bloom.icon */; };
+		A973686F33B81C7BCFE5D7AB /* XMediaBrowserUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1CE0A0F29A16DC0F131046CF /* XMediaBrowserUITests.swift */; };
 		A9A4C5C8A4536BFCE83DA49E /* ZIPFoundation in Frameworks */ = {isa = PBXBuildFile; productRef = B062AF27D4328A9A5983529B /* ZIPFoundation */; };
+		A9A9D2C73C30847E5282BD83 /* VaultPrivacyLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E57279C7F43FCF513702B78 /* VaultPrivacyLog.swift */; };
+		ABC9C16319E723566AEE3926 /* EmbeddingGemma2Engine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 058E2B7FE8154770D4EB92FA /* EmbeddingGemma2Engine.swift */; };
+		AC09C451AF67FFFE24D02FA5 /* VandaPurple.icon in Resources */ = {isa = PBXBuildFile; fileRef = 8A62097AD82B9135950EA091 /* VandaPurple.icon */; };
 		AF322F1265AA9BA2DDF0AF71 /* VaultDuressPIN.swift in Sources */ = {isa = PBXBuildFile; fileRef = D683B31E5BF594E3D7BAFF35 /* VaultDuressPIN.swift */; };
 		B0295AC4ACA52288C5F15134 /* VaultControlSizing.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02C4B9FA87BB8D5C07096B77 /* VaultControlSizing.swift */; };
+		B135214D98A4D8F26017D420 /* WebPageRichCapture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F80D1DE1A3E53FB10C5A4FA /* WebPageRichCapture.swift */; };
 		B4033F466B2B2E1EC93B058F /* MangaSourceItemDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 799324ED5FE4B5921DAFB594 /* MangaSourceItemDetailView.swift */; };
 		B6766376FF8F037069C9C86D /* ContextStatusTooltip.swift in Sources */ = {isa = PBXBuildFile; fileRef = F6692F0BE11C0CCBFF63A0D9 /* ContextStatusTooltip.swift */; };
 		B8243C388A02793EA1DD0162 /* VaultShareInbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C1DD3986B6F67D7D9BD421B /* VaultShareInbox.swift */; };
 		BB4427D3CE5390A53589E9E7 /* BitcoinDevKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 152ECFECBFA972F59FFD8160 /* BitcoinDevKit.framework */; };
 		BC4DF8EC204B6E097C340379 /* VaultStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 40B0C7D5FB9932B1524459CB /* VaultStore.swift */; };
+		BE64AAD2906B4263223E1BEC /* WebPageArchiveBlocksView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2E411B75B20A90B25F8D52 /* WebPageArchiveBlocksView.swift */; };
 		BF049F44F588575D92F7014C /* SwiftUI.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C50A431A2E26EA60FD169DEF /* SwiftUI.framework */; };
 		BF69AE0187580858975D3D00 /* SMBNetworkClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9270FCFEA2D0460C5BB02D50 /* SMBNetworkClient.swift */; };
 		BF6EB7ECCF777DE8A617C2A0 /* VaultImageLoader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50457945060F4C21B59FDA04 /* VaultImageLoader.swift */; };
@@ -108,25 +149,38 @@
 		C03EFDF4AC9453D6B470CFF3 /* SecureNoteEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD29532C09F354C91939DC9C /* SecureNoteEditorView.swift */; };
 		C2661782432E4377BFEF9BBC /* ReadingActivityWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF03C7C33F9CB1161D497B21 /* ReadingActivityWidget.swift */; };
 		C52A45FF645CE2C422DA3B22 /* VaultSetupView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2CE1D7F98D0B722EB467473D /* VaultSetupView.swift */; };
+		C643A432A4AC9E7C2EC94DBE /* EmbeddingGemma2Model.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47635758D89C23270571EBD6 /* EmbeddingGemma2Model.swift */; };
+		CAE8C6D385044E25BA306351 /* VandaCluster.icon in Resources */ = {isa = PBXBuildFile; fileRef = DEF0C9B579614962B32FEC9F /* VandaCluster.icon */; };
 		CCE51C6FD757D1866CC423AF /* VaultViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE9C77052A270BA135E6A419 /* VaultViewModel.swift */; };
+		CF26971C6BFB2C2B7A35552D /* MarkdownNoteUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A8CCDECE2D1FD389131FA85E /* MarkdownNoteUITests.swift */; };
+		D13DA8C30FE58F687FF8E9BB /* WebPageCaptureScript.swift in Sources */ = {isa = PBXBuildFile; fileRef = A84B1354EB6F9EE8B700A79E /* WebPageCaptureScript.swift */; };
 		D38358143CAE64525CFDF9D8 /* LargeMediaCompressionService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8935D4A6C37C732059150AE5 /* LargeMediaCompressionService.swift */; };
 		D56BFEA2782BE55E9A9EBA3E /* AppIntents.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 9633BADDD935E232E696075B /* AppIntents.framework */; };
 		D5DAFC11498E5B1AF3B2D952 /* ContextQuickActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 98AA703B25F17FA9E64706EF /* ContextQuickActions.swift */; };
 		D67EEBB612D9CF512189518F /* VaultStorageReclaimTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04D8A5DCBFC3E3EA0F6B92F5 /* VaultStorageReclaimTests.swift */; };
+		D6BABB8DD3D103EF43350DD2 /* HalftonePurple.icon in Resources */ = {isa = PBXBuildFile; fileRef = 02292CED7A76CF25369848F6 /* HalftonePurple.icon */; };
 		D6D875B0BFD8B563ED2411D3 /* SMBMountController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 19FD5B6547F272C36DD88C26 /* SMBMountController.swift */; };
 		D9B5C44A96304173272694C2 /* VaultSearchAndPolicyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 832862D8CC167D7ABDD5F709 /* VaultSearchAndPolicyTests.swift */; };
 		DCBDD43E3ADA4FC7600C11C4 /* SMBModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = DF1056CC3083E7D2EDFF483F /* SMBModels.swift */; };
 		E11B09B4BEFE9AC1664CFE83 /* ShareAttachmentPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD682240BC8B36C109AE2E8D /* ShareAttachmentPolicy.swift */; };
+		E1D8B21ECCAB3E05C5E51D40 /* HalftoneOcean.icon in Resources */ = {isa = PBXBuildFile; fileRef = 925E2DBBE1C43B0F9F0C80CA /* HalftoneOcean.icon */; };
 		E25CD93EDC039D4E9F1F2F1B /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E2555C10AFB62CE5BA7A65B /* ShareViewController.swift */; };
+		E40F4E221F855BEAABFA619B /* OrchidSoft.icon in Resources */ = {isa = PBXBuildFile; fileRef = 46AD45F86E030D75D5A13D99 /* OrchidSoft.icon */; };
 		E4FA709D2C3B1318F1F7CF15 /* VaultImageSimilarity.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1700F6D45EACB2E24C99612 /* VaultImageSimilarity.swift */; };
 		E6229D0E2F2D55051E69ACA5 /* ContextSecurityPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB36419E97D619B3DDD72C9E /* ContextSecurityPolicy.swift */; };
 		E77770CEF996CF58DF1AEA1F /* BitcoinWalletTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2E72CCA6BC88311B4A346541 /* BitcoinWalletTests.swift */; };
+		E7FE31EB9DDA1F2D8BB7625B /* Pinwheel.icon in Resources */ = {isa = PBXBuildFile; fileRef = 0420A9D3D992F02D624EBE24 /* Pinwheel.icon */; };
+		EA35C0F48800ADD2CF85EA98 /* MLXNN in Frameworks */ = {isa = PBXBuildFile; productRef = B3DB8C49E5FDD71AD56ABD16 /* MLXNN */; };
 		EDA2F38E351F0E926662F2F3 /* MangaGapDetector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 262077BD5D509005675C0DD3 /* MangaGapDetector.swift */; };
 		EE2FE02580F41C4304B944A1 /* MangaReadingActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 25033E86FFF62FAC7E0868DC /* MangaReadingActivityAttributes.swift */; };
+		EED99330D14D691D7DB7D5C2 /* Tokenizers in Frameworks */ = {isa = PBXBuildFile; productRef = A37763A4C8BF5F0DE2CF980D /* Tokenizers */; };
 		F0E783D95D98E8241DB4F369 /* BitcoinDevKit.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 152ECFECBFA972F59FFD8160 /* BitcoinDevKit.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		F155366CBAA9F8E4C57E3945 /* VaultControlSizingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3C2A731931752148371FB021 /* VaultControlSizingTests.swift */; };
 		F27CC890C4E0A33569A4D94A /* AMSMB2 in Frameworks */ = {isa = PBXBuildFile; productRef = F625F40EE8FB48CF4930684E /* AMSMB2 */; };
+		F31718D6B4352F86F00E0AA3 /* OrchidSoftSparse.icon in Resources */ = {isa = PBXBuildFile; fileRef = C87EB1D47E1BF4904E4265D3 /* OrchidSoftSparse.icon */; };
+		F660BE6BD93BA7A0309680AF /* VaultShareDestinationCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8714146242099A413E027D7D /* VaultShareDestinationCatalog.swift */; };
 		F75FC18BF33D01ECC804FACE /* ContextAppIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 318FB16A2DA69D3D98E88DEB /* ContextAppIntents.swift */; };
+		F7C9BEC7921DBEC4FC31270C /* EmbeddingGemma2Store.swift in Sources */ = {isa = PBXBuildFile; fileRef = 256D57756D17E0C03641D06A /* EmbeddingGemma2Store.swift */; };
 		FA0111452BFFBEA380ACEE34 /* SharedContentSniffer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 23FD6F60964C8FCDD0189B2D /* SharedContentSniffer.swift */; };
 		FC0A868C7C0C72E9141515EA /* MangaSourceRegistry.swift in Sources */ = {isa = PBXBuildFile; fileRef = 25BF920DC2405EF0899F6F79 /* MangaSourceRegistry.swift */; };
 		FC23651CB95482D8B8367B45 /* MangaDexSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A2295210575EC84CDBAD9FE /* MangaDexSource.swift */; };
@@ -139,6 +193,13 @@
 			proxyType = 1;
 			remoteGlobalIDString = D2575BAAA0BEFF41BB28C528;
 			remoteInfo = BitcoinDevKit;
+		};
+		2C8C9FB1B325462BB905DEF6 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = C81ED7BD263DCEAF6F745046 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = E69B365D31C40E4326C38704;
+			remoteInfo = AddToContext;
 		};
 		317CC86479FB8EB8EAD9BD00 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
@@ -185,6 +246,7 @@
 			dstSubfolderSpec = 13;
 			files = (
 				2C965942F2B6C29BB823F0A7 /* StorageShare.appex in Embed Foundation Extensions */,
+				4921BE9FAC607FFB341A7523 /* AddToContext.appex in Embed Foundation Extensions */,
 				79C3890F293298E006D7B71E /* ReadingActivity.appex in Embed Foundation Extensions */,
 			);
 			name = "Embed Foundation Extensions";
@@ -216,19 +278,25 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		02292CED7A76CF25369848F6 /* HalftonePurple.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = HalftonePurple.icon; sourceTree = "<group>"; };
 		02C4B9FA87BB8D5C07096B77 /* VaultControlSizing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultControlSizing.swift; sourceTree = "<group>"; };
+		0420A9D3D992F02D624EBE24 /* Pinwheel.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = Pinwheel.icon; sourceTree = "<group>"; };
 		04D8A5DCBFC3E3EA0F6B92F5 /* VaultStorageReclaimTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultStorageReclaimTests.swift; sourceTree = "<group>"; };
+		058E2B7FE8154770D4EB92FA /* EmbeddingGemma2Engine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmbeddingGemma2Engine.swift; sourceTree = "<group>"; };
 		0679B562FF25695B4E077467 /* VaultHomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultHomeView.swift; sourceTree = "<group>"; };
 		0B70F548534658FBD9DA0596 /* bdkFFI.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = bdkFFI.xcframework; path = Frameworks/bdkFFI.xcframework; sourceTree = "<group>"; };
 		125081898F1CE7EBE3329F72 /* MediaPlaybackAudioSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaPlaybackAudioSession.swift; sourceTree = "<group>"; };
 		152ECFECBFA972F59FFD8160 /* BitcoinDevKit.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = BitcoinDevKit.framework; sourceTree = BUILT_PRODUCTS_DIR; };
 		19FD5B6547F272C36DD88C26 /* SMBMountController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SMBMountController.swift; sourceTree = "<group>"; };
 		1CCA10EA92C22B587AE47608 /* MangaSourceServerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MangaSourceServerTests.swift; sourceTree = "<group>"; };
+		1CE0A0F29A16DC0F131046CF /* XMediaBrowserUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = XMediaBrowserUITests.swift; sourceTree = "<group>"; };
 		1E01AD373F132A9C5E8B2024 /* VaultCryptoTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultCryptoTests.swift; sourceTree = "<group>"; };
+		2100BAFFD2CA02ECED6E85DE /* HalftoneMint.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = HalftoneMint.icon; sourceTree = "<group>"; };
 		21A162C8D909A41F5AD0CE3F /* WaybackMachineService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WaybackMachineService.swift; sourceTree = "<group>"; };
 		23EA28AFEBE284F6F761DCD1 /* VaultStorageReclaimService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultStorageReclaimService.swift; sourceTree = "<group>"; };
 		23FD6F60964C8FCDD0189B2D /* SharedContentSniffer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedContentSniffer.swift; sourceTree = "<group>"; };
 		25033E86FFF62FAC7E0868DC /* MangaReadingActivityAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MangaReadingActivityAttributes.swift; sourceTree = "<group>"; };
+		256D57756D17E0C03641D06A /* EmbeddingGemma2Store.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmbeddingGemma2Store.swift; sourceTree = "<group>"; };
 		25BF920DC2405EF0899F6F79 /* MangaSourceRegistry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MangaSourceRegistry.swift; sourceTree = "<group>"; };
 		262077BD5D509005675C0DD3 /* MangaGapDetector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MangaGapDetector.swift; sourceTree = "<group>"; };
 		265B6B0BF14092577CF77D42 /* VaultFunctionalIntegrityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultFunctionalIntegrityTests.swift; sourceTree = "<group>"; };
@@ -241,9 +309,15 @@
 		2E7C2483293978CDFA210862 /* VoiceMemoService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceMemoService.swift; sourceTree = "<group>"; };
 		2ED20F17D4F2E8468F4F2466 /* ReadingActivity.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ReadingActivity.entitlements; sourceTree = "<group>"; };
 		318FB16A2DA69D3D98E88DEB /* ContextAppIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContextAppIntents.swift; sourceTree = "<group>"; };
+		39DB4685A325D745D15AE0A0 /* AppIconPickerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppIconPickerView.swift; sourceTree = "<group>"; };
 		3C0692705CE0A20281AC93CD /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		3C2A731931752148371FB021 /* VaultControlSizingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultControlSizingTests.swift; sourceTree = "<group>"; };
+		3C9CE749B3E54C2AAC33084C /* HalftoneSunset.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = HalftoneSunset.icon; sourceTree = "<group>"; };
+		3F4D11B3B605A27FE247CE02 /* WebPageMediaCaptureTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebPageMediaCaptureTests.swift; sourceTree = "<group>"; };
 		40B0C7D5FB9932B1524459CB /* VaultStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultStore.swift; sourceTree = "<group>"; };
+		42CF152DD70F5D247878681E /* SocialResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SocialResolver.swift; sourceTree = "<group>"; };
+		46AD45F86E030D75D5A13D99 /* OrchidSoft.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = OrchidSoft.icon; sourceTree = "<group>"; };
+		47635758D89C23270571EBD6 /* EmbeddingGemma2Model.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmbeddingGemma2Model.swift; sourceTree = "<group>"; };
 		481F91329104415E145EF2DB /* PhotoImportCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotoImportCoordinator.swift; sourceTree = "<group>"; };
 		4980C6B04050824A43198B3A /* VaultAppTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = VaultAppTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		4C0A3F513F55AAF9F4CA07C4 /* MangaSourceBrowserView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MangaSourceBrowserView.swift; sourceTree = "<group>"; };
@@ -252,12 +326,15 @@
 		50457945060F4C21B59FDA04 /* VaultImageLoader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultImageLoader.swift; sourceTree = "<group>"; };
 		508CE14B60465CC8990A5EF6 /* BitcoinWalletService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BitcoinWalletService.swift; sourceTree = "<group>"; };
 		5149E03EAAD2CA481DB9487A /* ReadingActivity.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = ReadingActivity.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		541537E217A22453FAEB4D78 /* WebPageMediaCaptureService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebPageMediaCaptureService.swift; sourceTree = "<group>"; };
 		5A2295210575EC84CDBAD9FE /* MangaDexSource.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MangaDexSource.swift; sourceTree = "<group>"; };
 		5CED4747D5F0F93A1524586A /* MediaLinkServices.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaLinkServices.swift; sourceTree = "<group>"; };
 		5DD5A0E887D6A102EB1AA761 /* SocialPostArchiveView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SocialPostArchiveView.swift; sourceTree = "<group>"; };
 		5E36EBFBE85377E5C5A5B134 /* AudioPlayerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioPlayerView.swift; sourceTree = "<group>"; };
+		5F80D1DE1A3E53FB10C5A4FA /* WebPageRichCapture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebPageRichCapture.swift; sourceTree = "<group>"; };
 		5FDABBAE716784144E91BD55 /* VaultApp.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = VaultApp.entitlements; sourceTree = "<group>"; };
 		61314FD70B3CF211486DCF08 /* SocialPostArchiveTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SocialPostArchiveTests.swift; sourceTree = "<group>"; };
+		65B314A06B2BEC9D0A854888 /* ActionIcon.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = ActionIcon.png; sourceTree = "<group>"; };
 		6648504D01B728739CB2B87D /* TumblrMediaService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TumblrMediaService.swift; sourceTree = "<group>"; };
 		6737800EBA3BB6EB8F564C22 /* VaultReadFootprintBisectTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultReadFootprintBisectTests.swift; sourceTree = "<group>"; };
 		67B6556B3A20CA7E4ABB603D /* VaultNoteService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultNoteService.swift; sourceTree = "<group>"; };
@@ -276,48 +353,71 @@
 		73F5BE020056D6E6B919CF73 /* BitcoinDevKit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BitcoinDevKit.swift; sourceTree = "<group>"; };
 		747BE5416521FC0CCD268D21 /* BunkrBrowser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BunkrBrowser.swift; sourceTree = "<group>"; };
 		75A2CE20A1576663BF08A13A /* BitcoinWalletViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BitcoinWalletViews.swift; sourceTree = "<group>"; };
+		76AEF340EFEBFD17478D762B /* VaultSemanticSearch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultSemanticSearch.swift; sourceTree = "<group>"; };
 		799324ED5FE4B5921DAFB594 /* MangaSourceItemDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MangaSourceItemDetailView.swift; sourceTree = "<group>"; };
+		7AF47C77210F874C4A201DA0 /* Blossom.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = Blossom.icon; sourceTree = "<group>"; };
 		7E2555C10AFB62CE5BA7A65B /* ShareViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareViewController.swift; sourceTree = "<group>"; };
 		7E5B55D9AE39C72AD077B8DC /* MangaReadingActivityController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MangaReadingActivityController.swift; sourceTree = "<group>"; };
 		7EE23CFB0D520FB4A4A14713 /* VaultLinkHealthService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultLinkHealthService.swift; sourceTree = "<group>"; };
 		7F52ECD0A3851BCDCA6875C3 /* VaultBackupService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultBackupService.swift; sourceTree = "<group>"; };
 		81519AD503D3CAC63549FEA7 /* FolderSymbols.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = FolderSymbols.json; sourceTree = "<group>"; };
+		82BCB5FB35D28DB982070ED3 /* SemanticSearchStatusPill.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SemanticSearchStatusPill.swift; sourceTree = "<group>"; };
 		832862D8CC167D7ABDD5F709 /* VaultSearchAndPolicyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultSearchAndPolicyTests.swift; sourceTree = "<group>"; };
+		8714146242099A413E027D7D /* VaultShareDestinationCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultShareDestinationCatalog.swift; sourceTree = "<group>"; };
+		88A30A446F6EA0D9E6E10DF7 /* AddToContext.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = AddToContext.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		8935D4A6C37C732059150AE5 /* LargeMediaCompressionService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LargeMediaCompressionService.swift; sourceTree = "<group>"; };
+		8A62097AD82B9135950EA091 /* VandaPurple.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = VandaPurple.icon; sourceTree = "<group>"; };
+		8B56576ECA7C6C550577CCA7 /* ActionIcon@3x.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = "ActionIcon@3x.png"; sourceTree = "<group>"; };
 		8B85C739F908D2A52AC12E8F /* VaultReadStrategyFootprintTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultReadStrategyFootprintTests.swift; sourceTree = "<group>"; };
 		91DCC52B36169DAA329459F4 /* InstagramMediaService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InstagramMediaService.swift; sourceTree = "<group>"; };
+		925E2DBBE1C43B0F9F0C80CA /* HalftoneOcean.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = HalftoneOcean.icon; sourceTree = "<group>"; };
 		9270FCFEA2D0460C5BB02D50 /* SMBNetworkClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SMBNetworkClient.swift; sourceTree = "<group>"; };
 		935EB7A510BEEADA8D6FA731 /* VaultSearchIndex.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultSearchIndex.swift; sourceTree = "<group>"; };
 		93E47FCCAF8D9CA546F1CDD7 /* VaultFileAccess.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultFileAccess.swift; sourceTree = "<group>"; };
 		958E1739B40A183079619357 /* VaultModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultModels.swift; sourceTree = "<group>"; };
 		9633BADDD935E232E696075B /* AppIntents.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AppIntents.framework; path = System/Library/Frameworks/AppIntents.framework; sourceTree = SDKROOT; };
+		96D0B476CC10269637CFCCC2 /* OrchidInkSparse.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = OrchidInkSparse.icon; sourceTree = "<group>"; };
 		96FE37B9F1621614DA3D1352 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		98AA703B25F17FA9E64706EF /* ContextQuickActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContextQuickActions.swift; sourceTree = "<group>"; };
+		9A91A86D045842EB4D5109DC /* HalftoneGraphite.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = HalftoneGraphite.icon; sourceTree = "<group>"; };
 		9C1DD3986B6F67D7D9BD421B /* VaultShareInbox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultShareInbox.swift; sourceTree = "<group>"; };
+		9CDBE56AE06070C40BDB18B5 /* HalftoneRose.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = HalftoneRose.icon; sourceTree = "<group>"; };
 		9D6B0E573087E3B2351A4E65 /* VaultLargeImportMemoryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultLargeImportMemoryTests.swift; sourceTree = "<group>"; };
 		9E57279C7F43FCF513702B78 /* VaultPrivacyLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultPrivacyLog.swift; sourceTree = "<group>"; };
 		9F6E2FDA4DB969CFF5A938FE /* MediaPlaybackAudioSessionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaPlaybackAudioSessionTests.swift; sourceTree = "<group>"; };
+		9F8DDFB222397408852B3CE8 /* SocialPostSourceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SocialPostSourceTests.swift; sourceTree = "<group>"; };
 		A14AA04F1E9BC009E70EBB49 /* ShareExtension.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ShareExtension.entitlements; sourceTree = "<group>"; };
-		A4B4BB2591CED086B10D36EC /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		A84B1354EB6F9EE8B700A79E /* WebPageCaptureScript.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebPageCaptureScript.swift; sourceTree = "<group>"; };
+		A8CCDECE2D1FD389131FA85E /* MarkdownNoteUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownNoteUITests.swift; sourceTree = "<group>"; };
 		A929060268E20B17F4F5FB37 /* VaultBiometrics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultBiometrics.swift; sourceTree = "<group>"; };
 		A9878E53FCF3459584008BE5 /* VaultMediaDownloadService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultMediaDownloadService.swift; sourceTree = "<group>"; };
+		AAAF951E30670B81EC5341AA /* ActionIcon@2x.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = "ActionIcon@2x.png"; sourceTree = "<group>"; };
 		AAC66C0D2D251917B3B4998C /* VaultNoteTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultNoteTests.swift; sourceTree = "<group>"; };
 		ACD81B55A8C0DF8ABC04FEC3 /* LinkRotReportView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinkRotReportView.swift; sourceTree = "<group>"; };
+		ADDD29195DF0358990C64370 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		AF2035EF723429D15FA0AABA /* VaultTranscriptionService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultTranscriptionService.swift; sourceTree = "<group>"; };
+		AF2E411B75B20A90B25F8D52 /* WebPageArchiveBlocksView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebPageArchiveBlocksView.swift; sourceTree = "<group>"; };
 		B25839C87B86883EF17F2700 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		B43E72A89CE7B66DD5B50993 /* VaultPrivacyLogTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultPrivacyLogTests.swift; sourceTree = "<group>"; };
 		B4D4259CC4EF87C05BE66220 /* DocumentReaders.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DocumentReaders.swift; sourceTree = "<group>"; };
 		BD682240BC8B36C109AE2E8D /* ShareAttachmentPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareAttachmentPolicy.swift; sourceTree = "<group>"; };
+		BE9D52001FEC8B042BF017E8 /* XWebSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = XWebSession.swift; sourceTree = "<group>"; };
 		C27C04C87E7B05297B4EDC56 /* VaultCrypto.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultCrypto.swift; sourceTree = "<group>"; };
 		C4738D604651699436375885 /* SMBMountEditorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SMBMountEditorView.swift; sourceTree = "<group>"; };
 		C50A431A2E26EA60FD169DEF /* SwiftUI.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SwiftUI.framework; path = System/Library/Frameworks/SwiftUI.framework; sourceTree = SDKROOT; };
+		C562732F20624CB6C68C575E /* SocialPostSource.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SocialPostSource.swift; sourceTree = "<group>"; };
+		C5A82876581A04515624DADA /* Bloom.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = Bloom.icon; sourceTree = "<group>"; };
+		C5CDFE675B25DA825C4DC7DE /* MarkdownView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownView.swift; sourceTree = "<group>"; };
+		C5E150D90191FADC6997B11C /* TikTokMediaService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TikTokMediaService.swift; sourceTree = "<group>"; };
 		C64502B8CA640CBA53406A7D /* BookArchiveService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookArchiveService.swift; sourceTree = "<group>"; };
 		C6B7BA31732DAD593DF0CD2D /* VaultMotion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultMotion.swift; sourceTree = "<group>"; };
+		C87EB1D47E1BF4904E4265D3 /* OrchidSoftSparse.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = OrchidSoftSparse.icon; sourceTree = "<group>"; };
 		C9263AD37080B9E160B838A8 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		CC20363D35CD678215E8BC31 /* BitcoinWalletScanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BitcoinWalletScanner.swift; sourceTree = "<group>"; };
 		CCD13D649CBA8F9ABABF6A3C /* NativeMangaReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeMangaReader.swift; sourceTree = "<group>"; };
 		CCF9479B50E40CA3984C7B5F /* VaultSyncService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultSyncService.swift; sourceTree = "<group>"; };
 		CE7C8E109BB114DBD9C2C1E8 /* MangaDexSourceClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MangaDexSourceClient.swift; sourceTree = "<group>"; };
+		D0D863E92497F02EE6382B5B /* OrchidInk.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = OrchidInk.icon; sourceTree = "<group>"; };
 		D1700F6D45EACB2E24C99612 /* VaultImageSimilarity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultImageSimilarity.swift; sourceTree = "<group>"; };
 		D37B44F0A33EBEFD0F93924D /* MangaGapReportView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MangaGapReportView.swift; sourceTree = "<group>"; };
 		D683B31E5BF594E3D7BAFF35 /* VaultDuressPIN.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultDuressPIN.swift; sourceTree = "<group>"; };
@@ -326,13 +426,17 @@
 		D97D159F3418156D88315A8F /* WidgetKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WidgetKit.framework; path = System/Library/Frameworks/WidgetKit.framework; sourceTree = SDKROOT; };
 		DB36419E97D619B3DDD72C9E /* ContextSecurityPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContextSecurityPolicy.swift; sourceTree = "<group>"; };
 		DBB5E09E5106FDC7B2290DC0 /* WebPageArchiveService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebPageArchiveService.swift; sourceTree = "<group>"; };
+		DEF0C9B579614962B32FEC9F /* VandaCluster.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = VandaCluster.icon; sourceTree = "<group>"; };
 		DF1056CC3083E7D2EDFF483F /* SMBModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SMBModels.swift; sourceTree = "<group>"; };
 		E50C2BABAFE6CDC22A659025 /* SMBMountStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SMBMountStore.swift; sourceTree = "<group>"; };
 		E518A29CEF833114ECA417D7 /* VaultApp.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = VaultApp.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		E64741138CCE239292AB8685 /* Sakura.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = Sakura.icon; sourceTree = "<group>"; };
 		EBFA254176B38A16A9F24762 /* VaultOCRService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultOCRService.swift; sourceTree = "<group>"; };
+		EEA0F2E529176273DE8A2211 /* XWebSessionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = XWebSessionTests.swift; sourceTree = "<group>"; };
 		EF03C7C33F9CB1161D497B21 /* ReadingActivityWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReadingActivityWidget.swift; sourceTree = "<group>"; };
 		EFB23CB454350D52FF4C10DD /* VaultAppUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = VaultAppUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		F6692F0BE11C0CCBFF63A0D9 /* ContextStatusTooltip.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContextStatusTooltip.swift; sourceTree = "<group>"; };
+		FAF9C2917BEC4E2587D30EF9 /* XMediaBrowser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = XMediaBrowser.swift; sourceTree = "<group>"; };
 		FD29532C09F354C91939DC9C /* SecureNoteEditorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecureNoteEditorView.swift; sourceTree = "<group>"; };
 		FDA3CD6EE2706B823274CD44 /* VaultApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultApp.swift; sourceTree = "<group>"; };
 		FDB176E4C4B95113707E4EA0 /* MangaRateLimiter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MangaRateLimiter.swift; sourceTree = "<group>"; };
@@ -364,6 +468,10 @@
 				935BD4D9524DB40D24F90EFE /* BitcoinDevKit.framework in Frameworks */,
 				A9A4C5C8A4536BFCE83DA49E /* ZIPFoundation in Frameworks */,
 				F27CC890C4E0A33569A4D94A /* AMSMB2 in Frameworks */,
+				80EE6C88EB8A500F90B9845A /* MLX in Frameworks */,
+				EA35C0F48800ADD2CF85EA98 /* MLXNN in Frameworks */,
+				EED99330D14D691D7DB7D5C2 /* Tokenizers in Frameworks */,
+				512473FE59D0408C7A6F15B3 /* OrderedCollections in Frameworks */,
 				D56BFEA2782BE55E9A9EBA3E /* AppIntents.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -396,6 +504,7 @@
 				6E38CE42465363991961F237 /* AppIcon.icon */,
 				C9263AD37080B9E160B838A8 /* Assets.xcassets */,
 				81519AD503D3CAC63549FEA7 /* FolderSymbols.json */,
+				EACB0EA5F932CDCD755F682E /* AlternateIcons */,
 			);
 			path = Resources;
 			sourceTree = "<group>";
@@ -427,7 +536,9 @@
 				E50C2BABAFE6CDC22A659025 /* SMBMountStore.swift */,
 				9270FCFEA2D0460C5BB02D50 /* SMBNetworkClient.swift */,
 				D977E7BCC5595794885C5DDD /* SocialPostArchiveService.swift */,
+				42CF152DD70F5D247878681E /* SocialResolver.swift */,
 				6B46E617FE965629548459EB /* ThreadsMediaService.swift */,
+				C5E150D90191FADC6997B11C /* TikTokMediaService.swift */,
 				6648504D01B728739CB2B87D /* TumblrMediaService.swift */,
 				6B4C7DAA7F100F446035245C /* TweetMetadataService.swift */,
 				2DB6C220229DE0505E6FCAD8 /* VaultBackgroundDownloader.swift */,
@@ -453,6 +564,11 @@
 				2E7C2483293978CDFA210862 /* VoiceMemoService.swift */,
 				21A162C8D909A41F5AD0CE3F /* WaybackMachineService.swift */,
 				DBB5E09E5106FDC7B2290DC0 /* WebPageArchiveService.swift */,
+				A84B1354EB6F9EE8B700A79E /* WebPageCaptureScript.swift */,
+				541537E217A22453FAEB4D78 /* WebPageMediaCaptureService.swift */,
+				5F80D1DE1A3E53FB10C5A4FA /* WebPageRichCapture.swift */,
+				BE9D52001FEC8B042BF017E8 /* XWebSession.swift */,
+				5A2365E8D9DB113C0F4C64C7 /* Semantic */,
 			);
 			path = Services;
 			sourceTree = "<group>";
@@ -487,6 +603,7 @@
 		4B9567E968DDBCC9BC654A61 /* Features */ = {
 			isa = PBXGroup;
 			children = (
+				39DB4685A325D745D15AE0A0 /* AppIconPickerView.swift */,
 				5E36EBFBE85377E5C5A5B134 /* AudioPlayerView.swift */,
 				75A2CE20A1576663BF08A13A /* BitcoinWalletViews.swift */,
 				747BE5416521FC0CCD268D21 /* BunkrBrowser.swift */,
@@ -498,15 +615,19 @@
 				4C0A3F513F55AAF9F4CA07C4 /* MangaSourceBrowserView.swift */,
 				4DFE5188D2DB1122E641EB52 /* MangaSourceDetailView.swift */,
 				799324ED5FE4B5921DAFB594 /* MangaSourceItemDetailView.swift */,
+				C5CDFE675B25DA825C4DC7DE /* MarkdownView.swift */,
 				CCD13D649CBA8F9ABABF6A3C /* NativeMangaReader.swift */,
 				FD29532C09F354C91939DC9C /* SecureNoteEditorView.swift */,
+				82BCB5FB35D28DB982070ED3 /* SemanticSearchStatusPill.swift */,
 				C4738D604651699436375885 /* SMBMountEditorView.swift */,
 				29613D7141F1E0FF2D78EF8F /* SMBRemoteBrowserContent.swift */,
 				5DD5A0E887D6A102EB1AA761 /* SocialPostArchiveView.swift */,
 				0679B562FF25695B4E077467 /* VaultHomeView.swift */,
 				2CE1D7F98D0B722EB467473D /* VaultSetupView.swift */,
 				2C8A728197DC2A1B0382D300 /* VoiceMemoRecorderView.swift */,
+				AF2E411B75B20A90B25F8D52 /* WebPageArchiveBlocksView.swift */,
 				72DD047F5D6F31025C06C2EE /* WebPageArchiveReaderView.swift */,
+				FAF9C2917BEC4E2587D30EF9 /* XMediaBrowser.swift */,
 			);
 			path = Features;
 			sourceTree = "<group>";
@@ -530,6 +651,7 @@
 		587DB26DBEC0FA559F49C367 /* Products */ = {
 			isa = PBXGroup;
 			children = (
+				88A30A446F6EA0D9E6E10DF7 /* AddToContext.appex */,
 				152ECFECBFA972F59FFD8160 /* BitcoinDevKit.framework */,
 				5149E03EAAD2CA481DB9487A /* ReadingActivity.appex */,
 				732B924526FD1DE3FFB2C54C /* StorageShare.appex */,
@@ -540,10 +662,23 @@
 			name = Products;
 			sourceTree = "<group>";
 		};
+		5A2365E8D9DB113C0F4C64C7 /* Semantic */ = {
+			isa = PBXGroup;
+			children = (
+				058E2B7FE8154770D4EB92FA /* EmbeddingGemma2Engine.swift */,
+				47635758D89C23270571EBD6 /* EmbeddingGemma2Model.swift */,
+				256D57756D17E0C03641D06A /* EmbeddingGemma2Store.swift */,
+				76AEF340EFEBFD17478D762B /* VaultSemanticSearch.swift */,
+			);
+			path = Semantic;
+			sourceTree = "<group>";
+		};
 		5E64F38914EE612CE4BE8136 /* VaultAppUITests */ = {
 			isa = PBXGroup;
 			children = (
+				A8CCDECE2D1FD389131FA85E /* MarkdownNoteUITests.swift */,
 				6EE997F74D52136CDCE44E0E /* VaultPresentationUITests.swift */,
+				1CE0A0F29A16DC0F131046CF /* XMediaBrowserUITests.swift */,
 			);
 			path = VaultAppUITests;
 			sourceTree = "<group>";
@@ -564,6 +699,7 @@
 				1CCA10EA92C22B587AE47608 /* MangaSourceServerTests.swift */,
 				9F6E2FDA4DB969CFF5A938FE /* MediaPlaybackAudioSessionTests.swift */,
 				61314FD70B3CF211486DCF08 /* SocialPostArchiveTests.swift */,
+				9F8DDFB222397408852B3CE8 /* SocialPostSourceTests.swift */,
 				67EE5A00F01AE1E43549C914 /* VaultBackupTests.swift */,
 				3C2A731931752148371FB021 /* VaultControlSizingTests.swift */,
 				1E01AD373F132A9C5E8B2024 /* VaultCryptoTests.swift */,
@@ -576,6 +712,8 @@
 				832862D8CC167D7ABDD5F709 /* VaultSearchAndPolicyTests.swift */,
 				04D8A5DCBFC3E3EA0F6B92F5 /* VaultStorageReclaimTests.swift */,
 				68A0A4A84C03C6CFE3B29D0C /* WebPageAndLinkRotTests.swift */,
+				3F4D11B3B605A27FE247CE02 /* WebPageMediaCaptureTests.swift */,
+				EEA0F2E529176273DE8A2211 /* XWebSessionTests.swift */,
 			);
 			path = VaultAppTests;
 			sourceTree = "<group>";
@@ -583,9 +721,10 @@
 		BAD8EA522FFD3D1632655D43 /* ShareExtension */ = {
 			isa = PBXGroup;
 			children = (
-				A4B4BB2591CED086B10D36EC /* Info.plist */,
+				ADDD29195DF0358990C64370 /* Assets.xcassets */,
 				A14AA04F1E9BC009E70EBB49 /* ShareExtension.entitlements */,
 				7E2555C10AFB62CE5BA7A65B /* ShareViewController.swift */,
+				D5CB5571205B5F7C58B897C3 /* ActionIcon */,
 			);
 			path = ShareExtension;
 			sourceTree = "<group>";
@@ -595,6 +734,7 @@
 			children = (
 				709FE2950D838F7A1A8407B7 /* MangaSourceModels.swift */,
 				DF1056CC3083E7D2EDFF483F /* SMBModels.swift */,
+				C562732F20624CB6C68C575E /* SocialPostSource.swift */,
 				958E1739B40A183079619357 /* VaultModels.swift */,
 			);
 			path = Models;
@@ -616,15 +756,49 @@
 			);
 			sourceTree = "<group>";
 		};
+		D5CB5571205B5F7C58B897C3 /* ActionIcon */ = {
+			isa = PBXGroup;
+			children = (
+				65B314A06B2BEC9D0A854888 /* ActionIcon.png */,
+				AAAF951E30670B81EC5341AA /* ActionIcon@2x.png */,
+				8B56576ECA7C6C550577CCA7 /* ActionIcon@3x.png */,
+			);
+			path = ActionIcon;
+			sourceTree = "<group>";
+		};
 		E7E452124AE2B77EAFC25C49 /* Shared */ = {
 			isa = PBXGroup;
 			children = (
 				BD682240BC8B36C109AE2E8D /* ShareAttachmentPolicy.swift */,
 				23FD6F60964C8FCDD0189B2D /* SharedContentSniffer.swift */,
 				9E57279C7F43FCF513702B78 /* VaultPrivacyLog.swift */,
+				8714146242099A413E027D7D /* VaultShareDestinationCatalog.swift */,
 				9C1DD3986B6F67D7D9BD421B /* VaultShareInbox.swift */,
 			);
 			path = Shared;
+			sourceTree = "<group>";
+		};
+		EACB0EA5F932CDCD755F682E /* AlternateIcons */ = {
+			isa = PBXGroup;
+			children = (
+				C5A82876581A04515624DADA /* Bloom.icon */,
+				7AF47C77210F874C4A201DA0 /* Blossom.icon */,
+				9A91A86D045842EB4D5109DC /* HalftoneGraphite.icon */,
+				2100BAFFD2CA02ECED6E85DE /* HalftoneMint.icon */,
+				925E2DBBE1C43B0F9F0C80CA /* HalftoneOcean.icon */,
+				02292CED7A76CF25369848F6 /* HalftonePurple.icon */,
+				9CDBE56AE06070C40BDB18B5 /* HalftoneRose.icon */,
+				3C9CE749B3E54C2AAC33084C /* HalftoneSunset.icon */,
+				D0D863E92497F02EE6382B5B /* OrchidInk.icon */,
+				96D0B476CC10269637CFCCC2 /* OrchidInkSparse.icon */,
+				46AD45F86E030D75D5A13D99 /* OrchidSoft.icon */,
+				C87EB1D47E1BF4904E4265D3 /* OrchidSoftSparse.icon */,
+				0420A9D3D992F02D624EBE24 /* Pinwheel.icon */,
+				E64741138CCE239292AB8685 /* Sakura.icon */,
+				DEF0C9B579614962B32FEC9F /* VandaCluster.icon */,
+				8A62097AD82B9135950EA091 /* VandaPurple.icon */,
+			);
+			path = AlternateIcons;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -692,6 +866,7 @@
 			buildConfigurationList = E92002D310ABFAAB62FA990F /* Build configuration list for PBXNativeTarget "StorageShare" */;
 			buildPhases = (
 				066456ADDC0E7C889A481DDD /* Sources */,
+				320194A135B28CFEF6B0B012 /* Resources */,
 			);
 			buildRules = (
 			);
@@ -722,6 +897,24 @@
 			productReference = 152ECFECBFA972F59FFD8160 /* BitcoinDevKit.framework */;
 			productType = "com.apple.product-type.framework";
 		};
+		E69B365D31C40E4326C38704 /* AddToContext */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = DFB6D5F0538CE3F84045B341 /* Build configuration list for PBXNativeTarget "AddToContext" */;
+			buildPhases = (
+				8A8E44078B6B0C6D66334569 /* Sources */,
+				6EB0FCD5B63FD28CAA100297 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = AddToContext;
+			packageProductDependencies = (
+			);
+			productName = AddToContext;
+			productReference = 88A30A446F6EA0D9E6E10DF7 /* AddToContext.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 		EDB5D8A51636F08361D4F2D1 /* VaultApp */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = 4D2995D91232B0D74D9BB999 /* Build configuration list for PBXNativeTarget "VaultApp" */;
@@ -736,6 +929,7 @@
 			);
 			dependencies = (
 				B64B4B251D7D664FDC7DBC62 /* PBXTargetDependency */,
+				D04F1D339FA96FD8850321FE /* PBXTargetDependency */,
 				3773FC67902442615519B317 /* PBXTargetDependency */,
 				CB9596A9993E277B575577A5 /* PBXTargetDependency */,
 			);
@@ -743,6 +937,10 @@
 			packageProductDependencies = (
 				B062AF27D4328A9A5983529B /* ZIPFoundation */,
 				F625F40EE8FB48CF4930684E /* AMSMB2 */,
+				E960261E19AFFD1BB717FD96 /* MLX */,
+				B3DB8C49E5FDD71AD56ABD16 /* MLXNN */,
+				A37763A4C8BF5F0DE2CF980D /* Tokenizers */,
+				A335C7EF9FB940CE2D668BD8 /* OrderedCollections */,
 			);
 			productName = VaultApp;
 			productReference = E518A29CEF833114ECA417D7 /* VaultApp.app */;
@@ -778,6 +976,10 @@
 						DevelopmentTeam = A792L5W262;
 						ProvisioningStyle = Automatic;
 					};
+					E69B365D31C40E4326C38704 = {
+						DevelopmentTeam = A792L5W262;
+						ProvisioningStyle = Automatic;
+					};
 					EDB5D8A51636F08361D4F2D1 = {
 						DevelopmentTeam = A792L5W262;
 						ProvisioningStyle = Automatic;
@@ -795,6 +997,9 @@
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
 				EED56993523B2059051188AC /* XCRemoteSwiftPackageReference "AMSMB2" */,
+				7CDC601CDD097CAEC0F2A85F /* XCRemoteSwiftPackageReference "mlx-swift" */,
+				263A430850835582EBF5A15D /* XCRemoteSwiftPackageReference "swift-collections" */,
+				009BE6123F8D6951546B9F96 /* XCRemoteSwiftPackageReference "swift-transformers" */,
 				44A1055BF2A16A2DAF39337C /* XCRemoteSwiftPackageReference "ZIPFoundation" */,
 			);
 			preferredProjectObjectVersion = 77;
@@ -805,6 +1010,7 @@
 				D2575BAAA0BEFF41BB28C528 /* BitcoinDevKit */,
 				EDB5D8A51636F08361D4F2D1 /* VaultApp */,
 				58ED1A80393D377706AD48F8 /* StorageShare */,
+				E69B365D31C40E4326C38704 /* AddToContext */,
 				571A95E1517A748269F688D6 /* ReadingActivity */,
 				4C32022F90B0D912843796E7 /* VaultAppTests */,
 				57E0D04AA6C0A1121F750E8E /* VaultAppUITests */,
@@ -819,7 +1025,41 @@
 			files = (
 				3690379A373CE05DDAEB0810 /* AppIcon.icon in Resources */,
 				8B775433A65310A546225597 /* Assets.xcassets in Resources */,
+				A7A88D067FA082C9788E6B20 /* Bloom.icon in Resources */,
+				0144E6822B5C7E0B55BB06A7 /* Blossom.icon in Resources */,
 				75D99896B9DC15E318765CB5 /* FolderSymbols.json in Resources */,
+				024EABD44643886294359919 /* HalftoneGraphite.icon in Resources */,
+				0F6B68005142F4F6FA10AF8D /* HalftoneMint.icon in Resources */,
+				E1D8B21ECCAB3E05C5E51D40 /* HalftoneOcean.icon in Resources */,
+				D6BABB8DD3D103EF43350DD2 /* HalftonePurple.icon in Resources */,
+				8FE6834E4E4CFE17F97C9014 /* HalftoneRose.icon in Resources */,
+				06221EF22EC1D3F29CD324D1 /* HalftoneSunset.icon in Resources */,
+				9124236AAC5111E45F15F34C /* OrchidInk.icon in Resources */,
+				10853C4CDEC917488BB8DB94 /* OrchidInkSparse.icon in Resources */,
+				E40F4E221F855BEAABFA619B /* OrchidSoft.icon in Resources */,
+				F31718D6B4352F86F00E0AA3 /* OrchidSoftSparse.icon in Resources */,
+				E7FE31EB9DDA1F2D8BB7625B /* Pinwheel.icon in Resources */,
+				21FB7C78002FA2170A0DBC41 /* Sakura.icon in Resources */,
+				CAE8C6D385044E25BA306351 /* VandaCluster.icon in Resources */,
+				AC09C451AF67FFFE24D02FA5 /* VandaPurple.icon in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		320194A135B28CFEF6B0B012 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				0AE3D269850CFD03E8348423 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		6EB0FCD5B63FD28CAA100297 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				20D09FECA2283411F2706E9A /* ActionIcon.png in Resources */,
+				5E82154BDB004D74DC635414 /* ActionIcon@2x.png in Resources */,
+				2E09A3FE4E3FBE34B499D7A5 /* ActionIcon@3x.png in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -834,6 +1074,7 @@
 				E25CD93EDC039D4E9F1F2F1B /* ShareViewController.swift in Sources */,
 				863BF0C140EF39F471CE2287 /* SharedContentSniffer.swift in Sources */,
 				8B4E8B2C69DEFDA3A5206F98 /* VaultPrivacyLog.swift in Sources */,
+				36D5B49C75C7DC8D7B4E4B5E /* VaultShareDestinationCatalog.swift in Sources */,
 				45A420B814C5913BF958BD6C /* VaultShareInbox.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -842,7 +1083,9 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				CF26971C6BFB2C2B7A35552D /* MarkdownNoteUITests.swift in Sources */,
 				23613F64783273A9AA82EC54 /* VaultPresentationUITests.swift in Sources */,
+				A973686F33B81C7BCFE5D7AB /* XMediaBrowserUITests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -859,6 +1102,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				43D9C8C71132F67067E1A438 /* AppIconPickerView.swift in Sources */,
 				4771B8F96FC18DE302078354 /* AudioPlayerView.swift in Sources */,
 				6CDD56B5E098BBE273FBADE3 /* BitcoinWalletScanner.swift in Sources */,
 				43AB0C16765743FFF6CEE7CE /* BitcoinWalletService.swift in Sources */,
@@ -872,6 +1116,9 @@
 				4756F6B17955A2B84EF1595A /* ContextSettingsView.swift in Sources */,
 				B6766376FF8F037069C9C86D /* ContextStatusTooltip.swift in Sources */,
 				250A89B6927C74CAD911F6CB /* DocumentReaders.swift in Sources */,
+				ABC9C16319E723566AEE3926 /* EmbeddingGemma2Engine.swift in Sources */,
+				C643A432A4AC9E7C2EC94DBE /* EmbeddingGemma2Model.swift in Sources */,
+				F7C9BEC7921DBEC4FC31270C /* EmbeddingGemma2Store.swift in Sources */,
 				63282B912C6E7A9265C3B289 /* InstagramMediaService.swift in Sources */,
 				D38358143CAE64525CFDF9D8 /* LargeMediaCompressionService.swift in Sources */,
 				8722BAF8064D087F787CE531 /* LinkRotReportView.swift in Sources */,
@@ -889,6 +1136,7 @@
 				B4033F466B2B2E1EC93B058F /* MangaSourceItemDetailView.swift in Sources */,
 				7DF26EF53816FAE5575476BA /* MangaSourceModels.swift in Sources */,
 				FC0A868C7C0C72E9141515EA /* MangaSourceRegistry.swift in Sources */,
+				75B0FB2866DA01FDEAA28959 /* MarkdownView.swift in Sources */,
 				4465A8DD0C08B7F0D4D6C27D /* MediaLinkServices.swift in Sources */,
 				A445D68609675F41799947A6 /* MediaPlaybackAudioSession.swift in Sources */,
 				5BE429C2D5B253CACBA62E49 /* NativeMangaReader.swift in Sources */,
@@ -900,12 +1148,16 @@
 				BF69AE0187580858975D3D00 /* SMBNetworkClient.swift in Sources */,
 				6F63A74D621C5DCC3BC8053D /* SMBRemoteBrowserContent.swift in Sources */,
 				C03EFDF4AC9453D6B470CFF3 /* SecureNoteEditorView.swift in Sources */,
+				02F98E6D60992572584E8199 /* SemanticSearchStatusPill.swift in Sources */,
 				E11B09B4BEFE9AC1664CFE83 /* ShareAttachmentPolicy.swift in Sources */,
 				FA0111452BFFBEA380ACEE34 /* SharedContentSniffer.swift in Sources */,
 				A249AC57FA9DBD88048E4C4B /* SmartFileNamingService.swift in Sources */,
 				6B522DBFAEA3F724FC7C15F7 /* SocialPostArchiveService.swift in Sources */,
 				67C0F957CA6B7A1C991C3AFE /* SocialPostArchiveView.swift in Sources */,
+				31FF6A2E027D4D2D2271CAB5 /* SocialPostSource.swift in Sources */,
+				19990599B59D2C7FE3225B36 /* SocialResolver.swift in Sources */,
 				2B6C2DBDE90140EA3D2301B3 /* ThreadsMediaService.swift in Sources */,
+				53D2BBEF348586C6FD17E16A /* TikTokMediaService.swift in Sources */,
 				A6B248E779EADBCBDE5386C4 /* TumblrMediaService.swift in Sources */,
 				197050DC53D7C7A88BCE8219 /* TweetMetadataService.swift in Sources */,
 				9B6BD05050F606F3D8C1F65A /* VaultApp.swift in Sources */,
@@ -927,7 +1179,9 @@
 				450A7FFC4313F87FF0B29144 /* VaultOCRService.swift in Sources */,
 				8D460D315BC7CEBFAC8467D9 /* VaultPrivacyLog.swift in Sources */,
 				40D4E01640E59327E781AE71 /* VaultSearchIndex.swift in Sources */,
+				5E1EBCD6959BD539F506A963 /* VaultSemanticSearch.swift in Sources */,
 				C52A45FF645CE2C422DA3B22 /* VaultSetupView.swift in Sources */,
+				37EF14F17E071D6EAF7011E7 /* VaultShareDestinationCatalog.swift in Sources */,
 				B8243C388A02793EA1DD0162 /* VaultShareInbox.swift in Sources */,
 				81097F113BF625B55F524904 /* VaultStorageReclaimService.swift in Sources */,
 				BC4DF8EC204B6E097C340379 /* VaultStore.swift in Sources */,
@@ -939,8 +1193,27 @@
 				7AF0059F5F1863D1757A069C /* VoiceMemoRecorderView.swift in Sources */,
 				48C03AAEF1D2B4151DA518BD /* VoiceMemoService.swift in Sources */,
 				2258AD72F2F3F1BE5042FD57 /* WaybackMachineService.swift in Sources */,
+				BE64AAD2906B4263223E1BEC /* WebPageArchiveBlocksView.swift in Sources */,
 				0D4D5A8213DE9ACA186212B1 /* WebPageArchiveReaderView.swift in Sources */,
 				9CA470F240B58BD601073125 /* WebPageArchiveService.swift in Sources */,
+				D13DA8C30FE58F687FF8E9BB /* WebPageCaptureScript.swift in Sources */,
+				7D6226026078ABCB5632F1DA /* WebPageMediaCaptureService.swift in Sources */,
+				B135214D98A4D8F26017D420 /* WebPageRichCapture.swift in Sources */,
+				10F29D9D9A7759DFFAE6E27F /* XMediaBrowser.swift in Sources */,
+				8E5F859E9EA86395C0766226 /* XWebSession.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		8A8E44078B6B0C6D66334569 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				4860D3536238C31E30C63839 /* ShareAttachmentPolicy.swift in Sources */,
+				78389284EB0128126CC47270 /* ShareViewController.swift in Sources */,
+				98F4238DC32DBE497633880B /* SharedContentSniffer.swift in Sources */,
+				A9A9D2C73C30847E5282BD83 /* VaultPrivacyLog.swift in Sources */,
+				F660BE6BD93BA7A0309680AF /* VaultShareDestinationCatalog.swift in Sources */,
+				48D7D1C7D5B8C76E801699BE /* VaultShareInbox.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -952,6 +1225,7 @@
 				24A98F90DCF31238B8F656F2 /* MangaSourceServerTests.swift in Sources */,
 				9BFFE05FF9FE45B5868087BF /* MediaPlaybackAudioSessionTests.swift in Sources */,
 				BFB1CC328CDEE4A36991A1E4 /* SocialPostArchiveTests.swift in Sources */,
+				70B3F15EE55914C5AC09A987 /* SocialPostSourceTests.swift in Sources */,
 				77B4A953903A25458209AE6F /* VaultBackupTests.swift in Sources */,
 				F155366CBAA9F8E4C57E3945 /* VaultControlSizingTests.swift in Sources */,
 				6E613197F430FEB7A2359E91 /* VaultCryptoTests.swift in Sources */,
@@ -964,6 +1238,8 @@
 				D9B5C44A96304173272694C2 /* VaultSearchAndPolicyTests.swift in Sources */,
 				D67EEBB612D9CF512189518F /* VaultStorageReclaimTests.swift in Sources */,
 				855A6E587ACFD54991BDF4E8 /* WebPageAndLinkRotTests.swift in Sources */,
+				97135864425E458E0089FB85 /* WebPageMediaCaptureTests.swift in Sources */,
+				3DFB8D4F08CC7D614EE96FB2 /* XWebSessionTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -997,6 +1273,11 @@
 			isa = PBXTargetDependency;
 			target = D2575BAAA0BEFF41BB28C528 /* BitcoinDevKit */;
 			targetProxy = 97C36EFC5709A3793D0DE5DC /* PBXContainerItemProxy */;
+		};
+		D04F1D339FA96FD8850321FE /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = E69B365D31C40E4326C38704 /* AddToContext */;
+			targetProxy = 2C8C9FB1B325462BB905DEF6 /* PBXContainerItemProxy */;
 		};
 		E02639DE9BD10BEE2C542705 /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
@@ -1036,6 +1317,7 @@
 		2619D6485E27E1A17C61F265 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES = "OrchidSoft OrchidSoftSparse OrchidInk OrchidInkSparse VandaPurple VandaCluster Blossom Sakura Pinwheel Bloom HalftonePurple HalftoneOcean HalftoneSunset HalftoneMint HalftoneGraphite HalftoneRose";
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = VaultApp/VaultApp.entitlements;
@@ -1054,6 +1336,28 @@
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Debug;
+		};
+		3456CC7E01410DBFABB54B19 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = ShareExtension/ShareExtension.entitlements;
+				CURRENT_PROJECT_VERSION = 7;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "ShareExtension/InstantAction-Info.plist";
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.bryce.vault.Files;
+				PRODUCT_NAME = AddToContext;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
 		};
 		7E9A412C8E3549241D366B56 /* Debug */ = {
 			isa = XCBuildConfiguration;
@@ -1259,6 +1563,7 @@
 		B8148009C0499934FDE973E5 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = ShareExtension/ShareExtension.entitlements;
 				CURRENT_PROJECT_VERSION = 7;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -1272,6 +1577,28 @@
 				MARKETING_VERSION = 1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.bryce.vault.ShareExtension;
 				PRODUCT_NAME = StorageShare;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		BA447C154F15156D56D9303C /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = ShareExtension/ShareExtension.entitlements;
+				CURRENT_PROJECT_VERSION = 7;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "ShareExtension/InstantAction-Info.plist";
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.bryce.vault.Files;
+				PRODUCT_NAME = AddToContext;
 				SDKROOT = iphoneos;
 				SKIP_INSTALL = YES;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -1299,6 +1626,7 @@
 		F1B9D899312130D9FFBB86E2 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = ShareExtension/ShareExtension.entitlements;
 				CURRENT_PROJECT_VERSION = 7;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -1351,6 +1679,7 @@
 		F6FA3B0C8458F2A9F5F43CBE /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES = "OrchidSoft OrchidSoftSparse OrchidInk OrchidInkSparse VandaPurple VandaCluster Blossom Sakura Pinwheel Bloom HalftonePurple HalftoneOcean HalftoneSunset HalftoneMint HalftoneGraphite HalftoneRose";
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = VaultApp/VaultApp.entitlements;
@@ -1448,6 +1777,15 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
 		};
+		DFB6D5F0538CE3F84045B341 /* Build configuration list for PBXNativeTarget "AddToContext" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				BA447C154F15156D56D9303C /* Debug */,
+				3456CC7E01410DBFABB54B19 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
 		E92002D310ABFAAB62FA990F /* Build configuration list for PBXNativeTarget "StorageShare" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
@@ -1469,12 +1807,36 @@
 /* End XCConfigurationList section */
 
 /* Begin XCRemoteSwiftPackageReference section */
+		009BE6123F8D6951546B9F96 /* XCRemoteSwiftPackageReference "swift-transformers" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/huggingface/swift-transformers";
+			requirement = {
+				kind = exactVersion;
+				version = 1.3.5;
+			};
+		};
+		263A430850835582EBF5A15D /* XCRemoteSwiftPackageReference "swift-collections" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/apple/swift-collections.git";
+			requirement = {
+				kind = exactVersion;
+				version = 1.3.0;
+			};
+		};
 		44A1055BF2A16A2DAF39337C /* XCRemoteSwiftPackageReference "ZIPFoundation" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/weichsel/ZIPFoundation.git";
 			requirement = {
 				kind = upToNextMajorVersion;
 				minimumVersion = 0.9.20;
+			};
+		};
+		7CDC601CDD097CAEC0F2A85F /* XCRemoteSwiftPackageReference "mlx-swift" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/ml-explore/mlx-swift";
+			requirement = {
+				kind = exactVersion;
+				version = 0.32.3;
 			};
 		};
 		EED56993523B2059051188AC /* XCRemoteSwiftPackageReference "AMSMB2" */ = {
@@ -1488,10 +1850,30 @@
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
+		A335C7EF9FB940CE2D668BD8 /* OrderedCollections */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 263A430850835582EBF5A15D /* XCRemoteSwiftPackageReference "swift-collections" */;
+			productName = OrderedCollections;
+		};
+		A37763A4C8BF5F0DE2CF980D /* Tokenizers */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 009BE6123F8D6951546B9F96 /* XCRemoteSwiftPackageReference "swift-transformers" */;
+			productName = Tokenizers;
+		};
 		B062AF27D4328A9A5983529B /* ZIPFoundation */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = 44A1055BF2A16A2DAF39337C /* XCRemoteSwiftPackageReference "ZIPFoundation" */;
 			productName = ZIPFoundation;
+		};
+		B3DB8C49E5FDD71AD56ABD16 /* MLXNN */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 7CDC601CDD097CAEC0F2A85F /* XCRemoteSwiftPackageReference "mlx-swift" */;
+			productName = MLXNN;
+		};
+		E960261E19AFFD1BB717FD96 /* MLX */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 7CDC601CDD097CAEC0F2A85F /* XCRemoteSwiftPackageReference "mlx-swift" */;
+			productName = MLX;
 		};
 		F625F40EE8FB48CF4930684E /* AMSMB2 */ = {
 			isa = XCSwiftPackageProductDependency;

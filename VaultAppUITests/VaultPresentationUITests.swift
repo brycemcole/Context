@@ -57,7 +57,7 @@ final class VaultPresentationUITests: XCTestCase {
             app.launchEnvironment["UI_TEST_LINKEEPER_EXPORT"] = "date - [Saved test link](https://example.com/test-import)"
         }
         app.launch()
-        XCTAssertTrue(app.navigationBars["context"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.navigationBars["Browse"].waitForExistence(timeout: 8))
     }
 
     func testFileSystemAndContextPillsShareTheLibraryBar() {
@@ -127,6 +127,93 @@ final class VaultPresentationUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS[c] %@", "Linkeeper")).firstMatch.waitForExistence(timeout: 5))
     }
 
+    @MainActor
+    func testTumblrLoginOpensFromSettings() {
+        app.buttons["Storage options"].tap()
+        let settings = app.buttons["Settings & Storage Health"]
+        for _ in 0..<6 where !settings.isHittable { app.swipeUp() }
+        settings.tap()
+        let login = app.buttons["Sign In to Tumblr"]
+        for _ in 0..<8 where !login.isHittable { app.swipeUp() }
+        XCTAssertTrue(login.waitForExistence(timeout: 5))
+        login.tap()
+        XCTAssertTrue(app.navigationBars["Tumblr"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.webViews.firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["Sign Out"].exists)
+    }
+
+    @MainActor
+    func testInstagramAuthorOpensProfileAndOffersPostArchive() {
+        app.terminate()
+        app.launchArguments = ["-ui-testing-content"]
+        app.launchEnvironment["UI_TEST_SOCIAL_POST"] = "1"
+        app.launchEnvironment["UI_TEST_INSTAGRAM_PROFILE"] = "1"
+        app.launch()
+        let post = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "Social Fixture")).firstMatch
+        XCTAssertTrue(post.waitForExistence(timeout: 10))
+        post.tap()
+        let author = app.buttons["social.instagramAuthor"]
+        XCTAssertTrue(author.waitForExistence(timeout: 10))
+        author.tap()
+        XCTAssertTrue(app.navigationBars["@socialfixture"].waitForExistence(timeout: 10))
+        let link = app.webViews.links["Fixture Instagram post"]
+        XCTAssertTrue(link.waitForExistence(timeout: 10))
+        link.tap()
+        XCTAssertTrue(app.buttons["instagram.archivePost"].waitForExistence(timeout: 10))
+    }
+
+    @MainActor
+    func testTumblrAuthorOpensGalleryAndFiltersMedia() {
+        app.terminate()
+        app.launchArguments = ["-ui-testing-content"]
+        app.launchEnvironment["UI_TEST_SOCIAL_POST"] = "1"
+        app.launchEnvironment["UI_TEST_SOCIAL_PLATFORM"] = "Tumblr"
+        app.launchEnvironment["UI_TEST_TUMBLR_GALLERY"] = "1"
+        app.launch()
+        let post = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "Social Fixture")).firstMatch
+        XCTAssertTrue(post.waitForExistence(timeout: 10))
+        post.tap()
+        let author = app.buttons["social.tumblrAuthor"]
+        XCTAssertTrue(author.waitForExistence(timeout: 10))
+        author.tap()
+        XCTAssertTrue(app.navigationBars["@socialfixture"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons.matching(identifier: "tumblr.media.100001.fixture.jpg").firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["Video"].exists)
+        app.buttons["Videos"].tap()
+        XCTAssertFalse(app.buttons["tumblr.media.100001.fixture.jpg"].exists)
+        XCTAssertTrue(app.buttons["Video"].exists)
+    }
+
+    @MainActor
+    func testTumblrGalleryTapAndOriginalFilter() {
+        app.terminate()
+        app.launchArguments = ["-ui-testing-content"]
+        app.launchEnvironment["UI_TEST_SOCIAL_POST"] = "1"
+        app.launchEnvironment["UI_TEST_SOCIAL_PLATFORM"] = "Tumblr"
+        app.launchEnvironment["UI_TEST_TUMBLR_GALLERY"] = "1"
+        app.launch()
+        let post = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "Social Fixture")).firstMatch
+        XCTAssertTrue(post.waitForExistence(timeout: 10))
+        post.tap()
+        let author = app.buttons["social.tumblrAuthor"]
+        XCTAssertTrue(author.waitForExistence(timeout: 10))
+        author.tap()
+        let second = app.buttons["tumblr.media.100002.second.jpg"]
+        XCTAssertTrue(second.waitForExistence(timeout: 10))
+        second.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.8)).tap()
+        XCTAssertTrue(app.staticTexts["Second unique post"].waitForExistence(timeout: 5))
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        app.buttons["tumblr.media.100001.fixture.jpg"].tap()
+        XCTAssertTrue(app.staticTexts["Original artist caption"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Reblog comment"].exists)
+        XCTAssertTrue(app.buttons["Originally posted by @originalartist"].exists)
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        app.buttons["Gallery options"].tap()
+        app.buttons["Original Posts Only"].tap()
+        XCTAssertFalse(app.buttons["tumblr.media.100001.fixture.jpg"].exists)
+        XCTAssertTrue(app.buttons["tumblr.media.100002.second.jpg"].exists)
+    }
+
     func testSettingsOffersLinkeeperImportAndOfflinePages() {
         app.buttons["Storage options"].tap()
         let settings = app.buttons["Settings & Storage Health"]
@@ -147,6 +234,9 @@ final class VaultPresentationUITests: XCTestCase {
     }
 
     func testSearchShowsInlineFiltersOnlyAfterTyping() {
+        let barSearch = app.navigationBars["context"].buttons["Search"]
+        XCTAssertTrue(barSearch.waitForExistence(timeout: 5))
+        barSearch.tap()
         let search = app.searchFields.firstMatch
         XCTAssertTrue(search.waitForExistence(timeout: 5))
         search.tap()
@@ -202,7 +292,7 @@ final class VaultPresentationUITests: XCTestCase {
 
     func testPhotosImportsMultipleFileBackedAssets() throws {
         openAddMenu()
-        app.buttons["Add Photos or Videos"].tap()
+        app.buttons["Photos or Videos"].tap()
         let cells = app.images.matching(identifier: "PXGGridLayout-Info")
         guard cells.element(boundBy: 2).waitForExistence(timeout: 10) else {
             throw XCTSkip("Seed at least three Simulator Photos assets with simctl addmedia")
@@ -225,11 +315,11 @@ final class VaultPresentationUITests: XCTestCase {
 
     func testAddPhotosAndVideosPresentsSystemPicker() {
         openAddMenu()
-        app.buttons["Add Photos or Videos"].tap()
+        app.buttons["Photos or Videos"].tap()
         XCTAssertTrue(
             app.navigationBars["Photos"].waitForExistence(timeout: 8)
                 || app.otherElements["PhotosPickerView"].waitForExistence(timeout: 2),
-            "Tapping Add Photos or Videos should present the system Photos picker."
+            "Tapping Photos or Videos should present the system Photos picker."
         )
     }
 
@@ -295,10 +385,6 @@ final class VaultPresentationUITests: XCTestCase {
         link.tap()
 
         XCTAssertTrue(app.navigationBars["Bunkr"].waitForExistence(timeout: 8))
-        XCTAssertTrue(
-            app.staticTexts["Tap to view and swipe through the album. Touch and hold for save, folders, and favorites."]
-                .waitForExistence(timeout: 5)
-        )
         XCTAssertFalse(app.buttons["Close Viewer"].exists, "Bunkr media must browse in place instead of a modal sheet.")
 
         let attachment = XCTAttachment(screenshot: app.screenshot())
@@ -308,6 +394,63 @@ final class VaultPresentationUITests: XCTestCase {
 
         app.navigationBars["Bunkr"].buttons.element(boundBy: 0).tap()
         XCTAssertTrue(app.navigationBars["context"].waitForExistence(timeout: 5))
+    }
+
+    func testSocialArchiveRetryShowsSourceFailure() {
+        app.terminate()
+        app = XCUIApplication()
+        app.launchArguments = ["-ui-testing-content"]
+        app.launchEnvironment["UI_TEST_BUNKR_ALBUM_URL"] = "https://x.com/context-ui-test/status/0"
+        app.launch()
+        XCTAssertTrue(app.navigationBars["context"].waitForExistence(timeout: 8))
+
+        let link = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Bunkr Album Fixture'")).firstMatch
+        XCTAssertTrue(link.waitForExistence(timeout: 8))
+        link.tap()
+
+        let unavailable = app.staticTexts["Archive Unavailable"]
+        XCTAssertTrue(unavailable.waitForExistence(timeout: 45), app.debugDescription)
+        let failure = app.staticTexts.containing(NSPredicate(format: "label CONTAINS[c] %@", "didn’t return the post")).firstMatch
+        XCTAssertTrue(failure.waitForExistence(timeout: 5), app.debugDescription)
+
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = "Social archive source failure"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    func testLibraryToolbarSurvivesOpeningPostFromSearch() {
+        app.terminate()
+        app = XCUIApplication()
+        app.launchArguments = ["-ui-testing-content"]
+        app.launchEnvironment["UI_TEST_SOCIAL_POST"] = "1"
+        app.launch()
+        XCTAssertTrue(app.navigationBars["context"].waitForExistence(timeout: 8))
+
+        let search = app.searchFields.firstMatch
+        let barSearch = app.navigationBars["context"].buttons["Search"]
+        if barSearch.exists { barSearch.tap() } else { search.tap() }
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.typeText("Social")
+
+        let post = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Social Fixture'")).firstMatch
+        XCTAssertTrue(post.waitForExistence(timeout: 8), app.debugDescription)
+        post.tap()
+
+        let media = app.buttons["Archived image"].firstMatch
+        XCTAssertTrue(media.waitForExistence(timeout: 10), app.debugDescription)
+        media.tap()
+        let closeViewer = app.buttons["Close Viewer"]
+        XCTAssertTrue(closeViewer.waitForExistence(timeout: 5), app.debugDescription)
+        closeViewer.tap()
+
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(search.waitForExistence(timeout: 5), app.debugDescription)
+        app.navigationBars["context"].buttons["Close Search"].tap()
+
+        let bar = app.navigationBars["context"]
+        XCTAssertTrue(bar.buttons["Storage options"].waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(bar.buttons["Search"].exists || search.exists, app.debugDescription)
     }
 
     func testBunkrGridTapOpensTheTappedItem() {
@@ -389,8 +532,18 @@ final class VaultPresentationUITests: XCTestCase {
         networkFolder.tap()
         XCTAssertTrue(app.navigationBars["Network Anime"].waitForExistence(timeout: 4))
         XCTAssertTrue(app.descendants(matching: .any)["SMBItemList"].waitForExistence(timeout: 3))
-        XCTAssertTrue(app.buttons["Folder, Season 1"].exists)
-        XCTAssertTrue(app.buttons["Episode 1.mkv"].exists)
+        XCTAssertTrue(app.staticTexts["Season 1"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.staticTexts["The Hidden Archive"].exists)
+
+        let search = app.textFields["SMBFolderSearch"]
+        search.tap()
+        search.typeText("Hidden Archive")
+        XCTAssertTrue(app.staticTexts["The Hidden Archive"].waitForExistence(timeout: 3))
+        XCTAssertFalse(app.staticTexts["Season 1"].exists)
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = "SMB search matches displayed media title"
+        attachment.lifetime = .keepAlways
+        add(attachment)
 
         app.buttons["Storage options"].tap()
         XCTAssertTrue(app.buttons["Refresh SMB"].waitForExistence(timeout: 3))
@@ -444,9 +597,7 @@ final class VaultPresentationUITests: XCTestCase {
         launchContentFixture()
         let series = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Series'")).firstMatch
         series.tap()
-        XCTAssertFalse(app.otherElements["FolderSubfolderPillBar"].exists, "Opening a folder must not promote its children into the parent row.")
-        XCTAssertTrue(series.waitForExistence(timeout: 3))
-        series.tap()
+        XCTAssertFalse(app.scrollViews["FolderPillBar"].exists, "The parent row must disappear inside a folder.")
 
         let subfolderBar = app.scrollViews["FolderSubfolderPillBar"]
         XCTAssertTrue(subfolderBar.waitForExistence(timeout: 3))
@@ -456,10 +607,14 @@ final class VaultPresentationUITests: XCTestCase {
         XCTAssertTrue(volume2.exists)
         XCTAssertTrue(app.buttons["Back"].exists)
         volume1.tap()
-        XCTAssertTrue(subfolderBar.buttons["Volume 2"].exists, "Sibling subfolders should remain visible within their own row.")
-        XCTAssertFalse(app.scrollViews["FolderPillBar"].buttons["Volume 1"].exists, "Nested folders must never appear in the parent row.")
+        XCTAssertTrue(app.navigationBars["Volume 1"].waitForExistence(timeout: 4))
+        XCTAssertFalse(app.buttons["Volume 2"].exists, "Sibling folders must disappear when entering a folder.")
+        XCTAssertFalse(app.scrollViews["FolderPillBar"].exists)
         app.buttons["Back"].tap()
-        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Series'")).firstMatch.exists)
+        XCTAssertTrue(app.navigationBars["Series"].waitForExistence(timeout: 4))
+        XCTAssertTrue(subfolderBar.buttons["Volume 2"].waitForExistence(timeout: 3))
+        app.buttons["Back"].tap()
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Series'")).firstMatch.waitForExistence(timeout: 3))
     }
 
     func testFolderPillScrollerStopsAtLastRealPillWithoutTrailingBlankPage() {
@@ -517,7 +672,7 @@ final class VaultPresentationUITests: XCTestCase {
         app.swipeUp()
         XCTAssertFalse(all.isHittable)
         XCTAssertTrue(app.navigationBars["context"].isHittable)
-        XCTAssertTrue(app.searchFields.firstMatch.isHittable)
+        XCTAssertTrue(app.navigationBars["context"].buttons["Search"].isHittable)
         let attachment = XCTAttachment(screenshot: app.screenshot())
         attachment.lifetime = .keepAlways
         add(attachment)
@@ -535,7 +690,6 @@ final class VaultPresentationUITests: XCTestCase {
         XCTAssertFalse(row.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Hidden Archive'")).firstMatch.exists)
         all.tap(withNumberOfTaps: 3, numberOfTouches: 1)
         XCTAssertTrue(row.waitForExistence(timeout: 4))
-        XCTAssertTrue(row.buttons["Favorites"].exists)
         let hidden = row.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Hidden Archive'")).firstMatch
         XCTAssertTrue(hidden.waitForExistence(timeout: 4))
         hidden.tap()
@@ -551,13 +705,10 @@ final class VaultPresentationUITests: XCTestCase {
         let series = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Series'" )).firstMatch
         XCTAssertTrue(series.waitForExistence(timeout: 4))
         series.tap()
-        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Series'" )).firstMatch.tap()
-
         let subfolders = app.scrollViews["FolderSubfolderPillBar"]
         XCTAssertTrue(subfolders.waitForExistence(timeout: 3))
-        subfolders.buttons["Volume 1"].tap()
-        XCTAssertTrue(app.navigationBars["Volume 1"].waitForExistence(timeout: 4))
         XCTAssertTrue(subfolders.buttons["Volume 2"].exists)
+        app.buttons["Back"].tap()
 
         let primary = app.scrollViews["FolderPillBar"]
         primary.swipeLeft()
@@ -567,10 +718,10 @@ final class VaultPresentationUITests: XCTestCase {
 
         let unlockPrompt = app.alerts["Unlock Locked Vault"]
         XCTAssertTrue(unlockPrompt.waitForExistence(timeout: 3))
-        XCTAssertTrue(app.scrollViews["FolderSubfolderPillBar"].exists, "Pending authentication must preserve the expanded subfolder row.")
+        XCTAssertTrue(primary.exists, "Pending authentication must preserve the current row.")
         unlockPrompt.buttons["Cancel"].tap()
-        XCTAssertTrue(app.navigationBars["Volume 1"].exists)
-        XCTAssertTrue(app.scrollViews["FolderSubfolderPillBar"].buttons["Volume 2"].exists)
+        XCTAssertTrue(primary.exists)
+        XCTAssertFalse(app.scrollViews["FolderSubfolderPillBar"].exists)
     }
 
     func testMediaViewerExposesContrastSafePagingAndActions() {
@@ -597,7 +748,12 @@ final class VaultPresentationUITests: XCTestCase {
         let video = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Compression Sample'")).firstMatch
         XCTAssertTrue(video.waitForExistence(timeout: 4))
         video.tap()
+        let play = app.buttons["Play Video"]
+        XCTAssertTrue(play.waitForExistence(timeout: 4), "Videos open to a poster with a play button")
+        play.tap()
         XCTAssertTrue(app.staticTexts["Preparing playback…"].waitForExistence(timeout: 2))
+        app.buttons["ClosePlayback"].tap()
+        XCTAssertTrue(play.waitForExistence(timeout: 4))
         app.buttons["Close Viewer"].tap()
         let photo = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Page 1'")).firstMatch
         XCTAssertTrue(photo.waitForExistence(timeout: 2))
@@ -609,6 +765,46 @@ final class VaultPresentationUITests: XCTestCase {
         )
         XCTAssertEqual(XCTWaiter.wait(for: [interrupted], timeout: 8), .timedOut)
         XCTAssertFalse(app.alerts.firstMatch.exists)
+    }
+
+    func testVideoPlaysInCustomPlayerWithScrubberAndOneTapFavorite() {
+        app.terminate()
+        app = XCUIApplication()
+        app.launchArguments = ["-ui-testing-content"]
+        app.launchEnvironment["UI_TEST_VIDEO_MENU"] = "1"
+        app.launch()
+        XCTAssertTrue(app.navigationBars["context"].waitForExistence(timeout: 8))
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Series'")).firstMatch.tap()
+
+        let photo = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Page 1'")).firstMatch
+        XCTAssertTrue(photo.waitForExistence(timeout: 4))
+        photo.tap()
+        let photoFavorite = app.buttons["Add to Favorites"].firstMatch
+        XCTAssertTrue(photoFavorite.waitForExistence(timeout: 4), "Favorite is a one-tap toolbar button in the photo viewer")
+        photoFavorite.tap()
+        XCTAssertTrue(app.buttons["Remove from Favorites"].firstMatch.waitForExistence(timeout: 2))
+        app.buttons["Remove from Favorites"].firstMatch.tap()
+        app.buttons["Close Viewer"].tap()
+
+        let video = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Compression Sample'")).firstMatch
+        XCTAssertTrue(video.waitForExistence(timeout: 4))
+        video.tap()
+        let play = app.buttons["Play Video"]
+        XCTAssertTrue(play.waitForExistence(timeout: 4))
+        play.tap()
+
+        XCTAssertTrue(app.sliders["Scrub Video"].waitForExistence(timeout: 8), "Videos use the in-app scrub bar, not AVPlayerViewController")
+        XCTAssertTrue(app.buttons["Pause"].exists, "Playback starts immediately")
+        XCTAssertTrue(app.buttons["Mute"].exists)
+        let favorite = app.buttons["Add to Favorites"].firstMatch
+        XCTAssertTrue(favorite.exists)
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "CustomVideoPlayer"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        favorite.tap()
+        XCTAssertTrue(app.buttons["Remove from Favorites"].firstMatch.waitForExistence(timeout: 2))
+        app.buttons["Remove from Favorites"].firstMatch.tap()
     }
 
     func testMediaViewerDismissesWithDownwardSwipe() {
@@ -771,7 +967,7 @@ final class VaultPresentationUITests: XCTestCase {
         XCTAssertEqual(settings.frame.minY, position, accuracy: 2)
     }
 
-    func testSelectionTrashOnlyConfirmsSelectedItems() {
+    func testSelectionTrashMovesImmediatelyAndOffersUndo() {
         launchContentFixture()
         app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Series'")).firstMatch.tap()
         app.buttons["Storage options"].tap()
@@ -790,10 +986,27 @@ final class VaultPresentationUITests: XCTestCase {
         media.tap()
         XCTAssertTrue(app.buttons["Move Selected to Trash"].isEnabled)
         app.buttons["Move Selected to Trash"].tap()
-        let alert = app.alerts["Move Selected Items to Trash?"]
-        XCTAssertTrue(alert.waitForExistence(timeout: 3))
-        XCTAssertTrue(alert.staticTexts.matching(NSPredicate(format: "label CONTAINS '1 selected item'")).firstMatch.exists)
-        alert.buttons["Cancel"].tap()
+        XCTAssertFalse(app.alerts.firstMatch.waitForExistence(timeout: 1))
+        XCTAssertFalse(actionBar.exists)
+        let undo = app.buttons["UndoToastButton"]
+        XCTAssertTrue(undo.waitForExistence(timeout: 4))
+        undo.tap()
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS 'Page 1'")).firstMatch.waitForExistence(timeout: 4))
+    }
+
+    func testLongPressSelectStartsSelectionWithItem() {
+        launchContentFixture()
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Series'")).firstMatch.tap()
+        let media = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Page 1'")).firstMatch
+        XCTAssertTrue(media.waitForExistence(timeout: 4))
+        media.press(forDuration: 1.0)
+        let select = app.buttons["Select"]
+        XCTAssertTrue(select.waitForExistence(timeout: 3))
+        select.tap()
+
+        XCTAssertTrue(app.descendants(matching: .any)["SelectionActionBar"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["Move Selected to Trash"].isEnabled)
+        XCTAssertTrue(app.buttons["Selected item options"].isEnabled)
     }
 
     func testSelectionOverflowOffersBulkManagementActions() {
@@ -1108,6 +1321,7 @@ final class VaultPresentationUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Close Viewer"].waitForExistence(timeout: 4))
         app.buttons["Close Viewer"].tap()
         app.buttons["All"].tap()
+        app.buttons["Recents"].firstMatch.tap()
         XCTAssertTrue(app.descendants(matching: .any)["RecentItems"].waitForExistence(timeout: 4))
         XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Page 1'")).firstMatch.exists)
     }
@@ -1207,14 +1421,16 @@ final class VaultPresentationUITests: XCTestCase {
         XCTAssertLessThan(folderPill.frame.minX, app.frame.maxX)
         folderPill.tap()
         XCTAssertTrue(app.navigationBars["Series"].waitForExistence(timeout: 4))
-        let favoritesPill = app.buttons["Favorites"].firstMatch
+        let subfolderRow = app.scrollViews["FolderSubfolderPillBar"]
+        XCTAssertTrue(subfolderRow.waitForExistence(timeout: 3))
+        let favoritesPill = subfolderRow.buttons["Favorites"].firstMatch
         XCTAssertTrue(favoritesPill.waitForExistence(timeout: 3))
-        let topBar = app.descendants(matching: .any).matching(identifier: "FolderPillBar").firstMatch
         for _ in 0..<5 where favoritesPill.frame.maxX < 60 {
-            topBar.swipeRight()
+            subfolderRow.swipeRight()
         }
         favoritesPill.tap()
         XCTAssertTrue(app.navigationBars["Favorites"].waitForExistence(timeout: 4))
+        XCTAssertTrue(subfolderRow.exists, "Opening a folder's Favorites must keep its subfolder row")
         let emptyState = app.staticTexts["No Favorites"]
         XCTAssertFalse(emptyState.waitForExistence(timeout: 2))
     }
@@ -1226,6 +1442,7 @@ final class VaultPresentationUITests: XCTestCase {
         app.launchEnvironment["UI_TEST_RECENT_LIBRARY"] = "1"
         app.launch()
         XCTAssertTrue(app.navigationBars["context"].waitForExistence(timeout: 8))
+        app.buttons["Recents"].firstMatch.tap()
         XCTAssertTrue(app.descendants(matching: .any)["RecentItems"].waitForExistence(timeout: 4))
         let allItems = app.otherElements["AllItemsGrid"].exists
             ? app.otherElements["AllItemsGrid"]
@@ -1240,6 +1457,7 @@ final class VaultPresentationUITests: XCTestCase {
         app.launchArguments = ["-ui-testing-content"]
         app.launchEnvironment["UI_TEST_MIXED_RECENT_GRID"] = "1"
         app.launch()
+        app.buttons["Recents"].firstMatch.tap()
         XCTAssertTrue(app.descendants(matching: .any)["RecentItems"].waitForExistence(timeout: 8))
 
         let manga = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'RecentManga-'")).firstMatch
@@ -1257,6 +1475,7 @@ final class VaultPresentationUITests: XCTestCase {
         app.launchArguments = ["-ui-testing-content"]
         app.launchEnvironment["UI_TEST_RECENT_LIBRARY"] = "1"
         app.launch()
+        app.buttons["Recents"].firstMatch.tap()
         XCTAssertTrue(app.descendants(matching: .any)["RecentItems"].waitForExistence(timeout: 8))
         let manga = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'RecentManga-'")).firstMatch
         XCTAssertTrue(manga.waitForExistence(timeout: 4))
@@ -1322,6 +1541,6 @@ final class VaultPresentationUITests: XCTestCase {
             app.launchArguments += ["-security.autoLockInterval", "immediately"]
         }
         app.launch()
-        XCTAssertTrue(app.navigationBars["context"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.navigationBars["Browse"].waitForExistence(timeout: 8))
     }
 }

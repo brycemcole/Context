@@ -3,6 +3,21 @@ import UniformTypeIdentifiers
 @testable import VaultApp
 
 final class VaultNoteTests: XCTestCase {
+    func testCardPreviewUsesReadableMarkdownAndMultipleLines() {
+        XCTAssertEqual(
+            VaultNoteService.cardPreview(from: "# Weekend\nVisit **Kyoto** and [the garden](https://example.com).\n- [ ] Bring `camera`"),
+            "Weekend Visit Kyoto and the garden. Bring camera"
+        )
+        XCTAssertNil(VaultNoteService.cardPreview(from: " \n "))
+        XCTAssertEqual(VaultNoteService.cardPreview(from: String(repeating: "a", count: 10_000))?.count, 320)
+    }
+
+    func testCardPreviewNeverIncludesEmbeddedImagePayload() {
+        XCTAssertEqual(VaultNoteService.cardPreview(from: "![Photo](data:image/png;base64,AAAA) After the photo"), "Photo After the photo")
+        let image = "![Photo](data:image/png;base64," + String(repeating: "A", count: 10_000) + ")"
+        XCTAssertEqual(VaultNoteService.cardPreview(from: image), "Photo")
+    }
+
     // MARK: Document round-trip
 
     func testNoteDocumentEncodesAndDecodesRoundTrip() throws {

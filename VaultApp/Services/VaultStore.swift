@@ -439,7 +439,8 @@ enum VaultStore {
                         payload.data,
                         key: key,
                         purpose: "blob:\(id.uuidString)",
-                        attemptCompression: shouldAttemptCompression(for: payload.contentType)
+                        attemptCompression: shouldAttemptCompression(for: payload.contentType),
+                        compactEncoding: VaultCrypto.prefersCompactEncoding
                     )
                     if isDuplicate { try ensureEphemeralDuplicatesDirectory() }
                     let blobURL = (isDuplicate ? ephemeralDuplicatesDirectory() : objectsURL(in: root)).appendingPathComponent(blobName)
@@ -470,8 +471,8 @@ enum VaultStore {
                         deletedAt: nil,
                         contentHash: contentHash,
                         thumbnailBlobName: thumbnailBlobName,
-                        linkTitle: payload.displayTitle,
-                        linkSubtitle: payload.displaySubtitle,
+                        linkTitle: payload.displayTitle ?? VaultNoteService.markdownSummary(forFileNamed: payload.originalName, data: payload.data)?.title,
+                        linkSubtitle: payload.displaySubtitle ?? VaultNoteService.markdownSummary(forFileNamed: payload.originalName, data: payload.data)?.preview,
                         isEphemeralDuplicate: isDuplicate,
                         imageFingerprint: fingerprint,
                         duplicateOfEntryID: duplicateMatch?.entryID,
@@ -483,8 +484,9 @@ enum VaultStore {
                     if let restored = payload.restorationMetadata {
                         entry = applyingRestorationMetadata(restored, to: entry)
                     }
-                    if !isDuplicate, payload.kind == .video, compressionChoice != .original {
-                        entry.pendingCompressionChoice = compressionChoice
+                    if !isDuplicate {
+                        entry.pendingCompressionChoice = VaultStorageOptimization.importCompressionChoice(kind: payload.kind, contentType: payload.contentType, requested: compressionChoice)
+                        entry.storageOptimizationVersion = VaultStorageOptimization.importedVersion(kind: payload.kind, contentType: payload.contentType)
                     }
                     manifest.entries.insert(entry, at: 0)
                     if !isDuplicate, let originalEntryID = payload.restorationMetadata?.id {
@@ -643,6 +645,7 @@ enum VaultStore {
                     thumbnailURL = url
                     thumbnailBlobName = name
                 }
+                let importedKind = kind(for: type, fileName: importedName)
                 manifest.entries.insert(VaultEntry(
                     id: id,
                     originalName: importedName,
@@ -651,7 +654,7 @@ enum VaultStore {
                     plainByteCount: plainSize,
                     encryptedByteCount: encryptedSize,
                     blobName: blobName,
-                    kind: kind(for: type, fileName: importedName),
+                    kind: importedKind,
                     folderID: destination,
                     deletedAt: nil,
                     bookSeries: bookMetadata?.series,
@@ -670,7 +673,8 @@ enum VaultStore {
                     capturedAt: capturedAt,
                     sourceURL: capturedSourceURL,
                     sourceApplication: sourceApplication,
-                    pendingCompressionChoice: !isDuplicate && kind(for: type, fileName: importedName) == .video && compressionChoice != .original ? compressionChoice : nil
+                    pendingCompressionChoice: isDuplicate ? nil : VaultStorageOptimization.importCompressionChoice(kind: importedKind, contentType: type, requested: compressionChoice),
+                    storageOptimizationVersion: isDuplicate ? nil : VaultStorageOptimization.importedVersion(kind: importedKind, contentType: type)
                 ), at: 0)
                 manifest.updatedAt = Date()
                 if persistManifest { try writeManifest(manifest, in: root, key: key) }
@@ -1513,7 +1517,7 @@ enum VaultStore {
                 repaired.originalName = "\(baseName).\(ext)"
             }
             repaired.contentTypeIdentifier = contentType.identifier
-            repaired.kind = kind(for: contentType)
+            repaired.kind = preserveOriginalName ? kind(for: contentType, fileName: entry.originalName) : kind(for: contentType)
             repaired.plainByteCount = Int64(data.count)
             repaired.encryptedByteCount = Int64(encrypted.count)
             repaired.blobName = replacementBlobName
@@ -1726,6 +1730,47 @@ enum VaultStore {
         return updated
     }
 
+    /// Re-encrypts an existing body with compact encoding under new blob
+    /// names. The thumbnail is sealed per entry, not per file name, so it is
+    /// copied byte-for-byte; the originals stay intact until the swap commits.
+    static func reencodedEntryBlob(_ entry: VaultEntry, folderURL: URL, key: SymmetricKey, workingDirectory: URL) throws -> VaultEntry {
+        let plaintext = try decryptedPreviewURL(for: entry, folderURL: folderURL, key: key, workingDirectory: workingDirectory)
+        return try VaultFileAccess.withAccess(to: folderURL) { root in
+            let objects = objectsURL(in: root)
+            let blobName = "\(UUID().uuidString).vaultblob"
+            let blobURL = objects.appendingPathComponent(blobName)
+            var thumbnailURL: URL?
+            do {
+                let encoded = try VaultCrypto.encryptFileReturningPlaintextHash(
+                    at: plaintext,
+                    to: blobURL,
+                    key: key,
+                    purpose: "blob:\(entry.id.uuidString)",
+                    compactEncoding: true
+                )
+                var prepared = entry
+                prepared.blobName = blobName
+                prepared.encryptedByteCount = encoded.encryptedByteCount
+                prepared.contentHash = encoded.contentHash
+                if let oldThumbnail = entry.thumbnailBlobName {
+                    let source = storedBlobURL(for: entry, name: oldThumbnail, root: root)
+                    if FileManager.default.fileExists(atPath: source.path) {
+                        let name = "\(UUID().uuidString).thumb.vaultblob"
+                        let url = objects.appendingPathComponent(name)
+                        try FileManager.default.copyItem(at: source, to: url)
+                        thumbnailURL = url
+                        prepared.thumbnailBlobName = name
+                    }
+                }
+                return prepared
+            } catch {
+                try? FileManager.default.removeItem(at: blobURL)
+                if let thumbnailURL { try? FileManager.default.removeItem(at: thumbnailURL) }
+                throw error
+            }
+        }
+    }
+
     static func discardUnreferencedReplacement(_ entry: VaultEntry, folderURL: URL, manifest: VaultManifest) {
         let referenced = Set(manifest.entries.flatMap { associatedBlobNames(for: $0) })
         guard associatedBlobNames(for: entry).allSatisfy({ !referenced.contains($0) }) else { return }
@@ -1756,6 +1801,16 @@ enum VaultStore {
             contentType: contentType,
             kind: kind(for: contentType)
         )
+    }
+
+    /// Decrypted previews and thumbnails outlive their in-memory caches, so a
+    /// long session left plaintext copies behind. Nothing reads them once the
+    /// vault is locked.
+    static func removeDecryptedScratchFiles() {
+        let temporary = FileManager.default.temporaryDirectory
+        for name in ["VaultPreviews", "VaultThumbnails"] {
+            try? FileManager.default.removeItem(at: temporary.appendingPathComponent(name, isDirectory: true))
+        }
     }
 
     static func previewURL(for entry: VaultEntry, data: Data) throws -> URL {
@@ -1802,7 +1857,7 @@ enum VaultStore {
         case "cbz": return .comic
         case "epub": return .ebook
         case BitcoinWalletService.fileExtension: return .wallet
-        case VaultNoteService.fileExtension: return .note
+        case VaultNoteService.fileExtension, "md", "markdown", "mdown", "mkd": return .note
         default: return kind(for: contentType)
         }
     }
@@ -1896,7 +1951,11 @@ enum VaultStore {
 
     private struct DuplicateIndex {
         private var entryIDByHash: [String: UUID] = [:]
-        private var photos: [(UUID, VaultImageFingerprint)] = []
+        private var photos: [UUID: VaultImageFingerprint] = [:]
+        /// Perceptual candidates are bucketed by each byte of the 64-bit
+        /// difference hash. A match at the duplicate threshold allows at most
+        /// seven differing bits, so one of the eight bytes must be identical.
+        private var bucketsByByte: [UInt16: Set<UUID>] = [:]
 
         init(entries: [VaultEntry]) {
             for entry in entries where entry.deletedAt == nil && !entry.ephemeralDuplicate {
@@ -1904,18 +1963,30 @@ enum VaultStore {
             }
         }
 
+        private static func bucketKeys(for fingerprint: VaultImageFingerprint) -> [UInt16]? {
+            guard let hash = UInt64(fingerprint.differenceHash, radix: 16) else { return nil }
+            return (0..<8).map { byte in
+                UInt16(byte) << 8 | UInt16((hash >> (UInt64(byte) * 8)) & 0xFF)
+            }
+        }
+
         mutating func insert(_ entry: VaultEntry) {
             if let hash = entry.contentHash { entryIDByHash[hash] = entry.id }
-            if entry.kind == .photo, let fingerprint = entry.imageFingerprint {
-                photos.append((entry.id, fingerprint))
+            if entry.kind == .photo, let fingerprint = entry.imageFingerprint,
+               let keys = Self.bucketKeys(for: fingerprint) {
+                photos[entry.id] = fingerprint
+                for key in keys { bucketsByByte[key, default: []].insert(entry.id) }
             }
         }
 
         func match(contentHash: String, imageFingerprint: VaultImageFingerprint?) -> DuplicateMatch? {
             if let id = entryIDByHash[contentHash] { return DuplicateMatch(entryID: id, similarity: 1) }
-            guard let imageFingerprint else { return nil }
-            let closest = photos.lazy.map { entryID, existing in
-                DuplicateMatch(
+            guard let imageFingerprint, let keys = Self.bucketKeys(for: imageFingerprint) else { return nil }
+            var candidates = Set<UUID>()
+            for key in keys { candidates.formUnion(bucketsByByte[key] ?? []) }
+            let closest = candidates.lazy.compactMap { entryID -> DuplicateMatch? in
+                guard let existing = photos[entryID] else { return nil }
+                return DuplicateMatch(
                     entryID: entryID,
                     similarity: VaultImageSimilarity.similarity(imageFingerprint, existing)
                 )
@@ -1964,9 +2035,6 @@ enum VaultStore {
         metadata: BookImportMetadata?,
         manifest: VaultManifest
     ) -> Bool {
-        if manifest.entries.contains(where: { $0.deletedAt == nil && $0.contentHash == contentHash }) {
-            return true
-        }
         guard URL(fileURLWithPath: fileName).pathExtension.caseInsensitiveCompare("cbz") == .orderedSame,
               let metadata,
               let series = metadata.series.map(BookArchiveService.normalizedSeriesTitle),

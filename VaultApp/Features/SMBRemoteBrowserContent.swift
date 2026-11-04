@@ -4,6 +4,36 @@ import UIKit
 struct SMBRemoteBrowserContent: View {
     @ObservedObject var controller: SMBMountController
     let openFile: (SMBRemoteItem) -> Void
+    @AppStorage("smbRemoteBrowserSort") private var savedSort = BrowserSort.name.rawValue
+    @State private var searchText = ""
+
+    private enum BrowserSort: String, CaseIterable, Identifiable {
+        case name
+        case newest
+        case largest
+
+        var id: String { rawValue }
+
+        var title: String {
+            return switch self {
+            case .name: "Name"
+            case .newest: "Newest"
+            case .largest: "Largest"
+            }
+        }
+
+        var symbol: String {
+            return switch self {
+            case .name: "textformat"
+            case .newest: "clock"
+            case .largest: "externaldrive"
+            }
+        }
+    }
+
+    private var selectedSort: BrowserSort {
+        BrowserSort(rawValue: savedSort) ?? .name
+    }
 
     var body: some View {
         Group {
@@ -19,7 +49,10 @@ struct SMBRemoteBrowserContent: View {
                     }
                     .padding(.top, 80)
                 } else {
+                    let filteredItems = visibleItems(items)
                     LazyVStack(spacing: 0) {
+                        searchAndSortRow(items: items)
+
                         if controller.isRefreshingCurrent {
                             HStack(spacing: 8) {
                                 ProgressView().controlSize(.small)
@@ -43,7 +76,13 @@ struct SMBRemoteBrowserContent: View {
                             .padding(.horizontal, 18)
                             .padding(.vertical, 8)
                         }
-                        ForEach(items) { item in
+                        if filteredItems.isEmpty {
+                            ContentUnavailableView.search(text: searchText)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 36)
+                        }
+
+                        ForEach(filteredItems) { item in
                             itemRow(item)
                             Divider().padding(.leading, 72)
                         }
@@ -76,6 +115,103 @@ struct SMBRemoteBrowserContent: View {
                 .padding(.top, 80)
                 .accessibilityIdentifier("SMBUnavailableState")
             }
+        }
+        .onChange(of: controller.currentPath) { _, _ in
+            searchText = ""
+        }
+        .onChange(of: controller.selectedMountID) { _, _ in
+            searchText = ""
+        }
+    }
+
+    private func searchAndSortRow(items: [SMBRemoteItem]) -> some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField("Search this folder", text: $searchText)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .accessibilityIdentifier("SMBFolderSearch")
+                if !searchText.isEmpty {
+                    Button {
+                        searchText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Clear folder search")
+                }
+            }
+            .padding(.horizontal, 11)
+            .frame(height: 36)
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
+
+            Menu {
+                ForEach(availableSorts(in: items)) { sort in
+                    Button {
+                        savedSort = sort.rawValue
+                    } label: {
+                        if selectedSort == sort {
+                            Label(sort.title, systemImage: "checkmark")
+                        } else {
+                            Label(sort.title, systemImage: sort.symbol)
+                        }
+                    }
+                }
+            } label: {
+                Image(systemName: "arrow.up.arrow.down")
+                    .font(.body.weight(.medium))
+                    .frame(width: 36, height: 36)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Sort files")
+            .accessibilityValue(selectedSort.title)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 8)
+    }
+
+    private func availableSorts(in items: [SMBRemoteItem]) -> [BrowserSort] {
+        BrowserSort.allCases.filter { sort in
+            return switch sort {
+            case .name: true
+            case .newest: items.contains { $0.modifiedAt != nil }
+            case .largest: items.contains { !$0.isDirectory }
+            }
+        }
+    }
+
+    private func visibleItems(_ items: [SMBRemoteItem]) -> [SMBRemoteItem] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matchingItems = query.isEmpty ? items : items.filter { item in
+            let metadata = controller.metadata(for: item)
+            return item.name.range(of: query, options: [.caseInsensitive, .diacriticInsensitive], locale: .current) != nil
+                || item.cleanDisplayName.range(of: query, options: [.caseInsensitive, .diacriticInsensitive], locale: .current) != nil
+                || metadata?.title?.range(of: query, options: [.caseInsensitive, .diacriticInsensitive], locale: .current) != nil
+                || metadata?.show?.range(of: query, options: [.caseInsensitive, .diacriticInsensitive], locale: .current) != nil
+                || metadata?.episodeLabel?.range(of: query, options: [.caseInsensitive, .diacriticInsensitive], locale: .current) != nil
+        }
+
+        return matchingItems.sorted { lhs, rhs in
+            if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
+
+            switch selectedSort {
+            case .name:
+                break
+            case .newest:
+                let leftDate = lhs.modifiedAt ?? .distantPast
+                let rightDate = rhs.modifiedAt ?? .distantPast
+                if leftDate != rightDate { return leftDate > rightDate }
+            case .largest:
+                if lhs.byteCount != rhs.byteCount { return lhs.byteCount > rhs.byteCount }
+            }
+
+            let nameOrder = lhs.name.localizedStandardCompare(rhs.name)
+            if nameOrder != .orderedSame { return nameOrder == .orderedAscending }
+            return lhs.path.localizedStandardCompare(rhs.path) == .orderedAscending
         }
     }
 

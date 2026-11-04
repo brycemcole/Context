@@ -22,6 +22,12 @@ enum VaultCrypto {
     private static let streamingTrailerByteCount = 4 + 4 + 56 + 28
     private static let rawChunk: UInt8 = 0
     private static let compressedChunk: UInt8 = 1
+    private static let lzmaChunk: UInt8 = 2
+    static let compactEncodingDefaultsKey = "storage.optimizationEnabled"
+
+    static var prefersCompactEncoding: Bool {
+        VaultStorageOptimization.isEnabled()
+    }
 
     fileprivate enum StreamingFormat {
         case v3, v4, v5, v6
@@ -231,13 +237,21 @@ enum VaultCrypto {
         _ data: Data,
         key: SymmetricKey,
         purpose: String,
-        attemptCompression: Bool = true
+        attemptCompression: Bool = true,
+        compactEncoding: Bool = false
     ) throws -> Data {
-        let compressed = attemptCompression ? compress(data) : nil
-        let useCompression = compressed != nil && compressed!.count < data.count
-        let payload = useCompression ? compressed! : data
+        var flag = rawChunk
+        var payload = data
+        if attemptCompression, let lzfse = compress(data), lzfse.count < data.count {
+            flag = compressedChunk
+            payload = lzfse
+            if compactEncoding, let lzma = compress(data, algorithm: COMPRESSION_LZMA), lzma.count < lzfse.count {
+                flag = lzmaChunk
+                payload = lzma
+            }
+        }
         var envelope = paddedBlobMagic
-        envelope.append(useCompression ? 1 : 0)
+        envelope.append(flag)
         appendUInt64(UInt64(data.count), to: &envelope)
         appendUInt64(UInt64(payload.count), to: &envelope)
         envelope.append(payload)
@@ -254,7 +268,7 @@ enum VaultCrypto {
             let payloadStart = envelope.startIndex + 21
             return try unpackBlobPayload(
                 Data(envelope[payloadStart..<payloadStart + Int(payloadSize)]),
-                compressed: envelope[envelope.startIndex + 4] == 1,
+                flag: envelope[envelope.startIndex + 4],
                 originalSize: readUInt64(envelope, at: 5)
             )
         }
@@ -263,28 +277,39 @@ enum VaultCrypto {
         }
         return try unpackBlobPayload(
             Data(envelope.dropFirst(13)),
-            compressed: envelope[envelope.startIndex + 4] == 1,
+            flag: envelope[envelope.startIndex + 4] == compressedChunk ? compressedChunk : rawChunk,
             originalSize: readUInt64(envelope, at: 5)
         )
     }
 
-    private static func unpackBlobPayload(_ payload: Data, compressed: Bool, originalSize: UInt64) throws -> Data {
+    private static func unpackBlobPayload(_ payload: Data, flag: UInt8, originalSize: UInt64) throws -> Data {
         guard originalSize <= UInt64(Int.max), originalSize <= 8 * 1024 * 1024 * 1024 else {
             throw VaultError.invalidVaultConfig
         }
-        guard compressed else {
+        switch flag {
+        case compressedChunk:
+            return try decompress(payload, originalSize: Int(originalSize), algorithm: COMPRESSION_LZFSE)
+        case lzmaChunk:
+            return try decompress(payload, originalSize: Int(originalSize), algorithm: COMPRESSION_LZMA)
+        default:
             guard payload.count == Int(originalSize) else { throw VaultError.cryptoFailed }
             return payload
         }
-        return try decompress(payload, originalSize: Int(originalSize))
     }
 
-    static func encryptFile(at sourceURL: URL, to destinationURL: URL, key: SymmetricKey, purpose: String) throws -> Int64 {
+    static func encryptFile(
+        at sourceURL: URL,
+        to destinationURL: URL,
+        key: SymmetricKey,
+        purpose: String,
+        compactEncoding: Bool = prefersCompactEncoding
+    ) throws -> Int64 {
         try encryptFileReturningPlaintextHash(
             at: sourceURL,
             to: destinationURL,
             key: key,
-            purpose: purpose
+            purpose: purpose,
+            compactEncoding: compactEncoding
         ).encryptedByteCount
     }
 
@@ -295,7 +320,8 @@ enum VaultCrypto {
         at sourceURL: URL,
         to destinationURL: URL,
         key: SymmetricKey,
-        purpose: String
+        purpose: String,
+        compactEncoding: Bool = prefersCompactEncoding
     ) throws -> (encryptedByteCount: Int64, contentHash: String) {
         let temporaryURL = destinationURL.deletingLastPathComponent()
             .appendingPathComponent(".\(destinationURL.lastPathComponent).partial-\(UUID().uuidString)")
@@ -327,13 +353,13 @@ enum VaultCrypto {
                 plaintextHasher.update(data: chunk)
                 totalPlaintextBytes += UInt64(chunk.count)
                 let sealed: Data = try autoreleasepool {
-                    let compressed = attemptsCompression ? compressedChunkBody(chunk) : nil
+                    let compressed = attemptsCompression ? compressedChunkBody(chunk, compactEncoding: compactEncoding) : nil
                     // Photos and video are already compressed; a first chunk
                     // that does not shrink means the rest will not either.
                     if index == 0, compressed == nil { attemptsCompression = false }
-                    var framed = Data(capacity: (compressed?.count ?? chunk.count) + 1)
-                    framed.append(compressed == nil ? rawChunk : compressedChunk)
-                    framed.append(compressed ?? chunk)
+                    var framed = Data(capacity: (compressed?.body.count ?? chunk.count) + 1)
+                    framed.append(compressed?.flag ?? rawChunk)
+                    framed.append(compressed?.body ?? chunk)
                     let box = try AES.GCM.seal(
                         framed,
                         using: fileKey,
@@ -533,7 +559,8 @@ enum VaultCrypto {
         let body = Data(opened.dropFirst())
         switch flag {
         case rawChunk: return body
-        case compressedChunk: return try decompressChunk(body)
+        case compressedChunk: return try decompressChunk(body, algorithm: COMPRESSION_LZFSE)
+        case lzmaChunk: return try decompressChunk(body, algorithm: COMPRESSION_LZMA)
         default: throw VaultError.cryptoFailed
         }
     }
@@ -599,12 +626,17 @@ enum VaultCrypto {
         return data[start..<(start + 8)].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
     }
 
-    private static func compressedChunkBody(_ chunk: Data) -> Data? {
-        guard let compressed = compress(chunk), compressed.count < chunk.count - chunk.count / 32 else { return nil }
-        return compressed
+    /// LZFSE doubles as a cheap probe: LZMA is only attempted on chunks that
+    /// already shrink, so incompressible media never pays LZMA's cost.
+    private static func compressedChunkBody(_ chunk: Data, compactEncoding: Bool = false) -> (flag: UInt8, body: Data)? {
+        guard let lzfse = compress(chunk), lzfse.count < chunk.count - chunk.count / 32 else { return nil }
+        if compactEncoding, let lzma = compress(chunk, algorithm: COMPRESSION_LZMA), lzma.count < lzfse.count {
+            return (lzmaChunk, lzma)
+        }
+        return (compressedChunk, lzfse)
     }
 
-    private static func compress(_ data: Data) -> Data? {
+    private static func compress(_ data: Data, algorithm: compression_algorithm = COMPRESSION_LZFSE) -> Data? {
         guard !data.isEmpty else { return Data() }
         guard data.count <= 64 * 1024 * 1024 else { return nil }
         let capacity = data.count + max(256, data.count / 16)
@@ -614,7 +646,7 @@ enum VaultCrypto {
                 compression_encode_buffer(
                     destination.bindMemory(to: UInt8.self).baseAddress!, capacity,
                     source.bindMemory(to: UInt8.self).baseAddress!, data.count,
-                    nil, COMPRESSION_LZFSE
+                    nil, algorithm
                 )
             }
         }
@@ -623,7 +655,7 @@ enum VaultCrypto {
         return output
     }
 
-    private static func decompress(_ data: Data, originalSize: Int) throws -> Data {
+    private static func decompress(_ data: Data, originalSize: Int, algorithm: compression_algorithm) throws -> Data {
         guard originalSize > 0 else { return Data() }
         var output = Data(count: originalSize)
         let written = output.withUnsafeMutableBytes { destination in
@@ -631,7 +663,7 @@ enum VaultCrypto {
                 compression_decode_buffer(
                     destination.bindMemory(to: UInt8.self).baseAddress!, originalSize,
                     source.bindMemory(to: UInt8.self).baseAddress!, data.count,
-                    nil, COMPRESSION_LZFSE
+                    nil, algorithm
                 )
             }
         }
@@ -639,7 +671,7 @@ enum VaultCrypto {
         return output
     }
 
-    private static func decompressChunk(_ data: Data) throws -> Data {
+    private static func decompressChunk(_ data: Data, algorithm: compression_algorithm) throws -> Data {
         guard !data.isEmpty else { throw VaultError.cryptoFailed }
         var output = Data(count: streamingChunkSize)
         let written = output.withUnsafeMutableBytes { destination in
@@ -647,7 +679,7 @@ enum VaultCrypto {
                 compression_decode_buffer(
                     destination.bindMemory(to: UInt8.self).baseAddress!, streamingChunkSize,
                     source.bindMemory(to: UInt8.self).baseAddress!, data.count,
-                    nil, COMPRESSION_LZFSE
+                    nil, algorithm
                 )
             }
         }

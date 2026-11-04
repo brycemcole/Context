@@ -21,6 +21,10 @@ struct WebPageArchiveDocument: Codable, Equatable, Sendable {
     var fetchedAt: Date
     var leadImagePath: String?
     var paragraphs: [String]
+    var publishedAt: String? = nil
+    var summary: String? = nil
+    var blocks: [WebPageBlock]? = nil
+    var product: WebPageProduct? = nil
 }
 
 struct LoadedWebPage: Sendable {
@@ -40,7 +44,7 @@ struct LoadedWebPage: Sendable {
 enum WebPageArchiveService {
     static let fileExtension = "contextpage"
     static let documentVersion = 1
-    private static let manifestPath = "page.json"
+    static let manifestPath = "page.json"
     private static let leadImagePath = "lead.img"
     private static let maximumHTMLBytes = 5 * 1_024 * 1_024
     private static let maximumImageBytes = 8 * 1_024 * 1_024
@@ -61,7 +65,7 @@ enum WebPageArchiveService {
         return value
     }()
 
-    private static let session: URLSession = {
+    static let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 20
         configuration.timeoutIntervalForResource = 60
@@ -70,12 +74,14 @@ enum WebPageArchiveService {
         return URLSession(configuration: configuration)
     }()
 
-    private static let userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1"
+    static let userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1"
 
     // MARK: Fetch and archive
 
-    static func archive(url: URL) async -> (payload: ImportPayload, document: WebPageArchiveDocument)? {
+    static func archive(url: URL, rich: Bool = false) async -> (payload: ImportPayload, document: WebPageArchiveDocument)? {
         guard url.scheme?.lowercased() == "http" || url.scheme?.lowercased() == "https" else { return nil }
+        if rich, let page = await richArchive(url: url) { return page }
+        guard !Task.isCancelled else { return nil }
         var request = URLRequest(url: url)
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         if let (data, response) = try? await session.data(for: request),
@@ -191,7 +197,16 @@ enum WebPageArchiveService {
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         var heroURL: URL?
-        if let leadPath = document.leadImagePath, let entry = archive[leadPath], entry.type == .file {
+        for entry in archive where entry.type == .file && entry.path.hasPrefix("img/") {
+            let destination = root.appendingPathComponent(entry.path)
+            try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+            _ = try archive.extract(entry, to: destination)
+        }
+        if let leadPath = document.leadImagePath {
+            let destination = root.appendingPathComponent(leadPath)
+            if FileManager.default.fileExists(atPath: destination.path) { heroURL = destination }
+        }
+        if heroURL == nil, let leadPath = document.leadImagePath, let entry = archive[leadPath], entry.type == .file {
             let destination = root.appendingPathComponent(leadPath)
             _ = try archive.extract(entry, to: destination)
             heroURL = destination
@@ -253,7 +268,7 @@ enum WebPageArchiveService {
         return URL(string: value.absoluteString, relativeTo: base) ?? base
     }
 
-    private static func displayHost(for url: URL) -> String {
+    static func displayHost(for url: URL) -> String {
         (url.host ?? "Web Page").replacingOccurrences(of: "www.", with: "")
     }
 
