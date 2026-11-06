@@ -184,6 +184,23 @@
 				</array>
 			</dict>
 		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.archive</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Context Store Link</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.bryce.context.store</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>contextstore</string>
+				</array>
+			</dict>
+		</dict>
 	</array>
 </dict>
 </plist>

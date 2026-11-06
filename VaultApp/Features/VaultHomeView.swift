@@ -1103,6 +1103,7 @@ struct VaultHomeView: View {
     @State private var bitcoinWallet: BitcoinWalletRequest?
     @State private var noteEditor: SecureNoteEditorRequest?
     @State private var webPageArchive: WebPageArchiveRequest?
+    @State private var storeLinkArchive: WebPageArchiveRequest?
     @State private var showLinkRotReport = false
     @State private var showVoiceMemoRecorder = false
     @State private var showNewFolderPrompt = false
@@ -2091,6 +2092,7 @@ struct VaultHomeView: View {
         .fullScreenCover(item: $epubReader) { EPUBReaderView(model: model, request: $0) }
         .fullScreenCover(item: $bitcoinWallet) { BitcoinWalletView(request: $0) }
         .fullScreenCover(item: $webPageArchive) { WebPageArchiveReaderView(model: model, request: $0) }
+        .fullScreenCover(item: $storeLinkArchive) { StoreLinkArchiveView(request: $0) }
         .task {
             #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("-ui-testing"),
@@ -2722,6 +2724,7 @@ struct VaultHomeView: View {
         if let epubReader { entries.append(epubReader.entry) }
         if let bitcoinWallet { entries.append(bitcoinWallet.entry) }
         if let webPageArchive { entries.append(webPageArchive.entry) }
+        if let storeLinkArchive { entries.append(storeLinkArchive.entry) }
         let inFolder = model.selectedFolderID.flatMap { model.folder(withID: $0) }.map { model.folderIsInHiddenHierarchy($0) } ?? false
         guard inFolder || entries.contains(where: model.entryIsInProtectedFolder) else { return }
         imagePreview = nil
@@ -2731,6 +2734,7 @@ struct VaultHomeView: View {
         epubReader = nil
         bitcoinWallet = nil
         webPageArchive = nil
+        storeLinkArchive = nil
         viewedMediaID = nil
         model.goHome()
     }
@@ -3626,6 +3630,15 @@ struct VaultHomeView: View {
                 let text = String(decoding: data, as: UTF8.self)
                 guard claimOpening(openingID) else { return }
                 noteEditor = markdownFileRequest(entry, text: text)
+            }
+            return
+        }
+        if entry.isStoreLinkArchive {
+            Task {
+                guard let url = await model.previewURL(for: entry),
+                      let page = try? WebPageArchiveService.loadPage(at: url) else { return }
+                guard claimOpening(openingID) else { return }
+                storeLinkArchive = WebPageArchiveRequest(entry: entry, page: page)
             }
             return
         }

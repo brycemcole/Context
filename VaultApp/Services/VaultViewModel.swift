@@ -4784,12 +4784,12 @@ final class VaultViewModel: ObservableObject {
                         thumbnailData = payload.thumbnailData
                     }
                 }
-                if thumbnailData == nil, entry.isWebPageArchive, !isHiddenEntry,
+                if thumbnailData == nil, entry.isWebPageArchive || entry.isStoreLinkArchive, !isHiddenEntry,
                    UserDefaults.standard.object(forKey: "privacy.fetchLinkPreviews") as? Bool != false,
                    let url = entry.sourceURL.flatMap(URL.init(string:)) {
                     thumbnailData = await WebPageArchiveService.thumbnailData(for: url)
                 }
-                if thumbnailData == nil, !entry.isWebPageArchive, !entry.isSocialPostArchive, let preview = await self.previewURL(for: entry) {
+                if thumbnailData == nil, !entry.isWebPageArchive, !entry.isStoreLinkArchive, !entry.isSocialPostArchive, let preview = await self.previewURL(for: entry) {
                     let scale: CGFloat = 2.0
                     let request = QLThumbnailGenerator.Request(
                         fileAt: preview,
@@ -5836,7 +5836,7 @@ final class VaultViewModel: ObservableObject {
             if let raw = try? String(contentsOf: preview, encoding: .utf8) {
                 append(URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)))
             }
-            if entry.isWebPageArchive,
+            if entry.isWebPageArchive || entry.isStoreLinkArchive,
                let page = try? WebPageArchiveService.loadPage(at: preview) {
                 append(URL(string: page.document.sourceURL))
                 page.removeExtractedFiles()
@@ -7093,8 +7093,9 @@ final class VaultViewModel: ObservableObject {
         }
         statusMessage = "Archiving web page…"
         await VaultNetworkFetchGate.shared.acquire(for: url)
-        let archived = await WebPageArchiveService.archive(url: url, rich: true)
+        var archived = await WebPageArchiveService.archive(url: url, rich: true)
         Task { await VaultNetworkFetchGate.shared.release(for: url) }
+        if let page = archived, let store = await StoreLinkArchiveService.convert(page) { archived = store }
         guard var archived else {
             errorMessage = "Couldn't archive that page. It may be unreachable, or not an article."
             return
@@ -7104,7 +7105,7 @@ final class VaultViewModel: ObservableObject {
             let searchable = WebPageArchiveService.searchableText(for: archived.document)
             mutateManifestAndPersist(syncMessage: "Archived web page") { manifest in
                 guard let index = manifest.entries.lastIndex(where: {
-                    $0.deletedAt == nil && $0.sourceURL == archived.payload.sourceURL && $0.isWebPageArchive
+                    $0.deletedAt == nil && $0.sourceURL == archived.payload.sourceURL && ($0.isWebPageArchive || $0.isStoreLinkArchive)
                 }) else { return }
                 manifest.entries[index].ocrText = searchable
                 manifest.entries[index].ocrIndexedAt = Date()
@@ -7442,7 +7443,7 @@ final class VaultViewModel: ObservableObject {
 
     @discardableResult
     func archiveFullPage(for entry: VaultEntry, quiet: Bool = false) async -> VaultEntry? {
-        guard entry.kind == .link, !entry.isWebPageArchive else { return nil }
+        guard entry.kind == .link, !entry.isWebPageArchive, !entry.isStoreLinkArchive else { return nil }
         guard let sourceURL = await storedLinkURL(for: entry) else {
             if !quiet { statusMessage = "That entry has no reachable URL." }
             return nil
@@ -7455,8 +7456,9 @@ final class VaultViewModel: ObservableObject {
         defer { pageArchivesInFlight.remove(entry.id) }
         if !quiet { statusMessage = "Archiving full page…" }
         await VaultNetworkFetchGate.shared.acquire(for: sourceURL)
-        let archived = await WebPageArchiveService.archive(url: sourceURL, rich: true)
+        var archived = await WebPageArchiveService.archive(url: sourceURL, rich: true)
         Task { await VaultNetworkFetchGate.shared.release(for: sourceURL) }
+        if let page = archived, let store = await StoreLinkArchiveService.convert(page) { archived = store }
         guard let archived else {
             if !quiet { errorMessage = "Couldn't archive that page. It may be unreachable, or not an article." }
             return nil

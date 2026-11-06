@@ -1834,7 +1834,8 @@ enum VaultStore {
         if contentType.identifier == UTType.contextNote.identifier {
             return .note
         }
-        if contentType.identifier == UTType.contextPage.identifier {
+        if contentType.identifier == UTType.contextPage.identifier
+            || contentType.identifier == UTType.contextStore.identifier {
             return .document
         }
         if contentType.conforms(to: .image) {

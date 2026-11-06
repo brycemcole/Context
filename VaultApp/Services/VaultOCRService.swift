@@ -17,7 +17,8 @@ enum VaultOCRService {
         guard type.identifier != UTType.contextNote.identifier else { return false }
         // Page archives carry their article text into the searchable index at
         // capture time; the ZIP itself holds nothing OCR could read.
-        guard type.identifier != UTType.contextPage.identifier else { return false }
+        guard type.identifier != UTType.contextPage.identifier,
+              type.identifier != UTType.contextStore.identifier else { return false }
         return type.conforms(to: .image)
             || type.conforms(to: .pdf)
             || type.conforms(to: .plainText)
