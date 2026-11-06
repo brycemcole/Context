@@ -25,6 +25,7 @@ struct WebPageArchiveDocument: Codable, Equatable, Sendable {
     var summary: String? = nil
     var blocks: [WebPageBlock]? = nil
     var product: WebPageProduct? = nil
+    var store: StoreListing? = nil
 }
 
 struct LoadedWebPage: Sendable {

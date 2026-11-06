@@ -248,6 +248,14 @@ struct VaultEntry: Codable, Identifiable, Equatable, Hashable, Sendable {
         return false
     }
 
+    /// A shopping listing archived from a saved store link.
+    var isStoreLinkArchive: Bool {
+        contentTypeIdentifier == UTType.contextStore.identifier
+            || URL(fileURLWithPath: originalName).pathExtension.caseInsensitiveCompare(
+                StoreLinkArchiveService.fileExtension
+            ) == .orderedSame
+    }
+
     /// A whole-page web archive captured from a saved link.
     var isWebPageArchive: Bool {
         contentTypeIdentifier == UTType.contextPage.identifier
@@ -297,6 +305,7 @@ struct VaultEntry: Codable, Identifiable, Equatable, Hashable, Sendable {
             return "bitcoinsign.circle.fill"
         }
         if isSocialPostArchive { return "text.below.photo.fill" }
+        if isStoreLinkArchive { return "bag.fill" }
         if isWebPageArchive { return "doc.richtext.fill" }
         return kind.systemImage
     }
