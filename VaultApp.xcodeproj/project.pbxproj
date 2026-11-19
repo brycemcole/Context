@@ -153,6 +153,8 @@
 		C52A45FF645CE2C422DA3B22 /* VaultSetupView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2CE1D7F98D0B722EB467473D /* VaultSetupView.swift */; };
 		C643A432A4AC9E7C2EC94DBE /* EmbeddingGemma2Model.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47635758D89C23270571EBD6 /* EmbeddingGemma2Model.swift */; };
 		CAE8C6D385044E25BA306351 /* VandaCluster.icon in Resources */ = {isa = PBXBuildFile; fileRef = DEF0C9B579614962B32FEC9F /* VandaCluster.icon */; };
+		49D91C5762F5C3E8A3291909 /* VaultViewModel+Manga.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A40F910114E0CEE96245976 /* VaultViewModel+Manga.swift */; };
+		1BA35F2228593369ED37EFA1 /* VaultViewModel+SocialArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0390A8A56A9C370EC1109E5D /* VaultViewModel+SocialArchive.swift */; };
 		CCE51C6FD757D1866CC423AF /* VaultViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE9C77052A270BA135E6A419 /* VaultViewModel.swift */; };
 		CF26971C6BFB2C2B7A35552D /* MarkdownNoteUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A8CCDECE2D1FD389131FA85E /* MarkdownNoteUITests.swift */; };
 		D13DA8C30FE58F687FF8E9BB /* WebPageCaptureScript.swift in Sources */ = {isa = PBXBuildFile; fileRef = A84B1354EB6F9EE8B700A79E /* WebPageCaptureScript.swift */; };
@@ -444,6 +446,8 @@
 		FD29532C09F354C91939DC9C /* SecureNoteEditorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecureNoteEditorView.swift; sourceTree = "<group>"; };
 		FDA3CD6EE2706B823274CD44 /* VaultApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultApp.swift; sourceTree = "<group>"; };
 		FDB176E4C4B95113707E4EA0 /* MangaRateLimiter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MangaRateLimiter.swift; sourceTree = "<group>"; };
+		2A40F910114E0CEE96245976 /* VaultViewModel+Manga.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "VaultViewModel+Manga.swift"; sourceTree = "<group>"; };
+		0390A8A56A9C370EC1109E5D /* VaultViewModel+SocialArchive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "VaultViewModel+SocialArchive.swift"; sourceTree = "<group>"; };
 		FE9C77052A270BA135E6A419 /* VaultViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultViewModel.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -566,6 +570,8 @@
 				AF2035EF723429D15FA0AABA /* VaultTranscriptionService.swift */,
 				6C3129CA35EBA9F1AFC0D847 /* VaultVideoStreamingLoader.swift */,
 				FE9C77052A270BA135E6A419 /* VaultViewModel.swift */,
+				0390A8A56A9C370EC1109E5D /* VaultViewModel+SocialArchive.swift */,
+				2A40F910114E0CEE96245976 /* VaultViewModel+Manga.swift */,
 				2E7C2483293978CDFA210862 /* VoiceMemoService.swift */,
 				21A162C8D909A41F5AD0CE3F /* WaybackMachineService.swift */,
 				DBB5E09E5106FDC7B2290DC0 /* WebPageArchiveService.swift */,
@@ -1198,6 +1204,8 @@
 				476392CE55362E0A65DF3A79 /* VaultTranscriptionService.swift in Sources */,
 				2D4079681824E573DEB45A50 /* VaultVideoStreamingLoader.swift in Sources */,
 				CCE51C6FD757D1866CC423AF /* VaultViewModel.swift in Sources */,
+				1BA35F2228593369ED37EFA1 /* VaultViewModel+SocialArchive.swift in Sources */,
+				49D91C5762F5C3E8A3291909 /* VaultViewModel+Manga.swift in Sources */,
 				7AF0059F5F1863D1757A069C /* VoiceMemoRecorderView.swift in Sources */,
 				48C03AAEF1D2B4151DA518BD /* VoiceMemoService.swift in Sources */,
 				2258AD72F2F3F1BE5042FD57 /* WaybackMachineService.swift in Sources */,
