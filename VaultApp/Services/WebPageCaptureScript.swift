@@ -225,11 +225,16 @@ const ld = jsonld();
 const typeOf = o => [].concat(o['@type'] || []).map(String);
 const str = v => v == null ? null : (typeof v === 'object' ? (v.name || v['@id'] || null) : String(v));
 let product = null;
-const prodLD = ld.find(o => typeOf(o).some(t => /^Product(Group)?$/.test(t)));
+const isProd = o => typeOf(o).some(t => /^Product(Group)?$/.test(t));
+// Some shops publish a plain Product (sale price) and a ProductGroup (variants) side by side: use the group, keep the plain Product's offers.
+const prodLD = ld.find(o => isProd(o) && o.hasVariant) || ld.find(isProd);
+const plainLD = ld.find(o => o !== prodLD && isProd(o) && !o.hasVariant && norm(o.name) === norm(prodLD && prodLD.name));
+const variantsOf = o => o ? [o.hasVariant].flat(Infinity).filter(v => v && typeof v === 'object') : [];
+const availText = a => { const t = String(a).split('/').pop(); const k = t.replace(/\s+/g, '').toLowerCase(); const map = { instock: 'In Stock', outofstock: 'Out Of Stock', soldout: 'Sold Out', preorder: 'Pre-Order', backorder: 'Backorder', limitedavailability: 'Limited Availability', discontinued: 'Discontinued', instoreonly: 'In Store Only', onlineonly: 'Online Only' }; return map[k] || t.replace(/([a-z])([A-Z])/g, '$1 $2'); };
 if (prodLD) {
   // A ProductGroup carries no offers of its own: price, stock and photos live on each variant.
-  const group = [].concat(prodLD.hasVariant || []).filter(v => v && typeof v === 'object');
-  const offers = [prodLD.offers].concat(group.map(v => v.offers)).flatMap(x => [].concat(x || [])).flatMap(o => o && o.offers ? [].concat(o.offers) : [o]).filter(Boolean);
+  const group = variantsOf(prodLD);
+  const offers = [plainLD && plainLD.offers, prodLD.offers].concat(group.map(v => v.offers)).flatMap(x => [].concat(x || [])).flatMap(o => o && o.offers ? [].concat(o.offers) : [o]).filter(Boolean);
   const specOf = o => [].concat(o.priceSpecification || []).filter(Boolean);
   const livePrice = o => { if (o.price != null && o.price !== '') return o.price; if (o.lowPrice != null) return o.lowPrice; const sp = specOf(o).find(x => !/Strikethrough|ListPrice|SRP|MSRP/i.test(String(x.priceType || '')) && x.price != null); return sp ? sp.price : null; };
   const o = offers.find(x => livePrice(x) != null && /InStock|LimitedAvailability|PreOrder/i.test(String(x.availability || ''))) || offers.find(x => livePrice(x) != null) || offers[0] || {};
@@ -241,7 +246,7 @@ if (prodLD) {
   const availOffer = inStock ? offers.find(x => /InStock|LimitedAvailability/i.test(String(x.availability || ''))) : o;
   product = { name: norm(prodLD.name), brand: str(prodLD.brand), sku: str(prodLD.sku) || str(prodLD.mpn) || str(prodLD.productGroupID), description: norm(prodLD.description) || null,
     price: livePrice(o), high: prices.length > 1 ? Math.max(...prices) : null, low: prices.length > 1 ? Math.min(...prices) : null, currency: o.priceCurrency || (specOf(o)[0] || {}).priceCurrency || null,
-    availability: (availOffer && availOffer.availability ? String(availOffer.availability).split('/').pop().replace(/([a-z])([A-Z])/g, '$1 $2') : null), images: [...new Set(imgs)].map(u => u.replace(/_(\d+)x(?=\.\w+(\?|$))/, '_1600x')),
+    availability: (availOffer && availOffer.availability ? availText(availOffer.availability) : null), images: [...new Set(imgs)].map(u => u.replace(/_(\d+)x(?=\.\w+(\?|$))/, '_1600x')),
     rating: rating ? { value: rating.ratingValue, count: rating.reviewCount || rating.ratingCount } : null, url: abs(o.url) };
 } else if (meta('og:type') === 'product' || meta('product:price:amount', 'og:price:amount')) {
   product = { name: meta('og:title'), brand: meta('product:brand'), price: meta('product:price:amount', 'og:price:amount'), currency: meta('product:price:currency', 'og:price:currency'), availability: meta('product:availability', 'og:availability'), description: meta('og:description'), images: [abs(meta('og:image'))].filter(Boolean) };
@@ -267,13 +272,13 @@ if (product) {
   const cleanOpt = s => norm(s).replace(/\s*[-–(]\s*(sold out|out of stock|unavailable|notify me)\)?\s*$/i, '');
   const uniq = a => [...new Set(a.map(cleanOpt).filter(x => x && x.length <= 40 && !/^(select|choose|pick)\b/i.test(x)))];
   const soldOut = [];
-  const declared = prodLD ? [].concat(prodLD.hasVariant || []).filter(o => o && typeof o === 'object') : [];
+  const declared = variantsOf(prodLD);
   const variants = prodLD ? declared.concat(ld.filter(o => o !== prodLD && o.isVariantOf && typeOf(o).includes('Product') && !declared.includes(o))) : [];
   const ldValues = k => [].concat(prodLD ? prodLD[k] || [] : [], ...variants.map(v => [].concat(v[k] || []))).map(str).filter(Boolean);
   let sizes = uniq(ldValues('size')), colors = uniq(ldValues('color'));
   for (const v of variants) {
     const vo = [].concat(v.offers || [])[0];
-    if (v.size && vo && /OutOfStock|SoldOut|Discontinued/i.test(String(vo.availability || ''))) soldOut.push(str(v.size));
+    if (v.size && vo && /Out\s*of\s*Stock|SoldOut|Discontinued/i.test(String(vo.availability || ''))) soldOut.push(str(v.size));
   }
   let compareAt = null;
   try {
@@ -314,10 +319,24 @@ if (product) {
   if (!sizes.length) sizes = domOptions(/size/i);
   if (!colors.length) colors = domOptions(/colou?r/i);
   if (!compareAt && prodLD) {
-    const everyOffer = [prodLD.offers].concat([].concat(prodLD.hasVariant || []).map(v => v && v.offers)).flatMap(x => [].concat(x || [])).flatMap(o => o && o.offers ? [].concat(o.offers) : [o]);
+    const everyOffer = [prodLD.offers, plainLD && plainLD.offers].concat(variantsOf(prodLD).map(v => v && v.offers)).flatMap(x => [].concat(x || [])).flatMap(o => o && o.offers ? [].concat(o.offers) : [o]);
     const specs = everyOffer.flatMap(o => [].concat((o && o.priceSpecification) || []));
     const list = specs.find(p => p && /Strikethrough|ListPrice|SRP|MSRP/i.test(String(p.priceType || '')));
     if (list && list.price != null && +list.price > +product.price) compareAt = String(list.price);
+  }
+  if (!compareAt) {
+    // Shops that publish only the sale price in structured data show the old one in the price block: two amounts, the second equal to the live price (or a struck-through one).
+    try {
+      const amt = t => [...String(t).matchAll(/(?:US\s?)?[$\u20ac\u00a3\u00a5]\s?(\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)/g)].map(m => parseFloat(m[1].replace(/,/g, '')));
+      const live = parseFloat(product.price);
+      for (const el of doc.querySelectorAll('[class*="rice" i],[data-test*="price" i],[data-testid*="price" i]')) {
+        if (isHidden(el) || el.closest('[class*="ecommend" i],[class*="arousel" i],[class*="imilar" i]')) continue;
+        const nums = amt(el.innerText || el.textContent);
+        if (nums.length >= 2 && nums.length <= 3 && Math.abs(nums[nums.length - 1] - live) < 0.01 && nums[0] > live) { compareAt = String(nums[0]); break; }
+        const struck = [...el.querySelectorAll('s,del,strike,[style*="line-through"]')].map(e => amt(e.textContent)[0]).find(n => n > live);
+        if (struck) { compareAt = String(struck); break; }
+      }
+    } catch (e) {}
   }
   if (!compareAt) { const m = meta('product:original_price:amount', 'og:original_price:amount'); if (m && +m > +product.price) compareAt = m; }
   const category = prodLD && str(prodLD.category);
