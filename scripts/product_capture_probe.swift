@@ -57,6 +57,7 @@ func capture(_ url: URL) async -> [String: Any] {
     let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 430, height: 932), configuration: configuration)
     webView.customUserAgent = userAgent
     let window = NSWindow(contentRect: CGRect(x: -2000, y: -2000, width: 430, height: 932), styleMask: [.borderless], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
     window.contentView = webView
     window.orderBack(nil)
     let navigator = Navigator()
@@ -71,7 +72,8 @@ func capture(_ url: URL) async -> [String: Any] {
     for attempt in 0..<10 {
         if let probe = try? await webView.callAsyncJavaScript(probeScript, contentWorld: .page) as? String,
            let parts = try? JSONSerialization.jsonObject(with: Data(probe.utf8)) as? [Any],
-           let length = parts.last as? Int, length > 400 || attempt >= 3 { break }
+           let length = parts.last as? Int, length > 400, attempt >= 2 { break }
+        if attempt >= 6 { break }
         try? await Task.sleep(for: .seconds(2))
     }
     try? await Task.sleep(for: .seconds(1))

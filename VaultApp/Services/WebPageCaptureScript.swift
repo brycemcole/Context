@@ -247,6 +247,8 @@ if (prodLD) {
   product = { name: meta('og:title'), brand: meta('product:brand'), price: meta('product:price:amount', 'og:price:amount'), currency: meta('product:price:currency', 'og:price:currency'), availability: meta('product:availability', 'og:availability'), description: meta('og:description'), images: [abs(meta('og:image'))].filter(Boolean) };
 }
 if (product) {
+  // Clean the brand: a bare URL is not a brand, "Gymshark | We Do Gym" is Gymshark, and a brand equal to the product name is the line, not the maker.
+  if (product.brand) { let b = norm(String(product.brand)); if (/^https?:/i.test(b)) b = ''; else b = norm(b.split(/\s[|\u2013\u2014]\s/)[0]); product.brand = b && b !== norm(product.name || '') ? b : null; }
   // Shops that publish the price only in their Open Graph tags (common on ProductGroup pages).
   if (product.price == null) product.price = meta('product:price:amount', 'og:price:amount', 'product:sale_price:amount');
   if (product.currency == null) product.currency = meta('product:price:currency', 'og:price:currency', 'product:sale_price:currency');
