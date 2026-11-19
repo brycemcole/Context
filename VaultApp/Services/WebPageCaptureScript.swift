@@ -227,17 +227,37 @@ const str = v => v == null ? null : (typeof v === 'object' ? (v.name || v['@id']
 let product = null;
 const prodLD = ld.find(o => typeOf(o).some(t => /^Product(Group)?$/.test(t)));
 if (prodLD) {
-  const offers = [].concat(prodLD.offers || []).flatMap(o => o && o.offers ? [].concat(o.offers) : [o]).filter(Boolean);
-  const o = offers[0] || {};
-  const imgs = [].concat(prodLD.image || []).map(i => typeof i === 'string' ? i : (i && (i.url || i.contentUrl))).map(abs).filter(Boolean);
-  const prices = offers.map(x => parseFloat(x.price != null ? x.price : x.lowPrice)).filter(x => !isNaN(x));
+  // A ProductGroup carries no offers of its own: price, stock and photos live on each variant.
+  const group = [].concat(prodLD.hasVariant || []).filter(v => v && typeof v === 'object');
+  const offers = [prodLD.offers].concat(group.map(v => v.offers)).flatMap(x => [].concat(x || [])).flatMap(o => o && o.offers ? [].concat(o.offers) : [o]).filter(Boolean);
+  const specOf = o => [].concat(o.priceSpecification || []).filter(Boolean);
+  const livePrice = o => { if (o.price != null && o.price !== '') return o.price; if (o.lowPrice != null) return o.lowPrice; const sp = specOf(o).find(x => !/Strikethrough|ListPrice|SRP|MSRP/i.test(String(x.priceType || '')) && x.price != null); return sp ? sp.price : null; };
+  const o = offers.find(x => livePrice(x) != null && /InStock|LimitedAvailability|PreOrder/i.test(String(x.availability || ''))) || offers.find(x => livePrice(x) != null) || offers[0] || {};
+  const imgOf = i => typeof i === 'string' ? i : (i && (i.url || i.contentUrl));
+  const imgs = [].concat(prodLD.image || [], ...group.slice(0, 12).map(v => v.image || [])).map(imgOf).map(abs).filter(Boolean);
+  const prices = offers.map(x => parseFloat(livePrice(x))).filter(x => !isNaN(x));
   const rating = prodLD.aggregateRating;
-  product = { name: norm(prodLD.name), brand: str(prodLD.brand), sku: str(prodLD.sku) || str(prodLD.mpn), description: norm(prodLD.description) || null,
-    price: o.price != null ? o.price : (o.lowPrice != null ? o.lowPrice : null), high: prices.length > 1 ? Math.max(...prices) : null, low: prices.length > 1 ? Math.min(...prices) : null, currency: o.priceCurrency || null,
-    availability: (o.availability ? String(o.availability).split('/').pop().replace(/([a-z])([A-Z])/g, '$1 $2') : null), images: imgs.map(u => u.replace(/_(\d+)x(?=\.\w+(\?|$))/, '_1600x')),
+  const inStock = offers.some(x => /InStock|LimitedAvailability/i.test(String(x.availability || '')));
+  const availOffer = inStock ? offers.find(x => /InStock|LimitedAvailability/i.test(String(x.availability || ''))) : o;
+  product = { name: norm(prodLD.name), brand: str(prodLD.brand), sku: str(prodLD.sku) || str(prodLD.mpn) || str(prodLD.productGroupID), description: norm(prodLD.description) || null,
+    price: livePrice(o), high: prices.length > 1 ? Math.max(...prices) : null, low: prices.length > 1 ? Math.min(...prices) : null, currency: o.priceCurrency || (specOf(o)[0] || {}).priceCurrency || null,
+    availability: (availOffer && availOffer.availability ? String(availOffer.availability).split('/').pop().replace(/([a-z])([A-Z])/g, '$1 $2') : null), images: [...new Set(imgs)].map(u => u.replace(/_(\d+)x(?=\.\w+(\?|$))/, '_1600x')),
     rating: rating ? { value: rating.ratingValue, count: rating.reviewCount || rating.ratingCount } : null, url: abs(o.url) };
 } else if (meta('og:type') === 'product' || meta('product:price:amount', 'og:price:amount')) {
   product = { name: meta('og:title'), brand: meta('product:brand'), price: meta('product:price:amount', 'og:price:amount'), currency: meta('product:price:currency', 'og:price:currency'), availability: meta('product:availability', 'og:availability'), description: meta('og:description'), images: [abs(meta('og:image'))].filter(Boolean) };
+}
+if (product) {
+  // Shops that publish the price only in their Open Graph tags (common on ProductGroup pages).
+  if (product.price == null) product.price = meta('product:price:amount', 'og:price:amount', 'product:sale_price:amount');
+  if (product.currency == null) product.currency = meta('product:price:currency', 'og:price:currency', 'product:sale_price:currency');
+  if (!product.images || !product.images.length) { const im = abs(meta('og:image:secure_url', 'og:image', 'twitter:image')); if (im) product.images = [im]; }
+  if (!product.brand) product.brand = meta('product:brand', 'og:brand');
+}
+if (!product) {
+  // Last resort: schema.org microdata on shops that publish no JSON-LD.
+  const item = doc.querySelector('[itemtype*="schema.org/Product" i]');
+  const prop = (root0, k) => { const e = root0 && root0.querySelector(`[itemprop="${k}"]`); return e ? norm(e.getAttribute('content') || e.getAttribute('href') || e.textContent) : null; };
+  if (item && prop(item, 'price')) product = { name: prop(item, 'name'), brand: prop(item, 'brand'), price: prop(item, 'price'), currency: prop(item, 'priceCurrency'), availability: (prop(item, 'availability') || '').split('/').pop().replace(/([a-z])([A-Z])/g, '$1 $2') || null, images: [abs(prop(item, 'image'))].filter(Boolean) };
 }
 if (product) {
   // Shopping details a listing card shows: variant sizes and colours, any
@@ -292,7 +312,8 @@ if (product) {
   if (!sizes.length) sizes = domOptions(/size/i);
   if (!colors.length) colors = domOptions(/colou?r/i);
   if (!compareAt && prodLD) {
-    const specs = [].concat(prodLD.offers || []).flatMap(o => [].concat((o && o.priceSpecification) || []));
+    const everyOffer = [prodLD.offers].concat([].concat(prodLD.hasVariant || []).map(v => v && v.offers)).flatMap(x => [].concat(x || [])).flatMap(o => o && o.offers ? [].concat(o.offers) : [o]);
+    const specs = everyOffer.flatMap(o => [].concat((o && o.priceSpecification) || []));
     const list = specs.find(p => p && /Strikethrough|ListPrice|SRP|MSRP/i.test(String(p.priceType || '')));
     if (list && list.price != null && +list.price > +product.price) compareAt = String(list.price);
   }
