@@ -149,7 +149,7 @@ enum VaultThumbnailLoadPriority: Int, Comparable, Sendable {
 /// Limits thumbnail decoding without making the queue FIFO. A newly visible
 /// cell should be able to pass work that was queued for cells the user just
 /// scrolled past.
-private actor VaultThumbnailWorkGate {
+actor VaultThumbnailWorkGate {
     private struct Waiter {
         let id: UUID
         let priority: VaultThumbnailLoadPriority
@@ -318,7 +318,7 @@ enum VaultWorkPriority {
     case background
 }
 
-private actor VaultImportGate {
+actor VaultImportGate {
     private var locked = false
     private var userWaiters: [CheckedContinuation<Void, Never>] = []
     private var backgroundWaiters: [CheckedContinuation<Void, Never>] = []
@@ -568,7 +568,7 @@ actor VaultNetworkFetchGate {
     }
 }
 
-private actor VaultManifestWriter {
+actor VaultManifestWriter {
     private var newestGeneration = 0
 
     func perform<T>(
@@ -1681,7 +1681,7 @@ final class VaultViewModel: ObservableObject {
     @Published private(set) var hasVault = false
     @Published private(set) var isUnlocked = false
     private var manifestStorage: VaultManifest = .empty
-    private(set) var manifest: VaultManifest {
+    var manifest: VaultManifest {
         get { manifestStorage }
         set { applyManifest(newValue) }
     }
@@ -1689,7 +1689,7 @@ final class VaultViewModel: ObservableObject {
     @Published private(set) var searchRevision = 0
     @Published private(set) var visibilityRevision = 0
     @Published private(set) var isSearchIndexReady = false
-    @Published private(set) var isBusy = false
+    @Published var isBusy = false
     @Published private(set) var isRestoringVault = true
     /// Existing vaults stay on a neutral launch surface until device-only
     /// automatic unlock either succeeds or definitively falls back to setup.
@@ -1792,10 +1792,10 @@ final class VaultViewModel: ObservableObject {
     @Published var pendingSearchQuery: String?
     @Published var pendingMangaResume: MangaReadingResume?
 
-    private var config: VaultConfig?
+    var config: VaultConfig?
     private var linkeeperImportTask: Task<Void, Never>?
-    private var vaultSessionID = UUID()
-    private var key: SymmetricKey? {
+    var vaultSessionID = UUID()
+    var key: SymmetricKey? {
         didSet { vaultSessionID = UUID() }
     }
     var semanticIndexAccess: (folderURL: URL, key: SymmetricKey, vaultID: UUID)? {
@@ -1810,26 +1810,26 @@ final class VaultViewModel: ObservableObject {
     private var thumbnailPrefetchPositions: [UUID: Int] = [:]
     private var thumbnailPrefetchRequestedIDs = Set<UUID>()
     private let thumbnailPrefetcher = VaultThumbnailPrefetcher()
-    private var previewCache = BoundedCache<UUID, URL>(limit: 12)
+    var previewCache = BoundedCache<UUID, URL>(limit: 12)
     private var previewRequestTasks: [UUID: Task<URL, Error>] = [:]
     private var previewRequestConsumers: [UUID: Set<UUID>] = [:]
-    private var thumbnailCache = BoundedCache<UUID, URL>(limit: 1_000)
-    private var comicPageCache = BoundedCache<String, URL>(limit: 200)
-    private var comicPagePathsCache = BoundedCache<UUID, [String]>(limit: 12)
-    private var comicPagePathsRequestTasks: [UUID: Task<[String], Error>] = [:]
-    private var comicPageRequestTasks: [String: Task<URL?, Never>] = [:]
+    var thumbnailCache = BoundedCache<UUID, URL>(limit: 1_000)
+    var comicPageCache = BoundedCache<String, URL>(limit: 200)
+    var comicPagePathsCache = BoundedCache<UUID, [String]>(limit: 12)
+    var comicPagePathsRequestTasks: [UUID: Task<[String], Error>] = [:]
+    var comicPageRequestTasks: [String: Task<URL?, Never>] = [:]
     // Two wide: extraction writes plaintext page files (bitmaps have their own
     // gate), and one lane of background prefetch alongside the visible page
     // keeps the 40-page runway from filling strictly serially. The gate is
     // priority-aware, so a newly visible page still jumps the queue.
-    private let comicPageWorkGate = VaultThumbnailWorkGate(limit: 2)
+    let comicPageWorkGate = VaultThumbnailWorkGate(limit: 2)
     private var thumbnailBackfillTasks: [UUID: Task<Void, Never>] = [:]
     private var thumbnailBackfillCancellationTasks: [UUID: Task<Void, Never>] = [:]
-    private var linkMetadataFetches: Set<UUID> = []
+    var linkMetadataFetches: Set<UUID> = []
     private var pageArchivesInFlight = Set<UUID>()
-    private var linkMetadataTasks: [UUID: Task<Void, Never>] = [:]
-    private var linkMetadataRetryAfter: [UUID: Date] = VaultViewModel.loadLinkMetadataRetrySchedule()
-    private var entriesByID: [UUID: VaultEntry] = [:]
+    var linkMetadataTasks: [UUID: Task<Void, Never>] = [:]
+    var linkMetadataRetryAfter: [UUID: Date] = VaultViewModel.loadLinkMetadataRetrySchedule()
+    var entriesByID: [UUID: VaultEntry] = [:]
     private var searchDocumentsByID: [UUID: VaultSearchDocument] = [:]
     private var searchReuseKeysByID: [UUID: VaultSearchReuseKey] = [:]
     private var searchIndexedFolders: [VaultFolder] = []
@@ -1848,7 +1848,7 @@ final class VaultViewModel: ObservableObject {
         )
     }
     private(set) var tagCounts: [String: Int] = [:]
-    private var activeEntriesByFolderID: [UUID: [VaultEntry]] = [:]
+    var activeEntriesByFolderID: [UUID: [VaultEntry]] = [:]
     private var foldersByID: [UUID: VaultFolder] = [:]
     private var childFolderIDsByParent: [UUID: [UUID]] = [:]
     private var hiddenHierarchyFolderIDs: Set<UUID> = []
@@ -1893,7 +1893,7 @@ final class VaultViewModel: ObservableObject {
     private static let accessJournalGranularity: TimeInterval = 60 * 60
     private let thumbnailPipeline = VaultThumbnailPipeline()
     private let thumbnailBackfillLimiter = VaultThumbnailWorkGate(limit: 1)
-    private let importGate = VaultImportGate()
+    let importGate = VaultImportGate()
     private let preparedImportCommitGate = VaultImportGate()
     private var localImportLimiter = VaultLocalImportLimiter()
     private var localImportBatchCount = 0
@@ -1920,8 +1920,8 @@ final class VaultViewModel: ObservableObject {
     private let ocrWorkLimiter = VaultConcurrencyLimiter(limit: 1)
     private let xRequestLimiter = VaultConcurrencyLimiter(limit: 1)
     private let xRequestPacer = VaultRequestPacer(minimumInterval: .seconds(3))
-    private let manifestWriter = VaultManifestWriter()
-    private var manifestGeneration = 0
+    let manifestWriter = VaultManifestWriter()
+    var manifestGeneration = 0
     private var deferredManifestSaveTask: Task<Void, Never>?
     private var foregroundInboxRetryTask: Task<Void, Never>?
     private var sharedInboxDrainTask: Task<Void, Never>?
@@ -1931,7 +1931,7 @@ final class VaultViewModel: ObservableObject {
     var testSocialArchiveResolver: (@MainActor (URL) async -> ImportPayload?)?
     var testManifestPersistFailureCount = 0
 #endif
-    private var socialLinkMigrationTask: Task<Void, Never>?
+    var socialLinkMigrationTask: Task<Void, Never>?
     private var activationInFlight = false
     private var isDrainingSharedInbox = false
     private var sessionBiometricCheckInFlight = false
@@ -2611,32 +2611,6 @@ final class VaultViewModel: ObservableObject {
             ? "Wayback capture requested. The copy usually appears within a few minutes."
             : "The Wayback Machine refused the capture request. It may be rate limiting."
         return accepted
-    }
-
-    /// Items the user started but has not finished, most recent first.
-    ///
-    /// Reading position, elapsed time, and completion were already persisted;
-    /// nothing surfaced them, so resuming meant navigating back by memory.
-    func continueReadingEntries(limit: Int = 12) -> [VaultEntry] {
-        manifest.entries
-            .filter { entry in
-                guard entry.deletedAt == nil, !entry.ephemeralDuplicate else { return false }
-                guard entry.lastReadAt != nil, entry.completedAt == nil else { return false }
-                // Only content with a meaningful resume position qualifies.
-                let hasPosition = (entry.lastPageIndex ?? 0) > 0 || (entry.lastChapterIndex ?? 0) > 0
-                guard hasPosition else { return false }
-                return entryCanAppearInAggregate(entry)
-            }
-            .sorted { ($0.lastReadAt ?? .distantPast) > ($1.lastReadAt ?? .distantPast) }
-            .prefix(limit)
-            .map { $0 }
-    }
-
-    /// Fractional progress through an item, when its length is known.
-    func readingProgress(for entry: VaultEntry) -> Double? {
-        guard let pageCount = entry.pageCount, pageCount > 1,
-              let lastPage = entry.lastPageIndex else { return nil }
-        return min(1, max(0, Double(lastPage) / Double(pageCount - 1)))
     }
 
     /// Permanently deletes trashed items whose retention window has elapsed.
@@ -4010,238 +3984,9 @@ final class VaultViewModel: ObservableObject {
         endMediaImportBatch()
     }
 
-    func importMangaFolder(_ directory: URL) async {
-        await importGate.acquire()
-        defer { Task { await importGate.release() } }
-        guard let folderURL, let key else { return }
-        let didAccess = directory.startAccessingSecurityScopedResource()
-        defer { if didAccess { directory.stopAccessingSecurityScopedResource() } }
-        let archives: [URL] = await Task.detached(priority: .utility) { () -> [URL] in
-            let keys: [URLResourceKey] = [.isRegularFileKey]
-            guard let enumerator = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: keys) else { return [] }
-            return enumerator.compactMap { $0 as? URL }
-                .filter { $0.pathExtension.lowercased() == "cbz" }
-                .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
-        }.value
-        guard !archives.isEmpty else {
-            recordImportFailure("No CBZ files were found in that folder.", label: "Manga import failed")
-            return
-        }
-
-        isBusy = true
-        errorMessage = nil
-        defer { isBusy = false }
-        let startingManifest = manifest
-        let sessionID = vaultSessionID
-        transferProgress = 0.05
-        syncStatus = "Importing \(archives.count) manga files in background"
-        let sourceFolderName = directory.lastPathComponent
-        let result = await Task.detached(priority: .userInitiated) {
-            MangaImportPipeline.importArchives(
-                archives,
-                sourceFolderName: sourceFolderName,
-                folderURL: folderURL,
-                key: key,
-                startingManifest: startingManifest,
-                persistManifest: false
-            )
-        }.value
-        do {
-            _ = try await commitPreparedImport(result.manifest, baseline: startingManifest, folderURL: folderURL, key: key, sessionID: sessionID)
-        } catch {
-            recordImportFailure(error, label: "Manga import failed")
-            transferProgress = nil
-            return
-        }
-        let imported = result.imported
-        let duplicates = result.duplicates
-        let failures = result.failures
-        transferProgress = nil
-        statusMessage = duplicates == 0
-            ? "Imported \(imported) manga chapter\(imported == 1 ? "" : "s") into series folders."
-            : "Imported \(imported) missing chapter\(imported == 1 ? "" : "s"); \(duplicates) duplicate\(duplicates == 1 ? "" : "s") staged temporarily."
-        if !failures.isEmpty {
-            recordImportFailure("Could not import: \(failures.prefix(3).joined(separator: ", "))", label: "Manga import failed")
-        }
-        syncStatus = localSaveStatus("Manga saved")
-    }
-
-    /// Downloads a browsed source chapter, packs it into a CBZ, and imports it
-    /// into the vault's manga shelf. Returns the created entry so the UI can
-    /// open the reader.
-    @discardableResult
-    func importSourceChapter(
-        _ chapter: MangaSourceChapter,
-        item: MangaSourceItem,
-        source: MangaSource
-    ) async -> VaultEntry? {
-        await importGate.acquire()
-        defer { Task { await importGate.release() } }
-        guard let folderURL, let key else { return nil }
-        isBusy = true
-        errorMessage = nil
-        defer { isBusy = false }
-        let baseline = manifest
-        let sessionID = vaultSessionID
-        do {
-            let result = try await MangaSourceImport.importChapter(
-                item: item,
-                chapter: chapter,
-                sourceName: source.name,
-                folderURL: folderURL,
-                key: key,
-                currentManifest: baseline,
-                mangaRootID: nil,
-                persistManifest: false
-            )
-            _ = try await commitPreparedImport(result.manifest, baseline: baseline, folderURL: folderURL, key: key, sessionID: sessionID)
-            statusMessage = "Imported \(result.entry.bookTitle ?? result.entry.originalName)"
-            return result.entry
-        } catch {
-            recordImportFailure(error, label: "Manga import failed")
-            return nil
-        }
-    }
-
-    /// Adds a manga series to the library as an immediate, queued promise.
-    /// The series folder is created right away and a background task is
-    /// started that downloads chapters one at a time (paced to respect the
-    /// source's rate limits), importing each into the folder as it lands.
-    @discardableResult
-    func queueMangaImport(
-        item: MangaSourceItem,
-        source: MangaSource
-    ) async -> UUID? {
-        guard folderURL != nil, key != nil else { return nil }
-        guard let adapter = MangaSourceRegistry.adapter(for: source) else {
-            recordImportFailure("This source has no live adapter yet.", label: "Manga import failed")
-            return nil
-        }
-        let folderID = registerMangaSeriesFolder(for: item.title)
-        guard folderID != nil else {
-            recordImportFailure("Could not create the manga series folder.", label: "Manga import failed")
-            return nil
-        }
-
-        let operationID = entryTransferState.log(
-            "Adding \(item.title)",
-            detail: "Queued",
-            progress: 0,
-            currentItemName: item.title,
-            systemImage: "arrow.down.circle"
-        )
-        statusMessage = "Added \(item.title) to your library — downloading chapters…"
-
-        Task { [weak self] in
-            guard let self else { return }
-            do {
-                let chapters = try await adapter.chapters(for: item)
-                guard !chapters.isEmpty else {
-                    await MainActor.run {
-                        self.entryTransferState.fail(operationID, error: MangaSourceImport.ImportError.noChapters)
-                        self.statusMessage = "No downloadable chapters for \(item.title)."
-                    }
-                    return
-                }
-                let ordered = chapters.sorted { lhs, rhs in
-                    let l = lhs.chapter ?? .greatestFiniteMagnitude
-                    let r = rhs.chapter ?? .greatestFiniteMagnitude
-                    return l == r
-                        ? (lhs.publishedAt ?? .distantPast) < (rhs.publishedAt ?? .distantPast)
-                        : l < r
-                }
-                var imported = 0
-                var failed = 0
-                let total = ordered.count
-                for chapter in ordered {
-                    try Task.checkCancellation()
-                    if await self.importSourceChapter(chapter, item: item, source: source) != nil {
-                        imported += 1
-                        self.entryTransferState.update(
-                            operationID,
-                            detail: "Imported \(imported) of \(total) chapters",
-                            progress: Double(imported) / Double(total),
-                            currentItemName: chapter.chapter.map { "Chapter \($0)" } ?? item.title
-                        )
-                    } else {
-                        failed += 1
-                    }
-                }
-                await MainActor.run {
-                    if imported == 0 && failed > 0 {
-                        self.entryTransferState.fail(operationID, error: MangaSourceImport.ImportError.downloadFailed(item.title))
-                        self.statusMessage = "Could not download any chapters for \(item.title)."
-                    } else {
-                        self.entryTransferState.complete(operationID, detail: "Imported \(imported) chapter\(imported == 1 ? "" : "s") — \(failed) skipped")
-                        self.statusMessage = "Added \(item.title) to your library."
-                    }
-                }
-            } catch {
-                await MainActor.run {
-                    self.entryTransferState.fail(operationID, error: error)
-                }
-            }
-        }
-        return folderID
-    }
-
-    private func registerMangaSeriesFolder(for title: String) -> UUID? {
-        let normalized = BookArchiveService.normalizedSeriesTitle(title)
-        if let existing = currentFolders.first(where: {
-            $0.parentID != nil && BookArchiveService.normalizedSeriesTitle($0.name).caseInsensitiveCompare(normalized) == .orderedSame
-        }) {
-            return existing.id
-        }
-        let mangaID = currentFolders.first(where: {
-            $0.parentID == nil && $0.name.caseInsensitiveCompare("Manga") == .orderedSame
-        })?.id
-        createFolder(named: normalized, iconName: "books.vertical.fill", parentID: mangaID)
-        return currentFolders.first(where: {
-            $0.parentID == mangaID && BookArchiveService.normalizedSeriesTitle($0.name).caseInsensitiveCompare(normalized) == .orderedSame
-        })?.id
-    }
-
     @discardableResult
     func importPayloads(_ payloads: [ImportPayload]) async -> Bool {
         await importPayloads(payloads, destinationFolderID: selectedFolderID)
-    }
-
-    @discardableResult
-    func replaceArchive(_ entry: VaultEntry, with media: [LoadedSocialPostArchive.Media], sourceApplication: String? = nil, sourceURL: String? = nil) async -> Bool {
-        guard await saveArchiveMedia(media, sourceApplication: sourceApplication, sourceURL: sourceURL, destinationFolderID: entry.folderID) else { return false }
-        moveToTrash(entryIDs: [entry.id])
-        statusMessage = "Saved media to the folder and replaced the post."
-        return true
-    }
-
-    @discardableResult
-    func saveArchiveMedia(_ media: [LoadedSocialPostArchive.Media], sourceApplication: String? = nil, sourceURL: String? = nil, destinationFolderID: UUID?) async -> Bool {
-        guard !media.isEmpty else { return false }
-        var payloads: [ImportPayload] = []
-        for item in media {
-            guard let url = try? await item.preparedFileURL(),
-                  let data = await Task.detached(priority: .userInitiated, operation: {
-                      try? Data(contentsOf: url)
-                  }).value else { continue }
-            let contentType = UTType(item.metadata.contentTypeIdentifier) ?? (item.metadata.kind == .photo ? .jpeg : .mpeg4Movie)
-            let ext = contentType.preferredFilenameExtension ?? (item.metadata.kind == .photo ? "jpg" : "mp4")
-            payloads.append(ImportPayload(
-                data: data,
-                originalName: "post-\(item.id + 1).\(ext)",
-                contentType: contentType,
-                kind: VaultStore.kind(for: contentType),
-                capturedAt: Date(),
-                sourceURL: item.metadata.sourceURL,
-                sourceApplication: sourceApplication ?? sourceURL
-            ))
-        }
-        guard !payloads.isEmpty else {
-            recordImportFailure("No media could be read from this archive.")
-            return false
-        }
-        let ok = await importPayloads(payloads, destinationFolderID: destinationFolderID)
-        statusMessage = ok ? "Saved \(payloads.count) item\(payloads.count == 1 ? "" : "s") from the archive." : statusMessage
-        return ok
     }
 
     @discardableResult
@@ -5471,31 +5216,14 @@ final class VaultViewModel: ObservableObject {
         }
     }
 
-    private func scheduleLinkRetry(for entryID: UUID, after interval: TimeInterval) {
+    func scheduleLinkRetry(for entryID: UUID, after interval: TimeInterval) {
         linkMetadataRetryAfter[entryID] = Date().addingTimeInterval(interval)
         persistLinkMetadataRetrySchedule()
     }
 
-    private func clearLinkRetry(for entryID: UUID) {
+    func clearLinkRetry(for entryID: UUID) {
         guard linkMetadataRetryAfter.removeValue(forKey: entryID) != nil else { return }
         persistLinkMetadataRetrySchedule()
-    }
-
-    /// Returns true for every archive-capable social post URL so legacy links
-    /// never fall through to generic LinkPresentation/thumbnail enrichment.
-    /// A network failure leaves the original link intact and schedules a later
-    /// retry.
-    func isArchivableSocialLink(_ url: URL) -> Bool {
-        socialArchiveProvider(for: url) != nil
-    }
-    func archiveLinkOnDemand(_ entry: VaultEntry) async -> VaultEntry? {
-        guard entry.kind == .link else { return nil }
-        await retrySocialPostArchive(entry)
-        return manifest.entries.first(where: { $0.id == entry.id })
-    }
-
-    func retrySocialPostArchive(_ entry: VaultEntry) async {
-        _ = await retrySocialPostArchiveReportingOutcome(entry)
     }
 
     func waitForLinkWork(_ entryID: UUID, timeout: TimeInterval = 90) async {
@@ -5503,412 +5231,6 @@ final class VaultViewModel: ObservableObject {
         while linkMetadataFetches.contains(entryID), Date() < deadline, !Task.isCancelled {
             try? await Task.sleep(for: .milliseconds(300))
         }
-    }
-
-    enum SocialPostArchiveRetryOutcome: Equatable {
-        case archived
-        case failed(String)
-        case alreadyRunning
-        case cancelled
-    }
-
-    func retrySocialPostArchiveReportingOutcome(_ entry: VaultEntry) async -> SocialPostArchiveRetryOutcome {
-        guard let folderURL, let key else { return .failed("Unlock the vault before retrying this post.") }
-
-        // Claim the entry before reading its stored source: source resolution
-        // suspends, and a second retry must not reset state around the pass
-        // that already owns this link.
-        guard linkMetadataFetches.insert(entry.id).inserted else { return .alreadyRunning }
-        defer { linkMetadataFetches.remove(entry.id) }
-
-        // A saved copy can carry a login or consent URL where the share link
-        // belongs, so accept any candidate a social provider recognises.
-        let candidates = await storedLinkCandidates(for: entry)
-        guard let sourceURL = preferredSocialArchiveSource(in: candidates),
-              let provider = socialArchiveProvider(for: sourceURL) else {
-            let failedID = entryTransferState.log(
-                "Retrying archive",
-                detail: entry.originalName,
-                currentItemName: entry.originalName,
-                systemImage: "arrow.clockwise",
-                key: Self.linkWorkOperationKey(entry.id)
-            )
-            entryTransferState.fail(
-                failedID,
-                error: VaultImportFailure(message: "This item doesn’t point at a post Context can archive.")
-            )
-            return .failed("This item doesn’t point at a post Context can archive.")
-        }
-
-        let operationID = entryTransferState.log(
-            "Retrying \(provider) archive",
-            detail: Self.linkPathDescriptor(for: sourceURL) ?? sourceURL.absoluteString,
-            currentItemName: Self.operationDisplayName(for: entry, sourceURL: sourceURL),
-            previewURL: sourceURL,
-            systemImage: "arrow.clockwise",
-            key: Self.linkWorkOperationKey(entry.id)
-        )
-
-        entryTransferState.clearSuppression(key: Self.socialLinkSweepOperationKey)
-        entryTransferState.clearSuppression(key: Self.linkWorkOperationKey(entry.id))
-        clearLinkRetry(for: entry.id)
-
-        guard entry.kind == .link || entry.isSocialPostArchive || entry.isArchivableSocialPost else {
-            entryTransferState.fail(
-                operationID,
-                error: VaultImportFailure(message: "This item is stored as a file, so it can’t be replaced with a post archive.")
-            )
-            return .failed("This item is stored as a file, so it can’t be replaced with a post archive.")
-        }
-
-        let requiresVideo: Bool
-        if provider == "Instagram" {
-            requiresVideo = await archivedPostContainsVideo(entry)
-        } else {
-            requiresVideo = false
-        }
-        guard var payload = await resolveGatedSharedMedia(from: sourceURL, requiresInstagramVideo: requiresVideo) else {
-            let error = await socialArchiveFailure(provider: provider, url: sourceURL)
-            entryTransferState.fail(
-                operationID,
-                error: error
-            )
-            return .failed(error.localizedDescription)
-        }
-        payload.capturedAt = payload.capturedAt ?? entry.capturedAt
-        payload.sourceApplication = payload.sourceApplication ?? entry.sourceApplication
-        let replacementPayload = payload
-
-        await importGate.acquire(priority: .userInitiated)
-        defer { Task { await importGate.release() } }
-        guard !Task.isCancelled else { return .cancelled }
-        // Deleting the entry mid-flight is the one case that stays quiet.
-        guard manifest.entries.contains(where: { $0.id == entry.id }) else { return .cancelled }
-
-        let currentManifest = manifest
-        manifestGeneration += 1
-        let generation = manifestGeneration
-        do {
-            guard let replaced = try await manifestWriter.perform(generation: generation, {
-                try VaultStore.replaceEntryWithPayload(
-                    entry,
-                    with: replacementPayload,
-                    folderURL: folderURL,
-                    key: key,
-                    currentManifest: currentManifest
-                )
-            }) else { return .cancelled }
-            manifest = replaced
-            thumbnailCache.removeValue(forKey: entry.id)
-            previewCache.removeValue(forKey: entry.id)
-            entryTransferState.complete(
-                operationID,
-                label: entry.kind == .link ? "Archived: \(Self.operationDisplayName(for: entry, sourceURL: sourceURL))" : "Archive refreshed",
-                detail: "Replaced with newly downloaded \(provider) content"
-            )
-            syncStatus = localSaveStatus(entry.kind == .link ? "Archived \(provider) post" : "Refreshed \(provider) archive")
-            scheduleICloudUploadMonitoring()
-            return .archived
-        } catch {
-            entryTransferState.fail(operationID, error: error)
-            return .failed(error.localizedDescription)
-        }
-    }
-
-    private func archivedPostContainsVideo(_ entry: VaultEntry) async -> Bool {
-        if let rawSourceURL = entry.sourceURL,
-           let sourceURL = URL(string: rawSourceURL),
-           InstagramMediaService.isVideoPostURL(sourceURL) {
-            return true
-        }
-        if let storedURL = await storedLinkURL(for: entry),
-           InstagramMediaService.isVideoPostURL(storedURL) {
-            return true
-        }
-        guard let archiveURL = await previewURL(for: entry),
-              let archive = try? SocialPostArchiveService.loadArchive(at: archiveURL) else { return false }
-        defer { archive.removeExtractedFiles() }
-        if archive.document.media.contains(where: { $0.kind == .video }) {
-            return true
-        }
-        return URL(string: archive.document.sourceURL).map(InstagramMediaService.isVideoPostURL) == true
-    }
-
-    /// What the archive pass did with a saved link. The enrichment pass needs
-    /// to tell "the entry is now a post archive" apart from "the post could not
-    /// be fetched", so a failed archive can still fill the link card instead of
-    /// leaving it blank.
-    enum SocialLinkMigrationOutcome {
-        case archived
-        case unavailable
-        case deferred
-        case notApplicable
-    }
-
-    @discardableResult
-    private func migrateLegacySocialLinkIfNeeded(for entry: VaultEntry, sourceURL: URL, claimedByCaller: Bool = false) async -> SocialLinkMigrationOutcome {
-        guard entry.kind == .link,
-              !entryIsInHiddenFolder(entry) || allowsHiddenLinkPreviewFetch,
-              let provider = socialArchiveProvider(for: sourceURL) else { return .notApplicable }
-        // Both entry points into archiving are automatic — the launch sweep and
-        // the library view's per-cell enrichment. Pausing archiving has to stop
-        // both, or scrolling silently restarts everything the user cancelled.
-        guard !entryTransferState.isSuppressed(key: Self.socialLinkSweepOperationKey),
-              !entryTransferState.isSuppressed(key: Self.linkWorkOperationKey(entry.id)) else { return .deferred }
-        if !claimedByCaller {
-            guard linkMetadataFetches.insert(entry.id).inserted else { return .deferred }
-        }
-        defer { if !claimedByCaller { linkMetadataFetches.remove(entry.id) } }
-        guard let folderURL, let key else { return .deferred }
-        if let retryAfter = linkMetadataRetryAfter[entry.id], retryAfter > Date() { return .deferred }
-
-        let operationID = entryTransferState.log(
-            "Archiving \(provider) post",
-            detail: Self.linkPathDescriptor(for: sourceURL) ?? sourceURL.absoluteString,
-            currentItemName: Self.operationDisplayName(for: entry, sourceURL: sourceURL),
-            previewURL: sourceURL,
-            systemImage: "archivebox.fill",
-            key: Self.linkWorkOperationKey(entry.id),
-            cancellation: { [weak self] in
-                self?.socialLinkMigrationTask?.cancel()
-                self?.linkMetadataTasks[entry.id]?.cancel()
-            }
-        )
-        guard !Task.isCancelled,
-              !entryTransferState.isCancellationRequested(operationID) else { return .deferred }
-        entryTransferState.update(
-            operationID,
-            detail: "Archiving the full \(provider) post",
-            currentItemName: Self.operationDisplayName(for: entry, sourceURL: sourceURL),
-            previewURL: sourceURL
-        )
-        guard var fetchedPayload = await resolveGatedSharedMedia(from: sourceURL) else {
-            scheduleLinkRetry(for: entry.id, after: provider == "X" ? 15 * 60 : 10 * 60)
-            entryTransferState.fail(
-                operationID,
-                error: await socialArchiveFailure(provider: provider, url: sourceURL)
-            )
-            return .unavailable
-        }
-        guard !entryTransferState.isCancellationRequested(operationID) else { return .deferred }
-        fetchedPayload.capturedAt = fetchedPayload.capturedAt ?? entry.capturedAt
-        fetchedPayload.sourceApplication = fetchedPayload.sourceApplication ?? entry.sourceApplication
-        let payload = fetchedPayload
-
-        await importGate.acquire(priority: .background)
-        defer { Task { await importGate.release() } }
-        guard !Task.isCancelled else {
-            entryTransferState.complete(operationID, label: "Archive deferred", detail: "The link remains saved")
-            return .deferred
-        }
-        guard manifest.entries.contains(where: { $0.id == entry.id && $0.kind == .link }) else {
-            entryTransferState.complete(operationID, label: "Archive skipped", detail: "The saved link changed")
-            return .deferred
-        }
-
-        let currentManifest = manifest
-        manifestGeneration += 1
-        let generation = manifestGeneration
-        do {
-            guard let migrated = try await manifestWriter.perform(generation: generation, {
-                try VaultStore.replaceEntryWithPayload(
-                    entry,
-                    with: payload,
-                    folderURL: folderURL,
-                    key: key,
-                    currentManifest: currentManifest
-                )
-            }) else {
-                entryTransferState.complete(operationID, label: "Archive deferred", detail: "The link remains saved")
-                return .deferred
-            }
-            manifest = migrated
-            if let updated = migrated.entries.first(where: { $0.id == entry.id }) {
-                entriesByID[entry.id] = updated
-                if let folderID = updated.folderID, var entries = activeEntriesByFolderID[folderID],
-                   let index = entries.firstIndex(where: { $0.id == entry.id }) {
-                    entries[index] = updated
-                    activeEntriesByFolderID[folderID] = entries
-                }
-            }
-            clearLinkRetry(for: entry.id)
-            thumbnailCache.removeValue(forKey: entry.id)
-            previewCache.removeValue(forKey: entry.id)
-            entryTransferState.complete(
-                operationID,
-                label: "Archived: \(Self.operationDisplayName(for: entry, sourceURL: sourceURL))",
-                detail: "Saved as a \(provider) post"
-            )
-            syncStatus = localSaveStatus("Archived \(provider) post")
-            scheduleICloudUploadMonitoring()
-            return .archived
-        } catch {
-            scheduleLinkRetry(for: entry.id, after: provider == "X" ? 15 * 60 : 10 * 60)
-            entryTransferState.fail(operationID, error: error)
-            return .unavailable
-        }
-    }
-
-    /// Converts every existing eligible social link into a full archive.
-    /// The work is deliberately sequential: each archive can download
-    /// multiple media objects, and a single serialized pass avoids a
-    /// download burst while still processing the whole library.
-    ///
-    /// This is triggered manually from Settings rather than running
-    /// automatically on unlock.
-    func archiveSocialLinks() async {
-        guard socialLinkMigrationTask == nil else { return }
-        entryTransferState.clearSuppression(key: Self.socialLinkSweepOperationKey)
-        let task = Task { @MainActor [weak self] in
-            guard let self else { return }
-            await self.performSocialLinkArchiveSweep()
-        }
-        socialLinkMigrationTask = task
-        await task.value
-        socialLinkMigrationTask = nil
-    }
-
-    var isSocialLinkArchiveRunning: Bool {
-        socialLinkMigrationTask != nil
-    }
-
-    private func performSocialLinkArchiveSweep() async {
-        let candidates = manifest.entries.filter { $0.deletedAt == nil && $0.kind == .link }
-        guard !candidates.isEmpty else { return }
-        guard !entryTransferState.isSuppressed(key: Self.socialLinkSweepOperationKey) else { return }
-
-        let operationID = entryTransferState.log(
-            "Checking saved links",
-            detail: "Looking for social posts among \(candidates.count) link\(candidates.count == 1 ? "" : "s")",
-            progress: 0,
-            currentItemName: candidates.first?.originalName,
-            systemImage: "link",
-            key: Self.socialLinkSweepOperationKey,
-            cancellation: { [weak self] in self?.socialLinkMigrationTask?.cancel() }
-        )
-        var eligibleCount = 0
-        var migratedCount = 0
-
-        for (index, entry) in candidates.enumerated() {
-            guard !Task.isCancelled, !entryTransferState.isCancellationRequested(operationID) else { return }
-            let sourceURL = await storedLinkURL(for: entry)
-            entryTransferState.update(
-                operationID,
-                detail: "Checking link \(index + 1) of \(candidates.count)",
-                progress: Double(index) / Double(candidates.count),
-                currentItemName: Self.operationDisplayName(for: entry, sourceURL: sourceURL),
-                previewURL: sourceURL
-            )
-            guard manifest.entries.contains(where: { $0.id == entry.id && $0.kind == .link }) else { continue }
-            guard let sourceURL,
-                  socialArchiveProvider(for: sourceURL) != nil else { continue }
-            eligibleCount += 1
-            _ = await migrateLegacySocialLinkIfNeeded(for: entry, sourceURL: sourceURL)
-            if manifest.entries.first(where: { $0.id == entry.id })?.kind != .link {
-                migratedCount += 1
-            }
-        }
-
-        entryTransferState.complete(
-            operationID,
-            label: "Saved link check complete",
-            detail: eligibleCount == 0
-                ? "No social posts found"
-                : migratedCount == 0
-                ? "No social links could be archived yet"
-                : "Archived \(migratedCount) of \(eligibleCount) social link\(eligibleCount == 1 ? "" : "s")"
-        )
-    }
-
-    private func storedLinkCandidates(for entry: VaultEntry) async -> [URL] {
-        var candidates: [URL] = []
-        func append(_ url: URL?) {
-            guard let url,
-                  ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
-                  !candidates.contains(url) else { return }
-            candidates.append(url)
-        }
-        if let sourceURL = entry.sourceURL,
-           let url = URL(string: sourceURL.trimmingCharacters(in: .whitespacesAndNewlines)) {
-            append(url)
-        }
-        if let preview = await previewURL(for: entry) {
-            if let raw = try? String(contentsOf: preview, encoding: .utf8) {
-                append(URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)))
-            }
-            if entry.isWebPageArchive,
-               let page = try? WebPageArchiveService.loadPage(at: preview) {
-                append(URL(string: page.document.sourceURL))
-                page.removeExtractedFiles()
-            }
-            if entry.isSocialPostArchive,
-               let post = try? SocialPostArchiveService.loadArchive(at: preview, extractMedia: false) {
-                append(URL(string: post.document.sourceURL))
-                post.removeExtractedFiles()
-            }
-        }
-        append(URL(string: entry.originalName.trimmingCharacters(in: .whitespacesAndNewlines)))
-        return candidates
-    }
-
-    private func preferredSocialArchiveSource(in candidates: [URL]) -> URL? {
-        let socialCandidates = candidates.filter { socialArchiveProvider(for: $0) != nil }
-        if let exactInstagramStory = socialCandidates.first(where: {
-            guard InstagramMediaService.isInstagramURL($0) else { return false }
-            let link = InstagramMediaService.link(from: $0)
-            if link.storyMediaID != nil { return true }
-            if case .story = link.kind { return true }
-            return false
-        }) {
-            return exactInstagramStory
-        }
-        return socialCandidates.first
-    }
-
-    private func storedLinkURL(for entry: VaultEntry) async -> URL? {
-        let candidates = await storedLinkCandidates(for: entry)
-        return candidates.first(where: { socialArchiveProvider(for: $0) != nil }) ?? candidates.first
-    }
-
-    private func socialArchiveProvider(for url: URL) -> String? {
-        guard ShareAttachmentPolicy.isArchivablePostURL(url) else { return nil }
-        if TweetMetadataService.isTweetURL(url) { return "X" }
-        if InstagramMediaService.isInstagramURL(url) { return "Instagram" }
-        if RedditMediaService.isRedditURL(url) { return "Reddit" }
-        if TumblrMediaService.isTumblrURL(url) { return "Tumblr" }
-        if ThreadsMediaService.isThreadsURL(url) { return "Threads" }
-        if TikTokMediaService.isTikTokURL(url) { return "TikTok" }
-        return nil
-    }
-
-    /// A failed archive reports the provider's own explanation when there is
-    /// one. Instagram publishes the reason through oEmbed, so the activity log
-    /// can say "restricted by region or age" or "no longer exists" instead of
-    /// listing every possibility.
-    private func socialArchiveFailure(provider: String, url: URL) async -> VaultOperationError {
-        var reason: String?
-        var isResolverFixable = false
-        if provider == "Instagram",
-           let unavailability = await InstagramMediaService.unavailability(for: url) {
-            reason = unavailability.message
-            isResolverFixable = unavailability.isArchiveableWithResolver
-        } else if provider == "Tumblr",
-                  let tumblrReason = await TumblrMediaService.unavailabilityReason(for: url) {
-            reason = tumblrReason
-            isResolverFixable = true
-        }
-        guard let reason else { return .linkUnreachable(provider) }
-        // Point at the fix instead of a dead end when the post is one an
-        // authenticated session could reach and none is configured.
-        let hint: String
-        if provider == "Instagram", isResolverFixable, !(await InstagramWebSession.hasSession()) {
-            hint = "\n\nSign in to Instagram in Context’s Settings, then try again."
-        } else if isResolverFixable && !SocialResolver.isConfigured && provider != "Instagram" {
-            hint = "\n\nAdd a Social Resolver in Settings to archive it."
-        } else {
-            hint = ""
-        }
-        return .linkWithheld(provider: provider, reason: reason + hint)
     }
 
     /// Link metadata and media replacements both rewrite the encrypted manifest.
@@ -6083,48 +5405,6 @@ final class VaultViewModel: ObservableObject {
         guard let id = folder.coverEntryID,
               let entry = entriesByID[id] else { return nil }
         return await thumbnailURL(for: entry)
-    }
-
-    func updateMangaMetadata(folder: VaultFolder, name rawName: String, coverData: Data?, contentType: UTType?) async {
-        guard let folderURL, let key else { return }
-        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { return }
-        isBusy = true
-        defer { isBusy = false }
-        do {
-            var updated = manifest
-            let previousCoverID = folder.coverEntryID
-            if let coverData {
-                let oldIDs = Set(updated.entries.map(\.id))
-                let importSnapshot = updated
-                let imported = try await Task.detached(priority: .userInitiated) {
-                    try VaultStore.importPayloads(
-                        [ImportPayload(data: coverData, originalName: "\(name) Cover.\((contentType ?? .jpeg).preferredFilenameExtension ?? "jpg")", contentType: contentType ?? .jpeg, kind: .photo)],
-                        folderURL: folderURL,
-                        key: key,
-                        currentManifest: importSnapshot,
-                        destinationFolderID: folder.id
-                    )
-                }.value
-                updated = imported
-                if let newCover = updated.entries.first(where: { !oldIDs.contains($0.id) }),
-                   let index = updated.folders?.firstIndex(where: { $0.id == folder.id }) {
-                    updated.folders?[index].coverEntryID = newCover.id
-                }
-            }
-            if let index = updated.folders?.firstIndex(where: { $0.id == folder.id }) {
-                updated.folders?[index].name = name
-            }
-            if let previousCoverID,
-               previousCoverID != updated.folders?.first(where: { $0.id == folder.id })?.coverEntryID,
-               let oldCover = updated.entries.first(where: { $0.id == previousCoverID }) {
-                updated = try VaultStore.permanentlyDelete(ids: [oldCover.id], folderURL: folderURL, key: key, currentManifest: updated)
-            }
-            updated.updatedAt = Date()
-            manifest = try VaultStore.saveManifest(updated, folderURL: folderURL, key: key)
-            thumbnailCache.removeValue(forKey: previousCoverID ?? UUID())
-            statusMessage = "Manga metadata updated."
-        } catch { errorMessage = error.localizedDescription }
     }
 
     func isEntryAvailableLocally(_ entry: VaultEntry) async -> Bool {
@@ -7342,35 +6622,6 @@ final class VaultViewModel: ObservableObject {
         statusMessage = "Added \(name) as a folder."
     }
 
-    func importSocialLink(_ url: URL, sourceApplication: String? = nil) async {
-        entryTransferState.clearSuppression(key: Self.socialLinkSweepOperationKey)
-        guard let provider = socialArchiveProvider(for: url) else {
-            await saveLink(url.absoluteString)
-            return
-        }
-        let archiveLabel = Self.linkPathDescriptor(for: url) ?? url.absoluteString
-        let operationID = entryTransferState.log(
-            "Archiving \(provider) post",
-            detail: archiveLabel,
-            currentItemName: archiveLabel,
-            previewURL: url,
-            systemImage: "archivebox.fill"
-        )
-        guard let payload = await resolveGatedSharedMedia(from: url) else {
-            entryTransferState.fail(operationID, error: VaultOperationError.linkUnreachable(provider))
-            return
-        }
-        var archived = payload
-        archived.capturedAt = archived.capturedAt ?? Date()
-        archived.sourceApplication = archived.sourceApplication ?? sourceApplication
-        let destination = selectedFolderID
-        guard await importPayloads([archived], destinationFolderID: destination) else {
-            entryTransferState.fail(operationID, error: VaultOperationError.importFailed(count: 1))
-            return
-        }
-        entryTransferState.complete(operationID, label: "Archived: \(archiveLabel)", detail: "Saved as a \(provider) post")
-    }
-
 
     /// Converts a saved link into a whole-page archive: fetches the article,
     /// extracts readable text plus the hero image, and rewrites the entry in
@@ -7486,249 +6737,6 @@ final class VaultViewModel: ObservableObject {
             if !quiet { errorMessage = error.localizedDescription }
             return nil
         }
-    }
-
-    func saveReadingState(entryID: UUID, page: Int? = nil, chapter: Int? = nil, pageCount: Int? = nil, highlights: [ReaderHighlight]? = nil) async {
-        guard folderURL != nil, key != nil,
-              let index = manifest.entries.firstIndex(where: { $0.id == entryID }) else { return }
-        var updated = manifest
-        if let page { updated.entries[index].lastPageIndex = page }
-        if let chapter { updated.entries[index].lastChapterIndex = chapter }
-        if let pageCount { updated.entries[index].pageCount = pageCount }
-        if page != nil {
-            updated.entries[index].lastReadAt = Date()
-            if let page, let total = updated.entries[index].pageCount, page + 1 >= total {
-                updated.entries[index].completedAt = updated.entries[index].completedAt ?? Date()
-            }
-        }
-        if let highlights { updated.entries[index].readerHighlights = highlights }
-        updated.updatedAt = Date()
-        manifest = updated
-        scheduleDeferredManifestPersistence()
-    }
-
-    func togglePageBookmark(entryID: UUID, page: Int) async -> Bool {
-        guard let folderURL, let key,
-              let index = manifest.entries.firstIndex(where: { $0.id == entryID }) else { return false }
-        var updated = manifest
-        var pages = Set(updated.entries[index].bookmarkedPages ?? [])
-        let added: Bool
-        if pages.contains(page) { pages.remove(page); added = false }
-        else { pages.insert(page); added = true }
-        updated.entries[index].bookmarkedPages = pages.sorted()
-        updated.updatedAt = Date()
-        if let saved = try? await Task.detached(priority: .utility, operation: {
-            try VaultStore.saveManifest(updated, folderURL: folderURL, key: key)
-        }).value { manifest = saved }
-        return added
-    }
-
-    func toggleReportedPage(entryID: UUID, page: Int) async -> Bool {
-        guard let folderURL, let key,
-              let index = manifest.entries.firstIndex(where: { $0.id == entryID }) else { return false }
-        var updated = manifest
-        var pages = Set(updated.entries[index].reportedPages ?? [])
-        let reported: Bool
-        if pages.contains(page) { pages.remove(page); reported = false }
-        else { pages.insert(page); reported = true }
-        updated.entries[index].reportedPages = pages.sorted()
-        updated.updatedAt = Date()
-        if let saved = try? await Task.detached(priority: .utility, operation: {
-            try VaultStore.saveManifest(updated, folderURL: folderURL, key: key)
-        }).value { manifest = saved }
-        return reported
-    }
-
-    func addReadingDuration(entryID: UUID, seconds: Double) async {
-        guard seconds >= 1, folderURL != nil, key != nil,
-              let index = manifest.entries.firstIndex(where: { $0.id == entryID }) else { return }
-        var updated = manifest
-        updated.entries[index].readingSeconds = (updated.entries[index].readingSeconds ?? 0) + seconds
-        updated.entries[index].lastReadAt = Date()
-        updated.updatedAt = Date()
-        manifest = updated
-        scheduleDeferredManifestPersistence()
-    }
-
-    func setComicReadState(entryIDs: Set<UUID>, read: Bool) async {
-        guard !entryIDs.isEmpty, let folderURL, let key else { return }
-        var updated = manifest
-        let now = Date()
-        for index in updated.entries.indices where entryIDs.contains(updated.entries[index].id) && updated.entries[index].kind == .comic {
-            if read {
-                updated.entries[index].lastPageIndex = max(0, (updated.entries[index].pageCount ?? 1) - 1)
-                updated.entries[index].lastReadAt = now
-                updated.entries[index].completedAt = now
-            } else {
-                updated.entries[index].lastPageIndex = nil
-                updated.entries[index].lastReadAt = nil
-                updated.entries[index].completedAt = nil
-            }
-        }
-        updated.updatedAt = now
-        do {
-            manifest = try await Task.detached(priority: .utility) {
-                try VaultStore.saveManifest(updated, folderURL: folderURL, key: key)
-            }.value
-        } catch { errorMessage = error.localizedDescription }
-    }
-
-    func comicPageURL(
-        for entry: VaultEntry,
-        pageIndex: Int,
-        priority: VaultThumbnailLoadPriority = .visible
-    ) async -> URL? {
-        let cacheKey = "\(entry.id.uuidString)-\(pageIndex)"
-        if let cached = comicPageCache.value(for: cacheKey), FileManager.default.fileExists(atPath: cached.path) { return cached }
-        if let request = comicPageRequestTasks[cacheKey] { return await request.value }
-        guard let archive = await previewURL(for: entry) else { return nil }
-        let paths: [String]
-        if let cachedPaths = comicPagePathsCache.value(for: entry.id) {
-            paths = cachedPaths
-        } else {
-            let request: Task<[String], Error>
-            if let active = comicPagePathsRequestTasks[entry.id] {
-                request = active
-            } else {
-                request = Task.detached(priority: .utility) {
-                    try BookArchiveService.comicPagePaths(at: archive)
-                }
-                comicPagePathsRequestTasks[entry.id] = request
-            }
-            guard let inspected = try? await request.value else {
-                comicPagePathsRequestTasks[entry.id] = nil
-                return nil
-            }
-            comicPagePathsRequestTasks[entry.id] = nil
-            paths = inspected
-            _ = comicPagePathsCache.insert(inspected, for: entry.id)
-        }
-        guard paths.indices.contains(pageIndex) else { return nil }
-
-        // ZIP extraction is storage-heavy and synchronous. Serialize it so a
-        // canceled run of look-ahead pages cannot pile up behind fast scrolling.
-        // The priority-aware gate lets the newly visible page pass queued prefetch.
-        guard await comicPageWorkGate.acquire(priority: priority) else { return nil }
-        if let cached = comicPageCache.value(for: cacheKey), FileManager.default.fileExists(atPath: cached.path) {
-            await comicPageWorkGate.release()
-            return cached
-        }
-        if let request = comicPageRequestTasks[cacheKey] {
-            await comicPageWorkGate.release()
-            return await request.value
-        }
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ContextComicPages", isDirectory: true)
-        let sourceExtension = URL(fileURLWithPath: paths[pageIndex]).pathExtension.lowercased()
-        let fileExtension = sourceExtension.isEmpty ? "img" : sourceExtension
-        let url = directory.appendingPathComponent("\(cacheKey).\(fileExtension)")
-        let pagePath = paths[pageIndex]
-        let request = Task.detached(priority: priority.taskPriority) { () -> URL? in
-            do {
-                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-                try BookArchiveService.extractComicPage(at: pagePath, from: archive, to: url)
-                try? FileManager.default.setAttributes(
-                    [.protectionKey: FileProtectionType.complete],
-                    ofItemAtPath: url.path
-                )
-                return url
-            } catch {
-                try? FileManager.default.removeItem(at: url)
-                return nil
-            }
-        }
-        comicPageRequestTasks[cacheKey] = request
-        let extracted = await request.value
-        comicPageRequestTasks[cacheKey] = nil
-        await comicPageWorkGate.release()
-        if let extracted {
-            let evicted = comicPageCache.insertEvicting(extracted, for: cacheKey).filter { $0 != extracted }
-            removeComicPageFiles(evicted)
-        }
-        return extracted
-    }
-
-    func cachedComicPageURL(for entry: VaultEntry, pageIndex: Int) -> URL? {
-        guard let cached = comicPageCache.value(for: "\(entry.id.uuidString)-\(pageIndex)"),
-              FileManager.default.fileExists(atPath: cached.path) else { return nil }
-        return cached
-    }
-
-    func trimComicPages(for entry: VaultEntry, before page: Int) {
-        guard page > 0 else { return }
-        let prefix = "\(entry.id.uuidString)-"
-        let stale = comicPageCache.storage.filter { key, _ in
-            guard key.hasPrefix(prefix), let index = Int(key.dropFirst(prefix.count)) else { return false }
-            return index < page
-        }
-        guard !stale.isEmpty else { return }
-        for key in stale.keys { comicPageCache.removeValue(forKey: key) }
-        removeComicPageFiles(Array(stale.values))
-    }
-
-    private func removeComicPageFiles(_ urls: [URL]) {
-        guard !urls.isEmpty else { return }
-        Task.detached(priority: .background) {
-            for url in urls { try? FileManager.default.removeItem(at: url) }
-        }
-    }
-
-    @discardableResult
-    func prefetchComicPages(
-        for entry: VaultEntry,
-        around page: Int,
-        maxPixelSize: Int = 3_072,
-        ahead: Int = 6,
-        behind: Int = 1
-    ) async -> Int {
-        let total = entry.pageCount ?? 0
-        var readyCount = 0
-        let indexes = MangaReaderLogic.prefetchPageIndexes(around: page, pageCount: total, ahead: ahead, behind: behind)
-        for index in indexes {
-            guard !Task.isCancelled else { return readyCount }
-            guard let url = await comicPageURL(for: entry, pageIndex: index, priority: .background) else { continue }
-            if await VaultImageLoader.mangaPageImage(
-                at: url,
-                maxPixelSize: maxPixelSize,
-                priority: .utility
-            ) != nil {
-                readyCount += 1
-            }
-        }
-        return readyCount
-    }
-
-    func prefetchComicPageFiles(for entry: VaultEntry, around page: Int, ahead: Int = 40) async {
-        let indexes = MangaReaderLogic.extractedPrefetchPageIndexes(
-            around: page,
-            pageCount: entry.pageCount ?? 0,
-            ahead: ahead
-        )
-        for index in indexes {
-            guard !Task.isCancelled else { return }
-            _ = await comicPageURL(for: entry, pageIndex: index, priority: .background)
-        }
-    }
-
-    func refreshComicMetadata(for entry: VaultEntry, archiveURL: URL) async -> VaultEntry {
-        guard let folderURL, let key,
-              let inspection = try? await Task.detached(priority: .utility, operation: { try BookArchiveService.inspectComic(at: archiveURL) }).value,
-              let index = manifest.entries.firstIndex(where: { $0.id == entry.id }) else { return entry }
-        var updated = manifest
-        updated.entries[index].bookSeries = inspection.metadata.series ?? entry.bookSeries
-        updated.entries[index].bookTitle = inspection.metadata.title
-        updated.entries[index].bookAuthor = inspection.metadata.author
-        updated.entries[index].bookSummary = inspection.metadata.summary
-        updated.entries[index].bookVolume = inspection.metadata.volume ?? entry.bookVolume
-        updated.entries[index].bookChapter = inspection.metadata.chapter ?? entry.bookChapter
-        updated.entries[index].pageCount = inspection.pagePaths.count
-        updated.updatedAt = Date()
-        if let saved = try? await Task.detached(priority: .utility, operation: {
-            try VaultStore.saveManifest(updated, folderURL: folderURL, key: key)
-        }).value {
-            manifest = saved
-            return saved.entries.first(where: { $0.id == entry.id }) ?? entry
-        }
-        return entry
     }
 
     func saveEditedPDF(entry: VaultEntry, data: Data, page: Int, pageCount: Int? = nil) async {
@@ -8653,58 +7661,6 @@ final class VaultViewModel: ObservableObject {
             aggregateVisibleFolderIDs: aggregateVisibleFolderIDs)
     }
 
-    private func migrateMangaLibraryIfNeeded() {
-        guard let vaultID = config?.vaultId, folderURL != nil, key != nil else { return }
-        let migrationKey = "storage.mangaLibraryMigration.v2.\(vaultID.uuidString)"
-        guard !UserDefaults.standard.bool(forKey: migrationKey) else { return }
-        defer { UserDefaults.standard.set(true, forKey: migrationKey) }
-        let comics = manifest.entries.filter {
-            $0.kind == .comic && $0.deletedAt == nil && !$0.ephemeralDuplicate && !entryIsInHiddenFolder($0)
-        }
-        guard !comics.isEmpty else { return }
-        var folders = manifest.folders ?? []
-        let mangaID: UUID
-        var changed = false
-        if let existing = folders.first(where: { $0.parentID == nil && $0.name.caseInsensitiveCompare("Manga") == .orderedSame }) {
-            mangaID = existing.id
-        } else {
-            let manga = VaultFolder(id: UUID(), name: "Manga", createdAt: Date(), iconName: "books.vertical.fill")
-            folders.insert(manga, at: 0)
-            mangaID = manga.id
-            changed = true
-        }
-        let comicsByFolder = Dictionary(grouping: comics.compactMap { entry in
-            entry.folderID.map { ($0, entry) }
-        }, by: { $0.0 }).mapValues { $0.map(\.1) }
-        let folderIndices = Dictionary(uniqueKeysWithValues: folders.indices.map { (folders[$0].id, $0) })
-        let entryIndices = Dictionary(uniqueKeysWithValues: manifest.entries.indices.map { (manifest.entries[$0].id, $0) })
-        for (folderID, entries) in comicsByFolder {
-            guard let folderIndex = folderIndices[folderID] else { continue }
-            let series = BookArchiveService.normalizedSeriesTitle(entries.compactMap(\.bookSeries).first ?? folders[folderIndex].name)
-            if folders[folderIndex].name != series || folders[folderIndex].parentID != mangaID {
-                folders[folderIndex].name = series
-                folders[folderIndex].parentID = mangaID
-                changed = true
-            }
-            let ordered = entries.sorted { ($0.bookChapter ?? $0.bookVolume ?? .greatestFiniteMagnitude) < ($1.bookChapter ?? $1.bookVolume ?? .greatestFiniteMagnitude) }
-            for (position, entry) in ordered.enumerated() {
-                guard let index = entryIndices[entry.id] else { continue }
-                let number = entry.bookChapter ?? entry.bookVolume ?? Double(position + 1)
-                let formatted = number.rounded() == number ? String(Int(number)) : String(number)
-                let title = entry.bookChapter != nil ? "Chapter \(formatted)" : "Volume \(formatted)"
-                if manifest.entries[index].originalName != title || manifest.entries[index].bookSeries != series {
-                    manifest.entries[index].originalName = title
-                    manifest.entries[index].bookSeries = series
-                    changed = true
-                }
-            }
-        }
-        guard changed else { return }
-        manifest.folders = folders
-        manifest.updatedAt = Date()
-        persistCurrentManifestInBackground()
-    }
-
     private func migrateBooksLibraryIfNeeded() {
         guard let vaultID = config?.vaultId, folderURL != nil, key != nil else { return }
         let migrationKey = "storage.booksLibraryMigration.v2.\(vaultID.uuidString)"
@@ -9193,7 +8149,7 @@ final class VaultViewModel: ObservableObject {
         return VaultImportCommitResult(manifest: saved, entryIDs: newIDs.intersection(saved.entries.map(\.id)))
     }
 
-    private func commitPreparedImport(
+    func commitPreparedImport(
         _ prepared: VaultManifest,
         baseline: VaultManifest,
         folderURL: URL,
@@ -9313,7 +8269,7 @@ final class VaultViewModel: ObservableObject {
         }
     }
 
-    private func persistCurrentManifestInBackground(syncMessage: String? = nil) {
+    func persistCurrentManifestInBackground(syncMessage: String? = nil) {
         guard let folderURL, let key else { return }
         manifestGeneration += 1
         let generation = manifestGeneration
@@ -9337,7 +8293,7 @@ final class VaultViewModel: ObservableObject {
         }
     }
 
-    private func scheduleDeferredManifestPersistence() {
+    func scheduleDeferredManifestPersistence() {
         deferredManifestSaveTask?.cancel()
         deferredManifestSaveTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(750))
@@ -9406,7 +8362,7 @@ final class VaultViewModel: ObservableObject {
         return VaultStorageKind(rawValue: rawKind)
     }
 
-    private func localSaveStatus(_ action: String = "Saved") -> String {
+    func localSaveStatus(_ action: String = "Saved") -> String {
         storageKind == .iCloudContainer
             ? "\(action) locally • iCloud sync queued"
             : "\(action) locally"
@@ -9690,7 +8646,7 @@ final class VaultViewModel: ObservableObject {
         }
     }
 
-    private func scheduleICloudUploadMonitoring() {
+    func scheduleICloudUploadMonitoring() {
         guard storageKind == .iCloudContainer, cloudFolderURL != nil else {
             if storageKind != .iCloudContainer {
                 syncStatus = "Encrypted locally"
@@ -9873,7 +8829,7 @@ final class VaultViewModel: ObservableObject {
     /// same provider. The gate is acquired by callers, never by
     /// `resolveSharedMedia` itself, so a lane can hold its host across a whole
     /// item without self-deadlocking.
-    private func resolveGatedSharedMedia(
+    func resolveGatedSharedMedia(
         from url: URL,
         requiresInstagramVideo: Bool = false
     ) async -> ImportPayload? {
@@ -10073,70 +9029,6 @@ final class VaultViewModel: ObservableObject {
         return nil
     }
 
-    func archiveInstagramPost(_ url: URL, destinationFolderID: UUID?) async -> Bool {
-        guard InstagramMediaService.isInstagramURL(url),
-              let payload = await resolveInstagramArchive(from: url, requiresVideo: InstagramMediaService.isVideoPostURL(url)) else { return false }
-        return await importPayloads([payload], destinationFolderID: destinationFolderID)
-    }
-
-    private func resolveInstagramArchive(from url: URL, requiresVideo: Bool) async -> ImportPayload? {
-        for attempt in 0..<2 {
-            guard !Task.isCancelled else { return nil }
-            if attempt > 0 {
-                do {
-                    try await Task.sleep(for: .milliseconds(500))
-                } catch {
-                    return nil
-                }
-            }
-            guard let media = await InstagramMediaService.fetchMedia(
-                for: url,
-                requiresVideo: requiresVideo
-            ) else { continue }
-
-            let originalLink = InstagramMediaService.link(from: url)
-            let resolvedCanonicalURL = await InstagramMediaService.canonicalURL(for: url)
-            let sourceURL = originalLink.storyMediaID == nil
-                ? InstagramMediaService.canonicalRequestURL(resolvedCanonicalURL)
-                : originalLink.canonicalURL
-            let handle = media.author.caseInsensitiveCompare("Instagram") == .orderedSame
-                ? nil
-                : media.author
-            // Instagram stopped publishing post media to logged-out clients, so
-            // a reel can arrive as its preview image. Say so in the archive
-            // instead of leaving a still that looks like a failed download.
-            let text: String
-            if !media.hasVideo, media.hasImages, InstagramMediaService.isVideoPostURL(url), !requiresVideo {
-                let note = "Instagram no longer serves this video to logged-out apps, so Context saved the preview image and post details."
-                text = media.caption.isEmpty ? note : "\(media.caption)\n\n\(note)"
-            } else {
-                text = media.caption
-            }
-            let post = SocialPostMetadata(
-                platform: "Instagram",
-                sourceURL: sourceURL,
-                postID: media.postID,
-                authorDisplayName: media.author,
-                authorHandle: handle,
-                authorProfileURL: handle.flatMap { URL(string: "https://www.instagram.com/\($0)/") },
-                authorAvatarURL: media.authorAvatarURL,
-                text: text,
-                postedAt: media.postedAt,
-                media: media.media
-            )
-            if let payload = await SocialPostArchiveService.makeImportPayload(
-                from: post,
-                requestHeaders: [
-                    "Referer": "https://www.instagram.com/",
-                    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-                ]
-            ) {
-                return payload
-            }
-        }
-        return nil
-    }
-
     private func loadSharedImage(from provider: NSItemProvider) async throws -> UIImage {
         try await withCheckedThrowingContinuation { continuation in
             provider.loadObject(ofClass: UIImage.self) { object, error in
@@ -10145,13 +9037,6 @@ final class VaultViewModel: ObservableObject {
                 else { continuation.resume(throwing: CocoaError(.fileReadUnknown)) }
             }
         }
-    }
-
-    private func canonicalPostURL(_ url: URL) -> URL {
-        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url }
-        components.query = nil
-        components.fragment = nil
-        return components.url ?? url
     }
 
     /// Downloads the resolved video URL for a link entry and converts it to a video entry.
@@ -10244,17 +9129,6 @@ final class VaultViewModel: ObservableObject {
             entryTransferState.fail(operationID, error: error)
             errorMessage = "Download failed: \(error.localizedDescription)"
         }
-    }
-
-    /// Checks if the entry's URL is an Instagram link.
-    func isInstagramLink(_ entry: VaultEntry) -> Bool {
-        guard entry.kind == .link else { return false }
-        // Check from the resolved video URL domain or the stored link metadata
-        if let videoURL = entry.linkResolvedVideoURL,
-           videoURL.contains("cdninstagram") || videoURL.contains("instagram") {
-            return true
-        }
-        return false
     }
 
     func downloadWithRetry(
@@ -10500,22 +9374,6 @@ final class VaultViewModel: ObservableObject {
         manifest = saved
         scheduleICloudUploadMonitoring()
         return true
-    }
-
-    /// Downloads Instagram media with Referer header (required for CDN access).
-    /// Uses WKWebView's cookie store for URLs that need authentication.
-    private func downloadInstagramMedia(
-        url: URL,
-        onProgress: (@Sendable (Double) -> Void)? = nil
-    ) async -> VaultDownloadedFile? {
-        await VaultMediaDownloadService.download(
-            from: url,
-            headers: [
-                "Referer": "https://www.instagram.com/",
-                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-            ],
-            onProgress: onProgress
-        )
     }
 
     private func mediaPayload(data: Data, response: URLResponse, sourceURL: URL) -> ImportPayload? {
