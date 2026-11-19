@@ -34,6 +34,12 @@ struct WebPageProduct: Codable, Equatable, Sendable {
     var sku: String?
     var ratingValue: String?
     var ratingCount: String?
+    var sizes: [String]? = nil
+    var soldOutSizes: [String]? = nil
+    var colors: [String]? = nil
+    var material: String? = nil
+    var category: String? = nil
+    var originalPrice: String? = nil
 }
 
 private final class CaptureNavigator: NSObject, WKNavigationDelegate {
@@ -179,6 +185,11 @@ extension WebPageArchiveService {
         return nil
     }
 
+    private static func stringList(_ value: Any?) -> [String]? {
+        let values = ((value as? [Any]) ?? []).compactMap(stringValue)
+        return values.isEmpty ? nil : values
+    }
+
     static func imageKey(_ raw: String) -> String {
         if raw.hasPrefix("data:") { return String(raw.prefix(120)) + "\(raw.count)" }
         var value = raw.split(separator: "?", maxSplits: 1).first.map(String.init) ?? raw
@@ -253,7 +264,10 @@ extension WebPageArchiveService {
                 name: stringValue(raw["name"]), brand: stringValue(raw["brand"]), price: stringValue(raw["price"]),
                 highPrice: stringValue(raw["high"]), currency: stringValue(raw["currency"]),
                 availability: stringValue(raw["availability"]), sku: stringValue(raw["sku"]),
-                ratingValue: rating.0, ratingCount: rating.1
+                ratingValue: rating.0, ratingCount: rating.1,
+                sizes: stringList(raw["sizes"]), soldOutSizes: stringList(raw["soldOutSizes"]),
+                colors: stringList(raw["colors"]), material: stringValue(raw["material"]),
+                category: stringValue(raw["category"]), originalPrice: stringValue(raw["originalPrice"])
             )
         }
         let title = stringValue(root["title"]) ?? product?.name ?? url.host ?? "Archived Page"

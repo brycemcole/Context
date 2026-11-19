@@ -7490,6 +7490,53 @@ final class VaultViewModel: ObservableObject {
         }
     }
 
+    /// Re-files a saved page archive of a product page as a product archive,
+    /// from the copy already in the vault. Nothing is fetched, so a listing
+    /// the shop has since removed still converts.
+    @discardableResult
+    func saveWebPageArchiveAsProduct(_ entry: VaultEntry) async -> VaultEntry? {
+        guard entry.isWebPageArchive, !entry.isStoreLinkArchive, let folderURL, let key,
+              let archiveURL = await previewURL(for: entry),
+              let archiveData = try? Data(contentsOf: archiveURL),
+              let page = try? WebPageArchiveService.loadPage(at: archiveURL) else {
+            errorMessage = "That saved page could not be opened."
+            return nil
+        }
+        let document = page.document
+        page.removeExtractedFiles()
+        var thumbnailData: Data?
+        if entry.thumbnailBlobName != nil, let url = await thumbnailURL(for: entry) {
+            thumbnailData = try? Data(contentsOf: url)
+        }
+        guard let converted = await StoreLinkArchiveService.convertSavedPage(
+            archiveData: archiveData, document: document, thumbnailData: thumbnailData
+        ) else {
+            errorMessage = "Context couldn't find a product on that page."
+            return nil
+        }
+        var payload = converted.payload
+        payload.sourceApplication = entry.sourceApplication
+        let searchable = WebPageArchiveService.searchableText(for: converted.document)
+        do {
+            let snapshot = manifest
+            let updated = try await Task.detached(priority: .userInitiated) {
+                try VaultStore.replaceEntryWithPayload(entry, with: payload, folderURL: folderURL, key: key, currentManifest: snapshot)
+            }.value
+            manifest = updated
+            mutateManifestAndPersist(syncMessage: "Saved as product") { manifest in
+                guard let index = manifest.entries.firstIndex(where: { $0.id == entry.id }) else { return }
+                manifest.entries[index].ocrText = searchable
+                manifest.entries[index].ocrIndexedAt = Date()
+                manifest.entries[index].ocrVersion = VaultOCRService.currentVersion
+            }
+            statusMessage = "Saved as product: \(converted.document.store?.itemName ?? converted.document.title)"
+            return manifest.entries.first(where: { $0.id == entry.id })
+        } catch {
+            errorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
     func saveReadingState(entryID: UUID, page: Int? = nil, chapter: Int? = nil, pageCount: Int? = nil, highlights: [ReaderHighlight]? = nil) async {
         guard folderURL != nil, key != nil,
               let index = manifest.entries.firstIndex(where: { $0.id == entryID }) else { return }

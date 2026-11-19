@@ -239,7 +239,71 @@ if (prodLD) {
 } else if (meta('og:type') === 'product' || meta('product:price:amount', 'og:price:amount')) {
   product = { name: meta('og:title'), brand: meta('product:brand'), price: meta('product:price:amount', 'og:price:amount'), currency: meta('product:price:currency', 'og:price:currency'), availability: meta('product:availability', 'og:availability'), description: meta('og:description'), images: [abs(meta('og:image'))].filter(Boolean) };
 }
-if (product) { for (const k of Object.keys(product)) if (product[k] == null || product[k] === '' || (Array.isArray(product[k]) && !product[k].length)) delete product[k]; }
+if (product) {
+  // Shopping details a listing card shows: variant sizes and colours, any
+  // sold-out sizes, the struck-through original price, material, category.
+  const cleanOpt = s => norm(s).replace(/\s*[-–(]\s*(sold out|out of stock|unavailable|notify me)\)?\s*$/i, '');
+  const uniq = a => [...new Set(a.map(cleanOpt).filter(x => x && x.length <= 40 && !/^(select|choose|pick)\b/i.test(x)))];
+  const soldOut = [];
+  const declared = prodLD ? [].concat(prodLD.hasVariant || []).filter(o => o && typeof o === 'object') : [];
+  const variants = prodLD ? declared.concat(ld.filter(o => o !== prodLD && o.isVariantOf && typeOf(o).includes('Product') && !declared.includes(o))) : [];
+  const ldValues = k => [].concat(prodLD ? prodLD[k] || [] : [], ...variants.map(v => [].concat(v[k] || []))).map(str).filter(Boolean);
+  let sizes = uniq(ldValues('size')), colors = uniq(ldValues('color'));
+  for (const v of variants) {
+    const vo = [].concat(v.offers || [])[0];
+    if (v.size && vo && /OutOfStock|SoldOut|Discontinued/i.test(String(vo.availability || ''))) soldOut.push(str(v.size));
+  }
+  let compareAt = null;
+  try {
+    for (const s of doc.querySelectorAll('script[type="application/json"],script[data-product-json]')) {
+      if (!/"variants"\s*:/.test(s.textContent) || !/"options"\s*:/.test(s.textContent)) continue;
+      const j = JSON.parse(s.textContent); const p = j && j.product && j.product.variants ? j.product : j;
+      if (!p || !Array.isArray(p.variants) || !Array.isArray(p.options)) continue;
+      const names = p.options.map(o => String(typeof o === 'string' ? o : (o && o.name) || ''));
+      const at = re => names.findIndex(n => re.test(n));
+      const si = at(/size/i), ci = at(/colou?r/i);
+      const valueOf = (v, i) => v['option' + (i + 1)] || (Array.isArray(v.options) ? v.options[i] : null);
+      if (si >= 0 && !sizes.length) { sizes = uniq(p.variants.map(v => valueOf(v, si))); for (const v of p.variants) if (v.available === false) soldOut.push(valueOf(v, si)); }
+      if (ci >= 0 && !colors.length) colors = uniq(p.variants.map(v => valueOf(v, ci)));
+      const v0 = p.variants.find(v => v.available !== false) || p.variants[0];
+      if (v0 && v0.compare_at_price && v0.price && +v0.compare_at_price > +v0.price) {
+        // Theme product JSON carries prices in cents; JSON-LD carries units.
+        const cents = product.price != null && Math.abs(+v0.price / 100 - +product.price) < 0.01;
+        compareAt = String(cents ? +v0.compare_at_price / 100 : +v0.compare_at_price);
+      }
+      if (sizes.length || colors.length) break;
+    }
+  } catch (e) {}
+  const textOf = el => el ? (el.innerText || el.textContent || '') : '';
+  const domOptions = re => {
+    const out = [];
+    for (const s of doc.querySelectorAll('select')) {
+      const label = [s.name, s.id, s.getAttribute('aria-label'), s.labels && textOf(s.labels[0])].join(' ');
+      if (!re.test(label)) continue;
+      for (const o of s.options) { if (!o.value) continue; out.push(o.text); if (o.disabled || /sold out|out of stock|unavailable/i.test(o.text)) soldOut.push(o.text); }
+    }
+    for (const i of doc.querySelectorAll('input[type="radio"]')) {
+      if (!re.test(i.name || '') && !re.test(textOf(i.closest('fieldset') && i.closest('fieldset').querySelector('legend')))) continue;
+      const text = (i.labels && textOf(i.labels[0])) || i.value; out.push(text);
+      if (i.disabled || /disabled|unavailable|sold/i.test(i.className + ' ' + ((i.labels && i.labels[0] && i.labels[0].className) || ''))) soldOut.push(text);
+    }
+    return uniq(out);
+  };
+  if (!sizes.length) sizes = domOptions(/size/i);
+  if (!colors.length) colors = domOptions(/colou?r/i);
+  if (!compareAt && prodLD) {
+    const specs = [].concat(prodLD.offers || []).flatMap(o => [].concat((o && o.priceSpecification) || []));
+    const list = specs.find(p => p && /Strikethrough|ListPrice|SRP|MSRP/i.test(String(p.priceType || '')));
+    if (list && list.price != null && +list.price > +product.price) compareAt = String(list.price);
+  }
+  if (!compareAt) { const m = meta('product:original_price:amount', 'og:original_price:amount'); if (m && +m > +product.price) compareAt = m; }
+  const category = prodLD && str(prodLD.category);
+  Object.assign(product, {
+    sizes: sizes.slice(0, 40), soldOutSizes: uniq(soldOut).filter(s => sizes.includes(s)), colors: colors.slice(0, 24),
+    material: prodLD ? str(prodLD.material) : null, category: category ? category.split('>').pop().trim() : null, originalPrice: compareAt,
+  });
+  for (const k of Object.keys(product)) if (product[k] == null || product[k] === '' || (Array.isArray(product[k]) && !product[k].length)) delete product[k];
+}
 
 const article = ld.find(o => typeOf(o).some(t => /Article|BlogPosting|NewsArticle|TechArticle/.test(t)));
 const authorOf = a => { const arr = [].concat(a || []).map(x => typeof x === 'string' ? x : x && x.name).filter(Boolean); return arr.length ? [...new Set(arr)].join(', ') : null; };

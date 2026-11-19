@@ -2092,7 +2092,7 @@ struct VaultHomeView: View {
         .fullScreenCover(item: $epubReader) { EPUBReaderView(model: model, request: $0) }
         .fullScreenCover(item: $bitcoinWallet) { BitcoinWalletView(request: $0) }
         .fullScreenCover(item: $webPageArchive) { WebPageArchiveReaderView(model: model, request: $0) }
-        .fullScreenCover(item: $storeLinkArchive) { StoreLinkArchiveView(request: $0) }
+        .fullScreenCover(item: $storeLinkArchive) { StoreLinkArchiveView(model: model, request: $0) }
         .task {
             #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("-ui-testing"),

@@ -374,3 +374,64 @@ final class WebPageAndLinkRotTests: XCTestCase {
         XCTAssertEqual(document.paragraphs, ["Body text"])
     }
 }
+
+final class StoreLinkArchiveTests: XCTestCase {
+    private func productDocument(_ product: WebPageProduct?) -> WebPageArchiveDocument {
+        WebPageArchiveDocument(
+            version: 2, title: "Evening Coach Overshirt | Our Legacy", byline: nil, siteName: "Our Legacy",
+            sourceURL: "https://ourlegacy.com/evening-coach-overshirt", fetchedAt: Date(timeIntervalSince1970: 1_800_000_000),
+            leadImagePath: nil, paragraphs: ["A boxy overshirt in brushed virgin wool."], summary: "Boxy wool overshirt.",
+            product: product
+        )
+    }
+
+    func testStructuredProductBecomesListingWithShoppingDetails() throws {
+        let document = productDocument(WebPageProduct(
+            name: "Evening Coach Overshirt", brand: "Our Legacy", price: "290.00", currency: "EUR",
+            availability: "In Stock", sku: "M2246EB",
+            sizes: ["46", "48", "50", "52"], soldOutSizes: ["50"], colors: ["Black", "Grey Melange"],
+            material: "100% Virgin Wool", category: "Shirts", originalPrice: "410.00"
+        ))
+        let url = try XCTUnwrap(URL(string: document.sourceURL))
+        XCTAssertTrue(StoreLinkArchiveService.hasStructuredListing(document))
+        let listing = StoreLinkArchiveService.structuredListing(from: document, url: url)
+        XCTAssertEqual(listing.itemName, "Evening Coach Overshirt")
+        XCTAssertEqual(listing.brand, "Our Legacy")
+        XCTAssertEqual(listing.sizes, ["46", "48", "50", "52"])
+        XCTAssertEqual(listing.soldOutSizes, ["50"])
+        XCTAssertEqual(listing.colors, ["Black", "Grey Melange"])
+        XCTAssertEqual(listing.material, "100% Virgin Wool")
+        XCTAssertTrue(listing.isOnSale)
+        XCTAssertEqual(listing.discountPercent, 29)
+        XCTAssertFalse(listing.isSoldOut)
+        XCTAssertNotNil(StoreLinkArchiveService.originalPriceText(listing))
+        let search = StoreLinkArchiveService.searchableText(for: listing)
+        XCTAssertTrue(search.contains("Grey Melange"))
+        XCTAssertTrue(search.contains("Sizes 46 48 50 52"))
+        var stored = document
+        stored.store = listing
+        XCTAssertTrue(WebPageArchiveService.searchableText(for: stored)?.hasPrefix("Our Legacy · Evening Coach Overshirt") == true)
+    }
+
+    func testPageWithoutPricedProductIsNotAStructuredListing() {
+        XCTAssertFalse(StoreLinkArchiveService.hasStructuredListing(productDocument(nil)))
+        XCTAssertFalse(StoreLinkArchiveService.hasStructuredListing(productDocument(WebPageProduct(name: "Overshirt"))))
+    }
+
+    func testListingSavedBeforeVariantFieldsStillDecodes() throws {
+        let legacy = #"{"itemName":"Geobasket","brand":"Rick Owens","price":"650","currency":"USD","size":"42","storeName":"Grailed"}"#
+        let listing = try JSONDecoder().decode(StoreListing.self, from: Data(legacy.utf8))
+        XCTAssertEqual(listing.size, "42")
+        XCTAssertNil(listing.sizes)
+        XCTAssertFalse(listing.isOnSale)
+        XCTAssertNil(listing.discountPercent)
+    }
+
+    func testSoldOutAvailabilityAndSocialHostsAreRecognised() throws {
+        var listing = StoreListing(itemName: "Boot")
+        listing.availability = "Out Of Stock"
+        XCTAssertTrue(listing.isSoldOut)
+        XCTAssertTrue(StoreLinkArchiveService.isBlockedHost(try XCTUnwrap(URL(string: "https://www.instagram.com/p/abc"))))
+        XCTAssertFalse(StoreLinkArchiveService.isBlockedHost(try XCTUnwrap(URL(string: "https://www.ssense.com/en-us/men/product/x"))))
+    }
+}
