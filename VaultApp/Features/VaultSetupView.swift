@@ -278,7 +278,7 @@ struct RecoveryCodeCheckView: View {
         if model.hasRetirablePIN {
             return "Face ID now unlocks Context. Your old six-digit PIN is still stored next to your encrypted files, where anyone who copies them could guess it within hours. Confirm your recovery code to delete it."
         }
-        return "Face ID unlocks Context on this iPhone. The recovery code is the only other way in: after reinstalling, on a new device, on your Mac, or if your Face ID changes. Context cannot recover it for you."
+        return "Face ID unlocks Context on this iPhone. The recovery code is the only other way in: after reinstalling, on a new device, or if your Face ID changes. Context cannot recover it for you."
     }
 }
 

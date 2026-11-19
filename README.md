@@ -21,7 +21,7 @@ Vault is an offline iOS 26+ app for storing encrypted copies of documents, files
 - The selected folder contains only `vault.config.json`, `manifest.vault`, and encrypted blobs under `objects/`.
 
 Keep the recovery code. It is the only way in after reinstalling, on a new
-device, on the Mac, or after Face ID is re-enrolled.
+device, or after Face ID is re-enrolled.
 
 ## Storage Behavior
 
