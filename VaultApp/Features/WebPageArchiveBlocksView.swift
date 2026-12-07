@@ -172,7 +172,7 @@ struct ArchivedPageBlocksView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if let product = document.product { productCard(product) }
+            if let product = document.product { productDetails(product) }
             ForEach(Array(renderItems.enumerated()), id: \.offset) { index, item in
                 Group {
                     switch item {
@@ -367,10 +367,10 @@ struct ArchivedPageBlocksView: View {
         return format(price)
     }
 
-    private func productCard(_ product: WebPageProduct) -> some View {
+    private func productDetails(_ product: WebPageProduct) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             if let brand = product.brand {
-                Text(brand.uppercased()).font(.caption2.weight(.semibold)).tracking(0.6).foregroundStyle(.secondary)
+                Text(brand).font(.subheadline).foregroundStyle(.secondary)
             }
             HStack(alignment: .firstTextBaseline) {
                 if let price = priceText(product) {
@@ -378,9 +378,9 @@ struct ArchivedPageBlocksView: View {
                 }
                 Spacer()
                 if let availability = product.availability {
-                    Label(availability, systemImage: availability.localizedCaseInsensitiveContains("in stock") ? "checkmark.circle.fill" : "circle.dashed")
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(availability.localizedCaseInsensitiveContains("in stock") ? Color.green : Color.secondary)
+                    Text(availability)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 }
             }
             HStack(spacing: 14) {
@@ -393,9 +393,9 @@ struct ArchivedPageBlocksView: View {
                 }
             }
         }
-        .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
+        .padding(.bottom, 14)
+        .overlay(alignment: .bottom) { Divider() }
         .padding(.bottom, 18)
     }
 }
