@@ -48,6 +48,7 @@ struct XMediaBrowser: View {
     @State private var started = false
     @State private var activeProfile: String?
     @State private var editingQuery = false
+    @State private var paginationFooterVisible = false
     @AppStorage("storage.gridColumnCount") private var columnCount = 3
     @AppStorage("twitter.openAsPost") private var openAsPost = true
     @AppStorage("twitter.hideRetweets") private var hideRetweets = false
@@ -274,10 +275,16 @@ struct XMediaBrowser: View {
             }
             .padding()
             .onScrollVisibilityChange(threshold: 0.1) { visible in
+                paginationFooterVisible = visible
                 if visible && !items.isEmpty && session.paginationMessage == nil { session.loadMore(includeRetweets: !hideRetweets) }
             }
         }
         .background(Color(.systemBackground))
+        .onChange(of: session.isLoadingMore) { wasLoading, isLoading in
+            guard wasLoading, !isLoading, paginationFooterVisible, !items.isEmpty,
+                  !session.isLoading, session.paginationMessage == nil else { return }
+            session.loadMore(includeRetweets: !hideRetweets)
+        }
         .refreshable { session.open(session.route) }
     }
 
