@@ -15,7 +15,7 @@ struct VaultSetupView: View {
             VStack(spacing: 0) {
                 Spacer(minLength: 30)
 
-                Image(systemName: model.hasVault ? "faceid" : "lock.badge.clock.fill")
+                Image(systemName: model.hasVault ? "faceid" : "lock.shield")
                     .font(.system(size: 48, weight: .semibold))
                     .foregroundStyle(.tint)
                     .frame(height: 70)
@@ -31,15 +31,11 @@ struct VaultSetupView: View {
                     .padding(.top, 8)
 
                 if model.folderURL == nil {
-                    ProgressView()
-                        .controlSize(.large)
-                        .padding(.top, 30)
-
                     VStack(spacing: 12) {
                         Button {
                             model.useICloudStorage()
                         } label: {
-                            Label("Try iCloud Drive Again", systemImage: "arrow.clockwise.icloud")
+                            Label("Use iCloud Drive", systemImage: "icloud")
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.glassProminent)
@@ -66,11 +62,6 @@ struct VaultSetupView: View {
                     }
                     .padding(.top, 28)
 
-                    Text("You can move to another storage location later. Context encrypts files before writing them anywhere.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.top, 8)
                 } else if model.hasVault {
                     unlockControls
                         .frame(maxWidth: 360)
@@ -90,11 +81,13 @@ struct VaultSetupView: View {
 
                 Spacer(minLength: 24)
 
-                Text(storageFooter)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .padding(.top, 22)
-                    .padding(.bottom, 14)
+                if let storageFooter {
+                    Text(storageFooter)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 22)
+                        .padding(.bottom, 14)
+                }
             }
             .padding(.horizontal, 28)
 
@@ -110,23 +103,23 @@ struct VaultSetupView: View {
     }
 
     private var title: String {
-        if model.folderURL == nil { return "Connecting to iCloud" }
+        if model.folderURL == nil { return "Choose Where to Store Files" }
         if model.hasVault { return "Unlock Context" }
         return "Create Encrypted Storage"
     }
 
     private var subtitle: String {
-        if model.folderURL == nil { return "Your encrypted storage needs iCloud Drive." }
+        if model.folderURL == nil { return "Your files are encrypted in any location you choose." }
         if model.hasVault { return "Use Face ID, or enter your recovery code." }
-        return "Face ID will unlock it. You’ll get a recovery code as the backup way in."
+        return "Use Face ID to unlock. Save your recovery code in case you lose access."
     }
 
-    private var storageFooter: String {
+    private var storageFooter: LocalizedStringKey? {
         switch model.storageKind {
-        case .iCloudContainer: "Encrypted locally first • iCloud sync later"
+        case .iCloudContainer: "Syncs with iCloud Drive"
         case .appContainer: "Encrypted on this device"
         case .externalFolder: "Encrypted in your chosen folder"
-        case nil: "No storage location is connected"
+        case nil: nil
         }
     }
 
