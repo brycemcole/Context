@@ -25,6 +25,7 @@ struct WebPageArchiveDocument: Codable, Equatable, Sendable {
     var summary: String? = nil
     var blocks: [WebPageBlock]? = nil
     var product: WebPageProduct? = nil
+    var store: StoreListing? = nil
 }
 
 struct LoadedWebPage: Sendable {
@@ -217,7 +218,11 @@ enum WebPageArchiveService {
     /// Body text copied into `VaultEntry.ocrText` so full-text search finds
     /// archived articles without OCR.
     static func searchableText(for document: WebPageArchiveDocument) -> String? {
-        let joined = document.paragraphs.joined(separator: " ")
+        var joined = document.paragraphs.joined(separator: " ")
+        if let store = document.store {
+            joined = StoreLinkArchiveService.searchableText(for: store) + " " + joined
+        }
+        joined = joined.trimmingCharacters(in: .whitespaces)
         guard !joined.isEmpty else { return nil }
         return String(joined.prefix(maximumSearchCharacters))
     }

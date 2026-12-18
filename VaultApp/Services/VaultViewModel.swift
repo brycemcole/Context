@@ -4529,12 +4529,12 @@ final class VaultViewModel: ObservableObject {
                         thumbnailData = payload.thumbnailData
                     }
                 }
-                if thumbnailData == nil, entry.isWebPageArchive, !isHiddenEntry,
+                if thumbnailData == nil, entry.isWebPageArchive || entry.isStoreLinkArchive, !isHiddenEntry,
                    UserDefaults.standard.object(forKey: "privacy.fetchLinkPreviews") as? Bool != false,
                    let url = entry.sourceURL.flatMap(URL.init(string:)) {
                     thumbnailData = await WebPageArchiveService.thumbnailData(for: url)
                 }
-                if thumbnailData == nil, !entry.isWebPageArchive, !entry.isSocialPostArchive, let preview = await self.previewURL(for: entry) {
+                if thumbnailData == nil, !entry.isWebPageArchive, !entry.isStoreLinkArchive, !entry.isSocialPostArchive, let preview = await self.previewURL(for: entry) {
                     let scale: CGFloat = 2.0
                     let request = QLThumbnailGenerator.Request(
                         fileAt: preview,
@@ -6373,8 +6373,9 @@ final class VaultViewModel: ObservableObject {
         }
         statusMessage = "Archiving web page…"
         await VaultNetworkFetchGate.shared.acquire(for: url)
-        let archived = await WebPageArchiveService.archive(url: url, rich: true)
+        var archived = await WebPageArchiveService.archive(url: url, rich: true)
         Task { await VaultNetworkFetchGate.shared.release(for: url) }
+        if let page = archived, let store = await StoreLinkArchiveService.convert(page) { archived = store }
         guard var archived else {
             errorMessage = "Couldn't archive that page. It may be unreachable, or not an article."
             return
@@ -6384,7 +6385,7 @@ final class VaultViewModel: ObservableObject {
             let searchable = WebPageArchiveService.searchableText(for: archived.document)
             mutateManifestAndPersist(syncMessage: "Archived web page") { manifest in
                 guard let index = manifest.entries.lastIndex(where: {
-                    $0.deletedAt == nil && $0.sourceURL == archived.payload.sourceURL && $0.isWebPageArchive
+                    $0.deletedAt == nil && $0.sourceURL == archived.payload.sourceURL && ($0.isWebPageArchive || $0.isStoreLinkArchive)
                 }) else { return }
                 manifest.entries[index].ocrText = searchable
                 manifest.entries[index].ocrIndexedAt = Date()
@@ -6693,7 +6694,7 @@ final class VaultViewModel: ObservableObject {
 
     @discardableResult
     func archiveFullPage(for entry: VaultEntry, quiet: Bool = false) async -> VaultEntry? {
-        guard entry.kind == .link, !entry.isWebPageArchive else { return nil }
+        guard entry.kind == .link, !entry.isWebPageArchive, !entry.isStoreLinkArchive else { return nil }
         guard let sourceURL = await storedLinkURL(for: entry) else {
             if !quiet { statusMessage = "That entry has no reachable URL." }
             return nil
@@ -6706,8 +6707,9 @@ final class VaultViewModel: ObservableObject {
         defer { pageArchivesInFlight.remove(entry.id) }
         if !quiet { statusMessage = "Archiving full page…" }
         await VaultNetworkFetchGate.shared.acquire(for: sourceURL)
-        let archived = await WebPageArchiveService.archive(url: sourceURL, rich: true)
+        var archived = await WebPageArchiveService.archive(url: sourceURL, rich: true)
         Task { await VaultNetworkFetchGate.shared.release(for: sourceURL) }
+        if let page = archived, let store = await StoreLinkArchiveService.convert(page) { archived = store }
         guard let archived else {
             if !quiet { errorMessage = "Couldn't archive that page. It may be unreachable, or not an article." }
             return nil
@@ -6735,6 +6737,53 @@ final class VaultViewModel: ObservableObject {
             return manifest.entries.first(where: { $0.id == entry.id })
         } catch {
             if !quiet { errorMessage = error.localizedDescription }
+            return nil
+        }
+    }
+
+    /// Re-files a saved page archive of a product page as a product archive,
+    /// from the copy already in the vault. Nothing is fetched, so a listing
+    /// the shop has since removed still converts.
+    @discardableResult
+    func saveWebPageArchiveAsProduct(_ entry: VaultEntry) async -> VaultEntry? {
+        guard entry.isWebPageArchive, !entry.isStoreLinkArchive, let folderURL, let key,
+              let archiveURL = await previewURL(for: entry),
+              let archiveData = try? Data(contentsOf: archiveURL),
+              let page = try? WebPageArchiveService.loadPage(at: archiveURL) else {
+            errorMessage = "That saved page could not be opened."
+            return nil
+        }
+        let document = page.document
+        page.removeExtractedFiles()
+        var thumbnailData: Data?
+        if entry.thumbnailBlobName != nil, let url = await thumbnailURL(for: entry) {
+            thumbnailData = try? Data(contentsOf: url)
+        }
+        guard let converted = await StoreLinkArchiveService.convertSavedPage(
+            archiveData: archiveData, document: document, thumbnailData: thumbnailData
+        ) else {
+            errorMessage = "Context couldn't find a product on that page."
+            return nil
+        }
+        var payload = converted.payload
+        payload.sourceApplication = entry.sourceApplication
+        let searchable = WebPageArchiveService.searchableText(for: converted.document)
+        do {
+            let snapshot = manifest
+            let updated = try await Task.detached(priority: .userInitiated) {
+                try VaultStore.replaceEntryWithPayload(entry, with: payload, folderURL: folderURL, key: key, currentManifest: snapshot)
+            }.value
+            manifest = updated
+            mutateManifestAndPersist(syncMessage: "Saved as product") { manifest in
+                guard let index = manifest.entries.firstIndex(where: { $0.id == entry.id }) else { return }
+                manifest.entries[index].ocrText = searchable
+                manifest.entries[index].ocrIndexedAt = Date()
+                manifest.entries[index].ocrVersion = VaultOCRService.currentVersion
+            }
+            statusMessage = "Saved as product: \(converted.document.store?.itemName ?? converted.document.title)"
+            return manifest.entries.first(where: { $0.id == entry.id })
+        } catch {
+            errorMessage = error.localizedDescription
             return nil
         }
     }

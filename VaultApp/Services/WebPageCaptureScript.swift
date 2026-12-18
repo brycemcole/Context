@@ -225,21 +225,127 @@ const ld = jsonld();
 const typeOf = o => [].concat(o['@type'] || []).map(String);
 const str = v => v == null ? null : (typeof v === 'object' ? (v.name || v['@id'] || null) : String(v));
 let product = null;
-const prodLD = ld.find(o => typeOf(o).some(t => /^Product(Group)?$/.test(t)));
+const isProd = o => typeOf(o).some(t => /^Product(Group)?$/.test(t));
+// Some shops publish a plain Product (sale price) and a ProductGroup (variants) side by side: use the group, keep the plain Product's offers.
+const prodLD = ld.find(o => isProd(o) && o.hasVariant) || ld.find(isProd);
+const plainLD = ld.find(o => o !== prodLD && isProd(o) && !o.hasVariant && norm(o.name) === norm(prodLD && prodLD.name));
+const variantsOf = o => o ? [o.hasVariant].flat(Infinity).filter(v => v && typeof v === 'object') : [];
+const availText = a => { const t = String(a).split('/').pop(); const k = t.replace(/\s+/g, '').toLowerCase(); const map = { instock: 'In Stock', outofstock: 'Out Of Stock', soldout: 'Sold Out', preorder: 'Pre-Order', backorder: 'Backorder', limitedavailability: 'Limited Availability', discontinued: 'Discontinued', instoreonly: 'In Store Only', onlineonly: 'Online Only' }; return map[k] || t.replace(/([a-z])([A-Z])/g, '$1 $2'); };
 if (prodLD) {
-  const offers = [].concat(prodLD.offers || []).flatMap(o => o && o.offers ? [].concat(o.offers) : [o]).filter(Boolean);
-  const o = offers[0] || {};
-  const imgs = [].concat(prodLD.image || []).map(i => typeof i === 'string' ? i : (i && (i.url || i.contentUrl))).map(abs).filter(Boolean);
-  const prices = offers.map(x => parseFloat(x.price != null ? x.price : x.lowPrice)).filter(x => !isNaN(x));
+  // A ProductGroup carries no offers of its own: price, stock and photos live on each variant.
+  const group = variantsOf(prodLD);
+  const offers = [plainLD && plainLD.offers, prodLD.offers].concat(group.map(v => v.offers)).flatMap(x => [].concat(x || [])).flatMap(o => o && o.offers ? [].concat(o.offers) : [o]).filter(Boolean);
+  const specOf = o => [].concat(o.priceSpecification || []).filter(Boolean);
+  const livePrice = o => { if (o.price != null && o.price !== '') return o.price; if (o.lowPrice != null) return o.lowPrice; const sp = specOf(o).find(x => !/Strikethrough|ListPrice|SRP|MSRP/i.test(String(x.priceType || '')) && x.price != null); return sp ? sp.price : null; };
+  const o = offers.find(x => livePrice(x) != null && /InStock|LimitedAvailability|PreOrder/i.test(String(x.availability || ''))) || offers.find(x => livePrice(x) != null) || offers[0] || {};
+  const imgOf = i => typeof i === 'string' ? i : (i && (i.url || i.contentUrl));
+  const imgs = [].concat(prodLD.image || [], ...group.slice(0, 12).map(v => v.image || [])).map(imgOf).map(abs).filter(Boolean);
+  const prices = offers.map(x => parseFloat(livePrice(x))).filter(x => !isNaN(x));
   const rating = prodLD.aggregateRating;
-  product = { name: norm(prodLD.name), brand: str(prodLD.brand), sku: str(prodLD.sku) || str(prodLD.mpn), description: norm(prodLD.description) || null,
-    price: o.price != null ? o.price : (o.lowPrice != null ? o.lowPrice : null), high: prices.length > 1 ? Math.max(...prices) : null, low: prices.length > 1 ? Math.min(...prices) : null, currency: o.priceCurrency || null,
-    availability: (o.availability ? String(o.availability).split('/').pop().replace(/([a-z])([A-Z])/g, '$1 $2') : null), images: imgs.map(u => u.replace(/_(\d+)x(?=\.\w+(\?|$))/, '_1600x')),
+  const inStock = offers.some(x => /InStock|LimitedAvailability/i.test(String(x.availability || '')));
+  const availOffer = inStock ? offers.find(x => /InStock|LimitedAvailability/i.test(String(x.availability || ''))) : o;
+  product = { name: norm(prodLD.name), brand: str(prodLD.brand), sku: str(prodLD.sku) || str(prodLD.mpn) || str(prodLD.productGroupID), description: norm(prodLD.description) || null,
+    price: livePrice(o), high: prices.length > 1 ? Math.max(...prices) : null, low: prices.length > 1 ? Math.min(...prices) : null, currency: o.priceCurrency || (specOf(o)[0] || {}).priceCurrency || null,
+    availability: (availOffer && availOffer.availability ? availText(availOffer.availability) : null), images: [...new Set(imgs)].map(u => u.replace(/_(\d+)x(?=\.\w+(\?|$))/, '_1600x')),
     rating: rating ? { value: rating.ratingValue, count: rating.reviewCount || rating.ratingCount } : null, url: abs(o.url) };
 } else if (meta('og:type') === 'product' || meta('product:price:amount', 'og:price:amount')) {
   product = { name: meta('og:title'), brand: meta('product:brand'), price: meta('product:price:amount', 'og:price:amount'), currency: meta('product:price:currency', 'og:price:currency'), availability: meta('product:availability', 'og:availability'), description: meta('og:description'), images: [abs(meta('og:image'))].filter(Boolean) };
 }
-if (product) { for (const k of Object.keys(product)) if (product[k] == null || product[k] === '' || (Array.isArray(product[k]) && !product[k].length)) delete product[k]; }
+if (product) {
+  // Clean the brand: a bare URL is not a brand, "Gymshark | We Do Gym" is Gymshark, and a brand equal to the product name is the line, not the maker.
+  if (product.brand) { let b = norm(String(product.brand)); if (/^https?:/i.test(b)) b = ''; else b = norm(b.split(/\s[|\u2013\u2014]\s/)[0]); product.brand = b && b !== norm(product.name || '') ? b : null; }
+  // Shops that publish the price only in their Open Graph tags (common on ProductGroup pages).
+  if (product.price == null) product.price = meta('product:price:amount', 'og:price:amount', 'product:sale_price:amount');
+  if (product.currency == null) product.currency = meta('product:price:currency', 'og:price:currency', 'product:sale_price:currency');
+  if (!product.images || !product.images.length) { const im = abs(meta('og:image:secure_url', 'og:image', 'twitter:image')); if (im) product.images = [im]; }
+  if (!product.brand) product.brand = meta('product:brand', 'og:brand');
+}
+if (!product) {
+  // Last resort: schema.org microdata on shops that publish no JSON-LD.
+  const item = doc.querySelector('[itemtype*="schema.org/Product" i]');
+  const prop = (root0, k) => { const e = root0 && root0.querySelector(`[itemprop="${k}"]`); return e ? norm(e.getAttribute('content') || e.getAttribute('href') || e.textContent) : null; };
+  if (item && prop(item, 'price')) product = { name: prop(item, 'name'), brand: prop(item, 'brand'), price: prop(item, 'price'), currency: prop(item, 'priceCurrency'), availability: (prop(item, 'availability') || '').split('/').pop().replace(/([a-z])([A-Z])/g, '$1 $2') || null, images: [abs(prop(item, 'image'))].filter(Boolean) };
+}
+if (product) {
+  // Shopping details a listing card shows: variant sizes and colours, any
+  // sold-out sizes, the struck-through original price, material, category.
+  const cleanOpt = s => norm(s).replace(/\s*[-–(]\s*(sold out|out of stock|unavailable|notify me)\)?\s*$/i, '');
+  const uniq = a => [...new Set(a.map(cleanOpt).filter(x => x && x.length <= 40 && !/^(select|choose|pick)\b/i.test(x)))];
+  const soldOut = [];
+  const declared = variantsOf(prodLD);
+  const variants = prodLD ? declared.concat(ld.filter(o => o !== prodLD && o.isVariantOf && typeOf(o).includes('Product') && !declared.includes(o))) : [];
+  const ldValues = k => [].concat(prodLD ? prodLD[k] || [] : [], ...variants.map(v => [].concat(v[k] || []))).map(str).filter(Boolean);
+  let sizes = uniq(ldValues('size')), colors = uniq(ldValues('color'));
+  for (const v of variants) {
+    const vo = [].concat(v.offers || [])[0];
+    if (v.size && vo && /Out\s*of\s*Stock|SoldOut|Discontinued/i.test(String(vo.availability || ''))) soldOut.push(str(v.size));
+  }
+  let compareAt = null;
+  try {
+    for (const s of doc.querySelectorAll('script[type="application/json"],script[data-product-json]')) {
+      if (!/"variants"\s*:/.test(s.textContent) || !/"options"\s*:/.test(s.textContent)) continue;
+      const j = JSON.parse(s.textContent); const p = j && j.product && j.product.variants ? j.product : j;
+      if (!p || !Array.isArray(p.variants) || !Array.isArray(p.options)) continue;
+      const names = p.options.map(o => String(typeof o === 'string' ? o : (o && o.name) || ''));
+      const at = re => names.findIndex(n => re.test(n));
+      const si = at(/size/i), ci = at(/colou?r/i);
+      const valueOf = (v, i) => v['option' + (i + 1)] || (Array.isArray(v.options) ? v.options[i] : null);
+      if (si >= 0 && !sizes.length) { sizes = uniq(p.variants.map(v => valueOf(v, si))); for (const v of p.variants) if (v.available === false) soldOut.push(valueOf(v, si)); }
+      if (ci >= 0 && !colors.length) colors = uniq(p.variants.map(v => valueOf(v, ci)));
+      const v0 = p.variants.find(v => v.available !== false) || p.variants[0];
+      if (v0 && v0.compare_at_price && v0.price && +v0.compare_at_price > +v0.price) {
+        // Theme product JSON carries prices in cents; JSON-LD carries units.
+        const cents = product.price != null && Math.abs(+v0.price / 100 - +product.price) < 0.01;
+        compareAt = String(cents ? +v0.compare_at_price / 100 : +v0.compare_at_price);
+      }
+      if (sizes.length || colors.length) break;
+    }
+  } catch (e) {}
+  const textOf = el => el ? (el.innerText || el.textContent || '') : '';
+  const domOptions = re => {
+    const out = [];
+    for (const s of doc.querySelectorAll('select')) {
+      const label = [s.name, s.id, s.getAttribute('aria-label'), s.labels && textOf(s.labels[0])].join(' ');
+      if (!re.test(label)) continue;
+      for (const o of s.options) { if (!o.value) continue; out.push(o.text); if (o.disabled || /sold out|out of stock|unavailable/i.test(o.text)) soldOut.push(o.text); }
+    }
+    for (const i of doc.querySelectorAll('input[type="radio"]')) {
+      if (!re.test(i.name || '') && !re.test(textOf(i.closest('fieldset') && i.closest('fieldset').querySelector('legend')))) continue;
+      const text = (i.labels && textOf(i.labels[0])) || i.value; out.push(text);
+      if (i.disabled || /disabled|unavailable|sold/i.test(i.className + ' ' + ((i.labels && i.labels[0] && i.labels[0].className) || ''))) soldOut.push(text);
+    }
+    return uniq(out);
+  };
+  if (!sizes.length) sizes = domOptions(/size/i);
+  if (!colors.length) colors = domOptions(/colou?r/i);
+  if (!compareAt && prodLD) {
+    const everyOffer = [prodLD.offers, plainLD && plainLD.offers].concat(variantsOf(prodLD).map(v => v && v.offers)).flatMap(x => [].concat(x || [])).flatMap(o => o && o.offers ? [].concat(o.offers) : [o]);
+    const specs = everyOffer.flatMap(o => [].concat((o && o.priceSpecification) || []));
+    const list = specs.find(p => p && /Strikethrough|ListPrice|SRP|MSRP/i.test(String(p.priceType || '')));
+    if (list && list.price != null && +list.price > +product.price) compareAt = String(list.price);
+  }
+  if (!compareAt) {
+    // Shops that publish only the sale price in structured data show the old one in the price block: two amounts, the second equal to the live price (or a struck-through one).
+    try {
+      const amt = t => [...String(t).matchAll(/(?:US\s?)?[$\u20ac\u00a3\u00a5]\s?(\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)/g)].map(m => parseFloat(m[1].replace(/,/g, '')));
+      const live = parseFloat(product.price);
+      for (const el of doc.querySelectorAll('[class*="rice" i],[data-test*="price" i],[data-testid*="price" i]')) {
+        if (isHidden(el) || el.closest('[class*="ecommend" i],[class*="arousel" i],[class*="imilar" i]')) continue;
+        const nums = amt(el.innerText || el.textContent);
+        if (nums.length >= 2 && nums.length <= 3 && Math.abs(nums[nums.length - 1] - live) < 0.01 && nums[0] > live) { compareAt = String(nums[0]); break; }
+        const struck = [...el.querySelectorAll('s,del,strike,[style*="line-through"]')].map(e => amt(e.textContent)[0]).find(n => n > live);
+        if (struck) { compareAt = String(struck); break; }
+      }
+    } catch (e) {}
+  }
+  if (!compareAt) { const m = meta('product:original_price:amount', 'og:original_price:amount'); if (m && +m > +product.price) compareAt = m; }
+  const category = prodLD && str(prodLD.category);
+  Object.assign(product, {
+    sizes: sizes.slice(0, 40), soldOutSizes: uniq(soldOut).filter(s => sizes.includes(s)), colors: colors.slice(0, 24),
+    material: prodLD ? str(prodLD.material) : null, category: category ? category.split('>').pop().trim() : null, originalPrice: compareAt,
+  });
+  for (const k of Object.keys(product)) if (product[k] == null || product[k] === '' || (Array.isArray(product[k]) && !product[k].length)) delete product[k];
+}
 
 const article = ld.find(o => typeOf(o).some(t => /Article|BlogPosting|NewsArticle|TechArticle/.test(t)));
 const authorOf = a => { const arr = [].concat(a || []).map(x => typeof x === 'string' ? x : x && x.name).filter(Boolean); return arr.length ? [...new Set(arr)].join(', ') : null; };

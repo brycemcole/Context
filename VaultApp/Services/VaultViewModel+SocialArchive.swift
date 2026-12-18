@@ -401,7 +401,7 @@ extension VaultViewModel {
             if let raw = try? String(contentsOf: preview, encoding: .utf8) {
                 append(URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)))
             }
-            if entry.isWebPageArchive,
+            if entry.isWebPageArchive || entry.isStoreLinkArchive,
                let page = try? WebPageArchiveService.loadPage(at: preview) {
                 append(URL(string: page.document.sourceURL))
                 page.removeExtractedFiles()

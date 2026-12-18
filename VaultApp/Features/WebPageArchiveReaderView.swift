@@ -165,6 +165,15 @@ struct WebPageArchiveReaderView: View {
                         } label: {
                             Label("Copy Source URL", systemImage: "doc.on.doc")
                         }
+                        if document.product != nil, document.store == nil {
+                            Button {
+                                Task {
+                                    if await model.saveWebPageArchiveAsProduct(request.entry) != nil { dismiss() }
+                                }
+                            } label: {
+                                Label("Save as Product", systemImage: "bag")
+                            }
+                        }
                     } label: {
                         Image(systemName: "ellipsis.circle")
                     }

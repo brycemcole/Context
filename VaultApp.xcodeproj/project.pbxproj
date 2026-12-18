@@ -62,6 +62,7 @@
 		4BFEA043FADBD86B5F106D41 /* VaultNoteTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAC66C0D2D251917B3B4998C /* VaultNoteTests.swift */; };
 		4D5E91417C73BC6AA16E2A55 /* BitcoinDevKit.swift in Sources */ = {isa = PBXBuildFile; fileRef = 73F5BE020056D6E6B919CF73 /* BitcoinDevKit.swift */; };
 		4DEAF17E9C28558A8315A53A /* MangaReadingActivityController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E5B55D9AE39C72AD077B8DC /* MangaReadingActivityController.swift */; };
+		4FF49DC27A2D5DB5DCCEEAB2 /* StoreLinkArchiveService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 894A85A93AF6DDA0D5CC10FA /* StoreLinkArchiveService.swift */; };
 		512473FE59D0408C7A6F15B3 /* OrderedCollections in Frameworks */ = {isa = PBXBuildFile; productRef = A335C7EF9FB940CE2D668BD8 /* OrderedCollections */; };
 		52AB6FD35F5B7362762A2996 /* VaultNoteService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 67B6556B3A20CA7E4ABB603D /* VaultNoteService.swift */; };
 		53D2BBEF348586C6FD17E16A /* TikTokMediaService.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5E150D90191FADC6997B11C /* TikTokMediaService.swift */; };
@@ -134,6 +135,7 @@
 		ABC9C16319E723566AEE3926 /* EmbeddingGemma2Engine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 058E2B7FE8154770D4EB92FA /* EmbeddingGemma2Engine.swift */; };
 		AC09C451AF67FFFE24D02FA5 /* VandaPurple.icon in Resources */ = {isa = PBXBuildFile; fileRef = 8A62097AD82B9135950EA091 /* VandaPurple.icon */; };
 		AF322F1265AA9BA2DDF0AF71 /* VaultDuressPIN.swift in Sources */ = {isa = PBXBuildFile; fileRef = D683B31E5BF594E3D7BAFF35 /* VaultDuressPIN.swift */; };
+		B00F1FC834EEE5C58DAD0005 /* StoreLinkArchiveView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0CADEBEF1E94031388A7DD5D /* StoreLinkArchiveView.swift */; };
 		B0295AC4ACA52288C5F15134 /* VaultControlSizing.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02C4B9FA87BB8D5C07096B77 /* VaultControlSizing.swift */; };
 		B135214D98A4D8F26017D420 /* WebPageRichCapture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F80D1DE1A3E53FB10C5A4FA /* WebPageRichCapture.swift */; };
 		B4033F466B2B2E1EC93B058F /* MangaSourceItemDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 799324ED5FE4B5921DAFB594 /* MangaSourceItemDetailView.swift */; };
@@ -287,6 +289,7 @@
 		058E2B7FE8154770D4EB92FA /* EmbeddingGemma2Engine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmbeddingGemma2Engine.swift; sourceTree = "<group>"; };
 		0679B562FF25695B4E077467 /* VaultHomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultHomeView.swift; sourceTree = "<group>"; };
 		0B70F548534658FBD9DA0596 /* bdkFFI.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = bdkFFI.xcframework; path = Frameworks/bdkFFI.xcframework; sourceTree = "<group>"; };
+		0CADEBEF1E94031388A7DD5D /* StoreLinkArchiveView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StoreLinkArchiveView.swift; sourceTree = "<group>"; };
 		125081898F1CE7EBE3329F72 /* MediaPlaybackAudioSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaPlaybackAudioSession.swift; sourceTree = "<group>"; };
 		152ECFECBFA972F59FFD8160 /* BitcoinDevKit.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = BitcoinDevKit.framework; sourceTree = BUILT_PRODUCTS_DIR; };
 		19FD5B6547F272C36DD88C26 /* SMBMountController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SMBMountController.swift; sourceTree = "<group>"; };
@@ -368,6 +371,7 @@
 		8714146242099A413E027D7D /* VaultShareDestinationCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultShareDestinationCatalog.swift; sourceTree = "<group>"; };
 		88A30A446F6EA0D9E6E10DF7 /* AddToContext.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = AddToContext.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		8935D4A6C37C732059150AE5 /* LargeMediaCompressionService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LargeMediaCompressionService.swift; sourceTree = "<group>"; };
+		894A85A93AF6DDA0D5CC10FA /* StoreLinkArchiveService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StoreLinkArchiveService.swift; sourceTree = "<group>"; };
 		8A62097AD82B9135950EA091 /* VandaPurple.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = VandaPurple.icon; sourceTree = "<group>"; };
 		8B56576ECA7C6C550577CCA7 /* ActionIcon@3x.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = "ActionIcon@3x.png"; sourceTree = "<group>"; };
 		8B85C739F908D2A52AC12E8F /* VaultReadStrategyFootprintTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultReadStrategyFootprintTests.swift; sourceTree = "<group>"; };
@@ -541,6 +545,7 @@
 				9270FCFEA2D0460C5BB02D50 /* SMBNetworkClient.swift */,
 				D977E7BCC5595794885C5DDD /* SocialPostArchiveService.swift */,
 				42CF152DD70F5D247878681E /* SocialResolver.swift */,
+				894A85A93AF6DDA0D5CC10FA /* StoreLinkArchiveService.swift */,
 				6B46E617FE965629548459EB /* ThreadsMediaService.swift */,
 				C5E150D90191FADC6997B11C /* TikTokMediaService.swift */,
 				6648504D01B728739CB2B87D /* TumblrMediaService.swift */,
@@ -628,6 +633,7 @@
 				C4738D604651699436375885 /* SMBMountEditorView.swift */,
 				29613D7141F1E0FF2D78EF8F /* SMBRemoteBrowserContent.swift */,
 				5DD5A0E887D6A102EB1AA761 /* SocialPostArchiveView.swift */,
+				0CADEBEF1E94031388A7DD5D /* StoreLinkArchiveView.swift */,
 				0679B562FF25695B4E077467 /* VaultHomeView.swift */,
 				2CE1D7F98D0B722EB467473D /* VaultSetupView.swift */,
 				2C8A728197DC2A1B0382D300 /* VoiceMemoRecorderView.swift */,
@@ -1162,6 +1168,8 @@
 				67C0F957CA6B7A1C991C3AFE /* SocialPostArchiveView.swift in Sources */,
 				31FF6A2E027D4D2D2271CAB5 /* SocialPostSource.swift in Sources */,
 				19990599B59D2C7FE3225B36 /* SocialResolver.swift in Sources */,
+				4FF49DC27A2D5DB5DCCEEAB2 /* StoreLinkArchiveService.swift in Sources */,
+				B00F1FC834EEE5C58DAD0005 /* StoreLinkArchiveView.swift in Sources */,
 				2B6C2DBDE90140EA3D2301B3 /* ThreadsMediaService.swift in Sources */,
 				53D2BBEF348586C6FD17E16A /* TikTokMediaService.swift in Sources */,
 				A6B248E779EADBCBDE5386C4 /* TumblrMediaService.swift in Sources */,
