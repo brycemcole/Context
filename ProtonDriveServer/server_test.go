@@ -20,7 +20,11 @@ var rootUID, folderUID, fileUID, outsideUID, stuckUID = uid("r"), uid("d"), uid(
 func nodeJSON(id, parent, name, kind string) string {
 	s := fmt.Sprintf(`{"uid":%q,"parentUid":%q,"name":{"ok":true,"value":%q},"type":%q,"modificationTime":"2026-12-01T10:00:00.000Z"`, id, parent, name, kind)
 	if kind == "file" {
-		s += `,"activeRevision":{"uid":"rev","storageSize":40,"claimedSize":11}`
+		rev, size := "rev", 11
+		if data, err := os.ReadFile(os.Getenv("FAKE_LOG") + ".saved"); err == nil && id == fileUID {
+			rev, size = "rev2", len(data)
+		}
+		s += fmt.Sprintf(`,"activeRevision":{"uid":%q,"storageSize":40,"claimedSize":%d}`, rev, size)
 	}
 	return s + "}"
 }
@@ -74,7 +78,11 @@ func fakeCLI(log string) int {
 			return 1
 		}
 	case "list":
-		fmt.Printf("[\n%s,\n%s\n]\n", nodeJSON(folderUID, rootUID, "Docs", "folder"), nodeJSON(fileUID, rootUID, "a.txt", "file"))
+		extra := ""
+		if _, err := os.Stat(log + ".uploaded"); err == nil {
+			extra = ",\n" + nodeJSON(uid("u"), rootUID, "a (1).txt", "file")
+		}
+		fmt.Printf("[\n%s,\n%s%s\n]\n", nodeJSON(folderUID, rootUID, "Docs", "folder"), nodeJSON(fileUID, rootUID, "a.txt", "file"), extra)
 	case "create-folder":
 		fmt.Println(nodeJSON(uid("n"), id, args[1], "folder"))
 	case "rename":
@@ -88,6 +96,11 @@ func fakeCLI(log string) int {
 			return 1
 		}
 		data, _ := os.ReadFile(found[0])
+		if strings.Contains(strings.Join(os.Args, " "), "create-new-revision") {
+			os.WriteFile(log+".saved", data, 0o600)
+			fmt.Println(`{"transferredItems":1,"skippedItems":0,"failures":[]}`)
+			return 0
+		}
 		os.WriteFile(log+".uploaded", append([]byte(filepath.Base(found[0])+"\n"), data...), 0o600)
 		fmt.Println(`{"transferredItems":1,"skippedItems":0,"failures":[]}`)
 	case "download":
@@ -185,7 +198,7 @@ func (r *rig) want(code int, method, path, body string, into any) string {
 
 func (r *rig) wait(j Job) Job {
 	r.t.Helper()
-	for range 200 {
+	for range 3000 {
 		r.want(200, "GET", "/v1/jobs/"+j.ID, "", &j)
 		if j.State != "running" {
 			return j
@@ -397,4 +410,44 @@ func TestSignedOut(t *testing.T) {
 	r := newRig(t)
 	os.WriteFile(r.log+".signedout", nil, 0o600)
 	r.want(503, "GET", "/v1/items", "", nil)
+}
+
+func TestSaveNewVersion(t *testing.T) {
+	r := newRig(t)
+	url := "/v1/items/" + fileUID + "/content"
+	r.want(400, "PUT", url, "x", nil)
+	r.want(409, "PUT", url+"?revision=old", "x", nil)
+	r.want(400, "PUT", "/v1/items/"+folderUID+"/content?revision=rev", "x", nil)
+	r.want(403, "PUT", "/v1/items/"+outsideUID+"/content?revision=rev", "x", nil)
+
+	var j Job
+	r.want(202, "POST", "/v1/items/"+fileUID+"/download", "", &j)
+	if j = r.wait(j); j.Revision != "rev" {
+		t.Fatalf("download: %+v", j)
+	}
+	j = Job{}
+	r.want(202, "PUT", url+"?revision=rev", "edited", &j)
+	if j = r.wait(j); j.State != "done" || j.Item == nil || j.Item.ID != fileUID || j.Item.Revision != "rev2" {
+		t.Fatalf("save: %+v", j)
+	}
+	r.want(409, "GET", url, "", nil) // the old contents are gone from the server
+	r.want(409, "PUT", url+"?revision=rev", "late edit", nil)
+	if data, _ := os.ReadFile(r.log + ".saved"); string(data) != "edited" {
+		t.Fatalf("saved %q", data)
+	}
+}
+
+func TestConfirmedUpload(t *testing.T) {
+	r := newRig(t)
+	var j Job
+	r.want(202, "PUT", "/v1/uploads?confirm=1&name=a.txt", "hello world", &j)
+	if j = r.wait(j); j.State != "done" || j.Item == nil || j.Item.ID != uid("u") {
+		t.Fatalf("upload: %+v", j)
+	}
+	// The same listing no longer holds a new file, so this can't be confirmed.
+	j = Job{}
+	r.want(202, "PUT", "/v1/uploads?confirm=1&name=a.txt", "hello world", &j)
+	if j = r.wait(j); j.State != "failed" || j.Item != nil {
+		t.Fatalf("unconfirmed upload: %+v", j)
+	}
 }

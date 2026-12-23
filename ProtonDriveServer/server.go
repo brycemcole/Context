@@ -28,15 +28,26 @@ const (
 
 // Job is one transfer between this server and Proton Drive.
 type Job struct {
-	ID     string `json:"id"`
-	State  string `json:"state"` // running, done or failed
-	Bytes  int64  `json:"bytes"`
-	Total  int64  `json:"total"`
-	Error  string `json:"error,omitempty"`
-	ended  time.Time
-	itemID string
-	dir    string
+	ID    string `json:"id"`
+	State string `json:"state"` // running, done or failed
+	Bytes int64  `json:"bytes"`
+	Total int64  `json:"total"`
+	Error string `json:"error,omitempty"`
+	Code  string `json:"code,omitempty"` // "changed" when a save lost to a newer version
+	// Downloads: the version the contents came from.
+	Revision string `json:"revision,omitempty"`
+	// Saves and confirmed uploads: the file as Proton Drive now lists it.
+	Item    *Item `json:"item,omitempty"`
+	ended   time.Time
+	itemID  string
+	dir     string
+	dropped bool // the file was saved over while this download ran
 }
+
+var (
+	errChanged     = errors.New("That file changed in Proton Drive since you opened it.")
+	errUnconfirmed = errors.New("the file was sent, but the server couldn't confirm that Proton Drive has it")
+)
 
 type session struct {
 	device  string
@@ -79,6 +90,7 @@ func (s *Server) handler() http.Handler {
 	private.HandleFunc("PUT /v1/uploads", s.upload)
 	private.HandleFunc("POST /v1/items/{id}/download", s.download)
 	private.HandleFunc("GET /v1/items/{id}/content", s.content)
+	private.HandleFunc("PUT /v1/items/{id}/content", s.save)
 	private.HandleFunc("GET /v1/jobs/{id}", s.job)
 
 	// Anyone on the internet can reach these four, so they stay small and
@@ -398,6 +410,9 @@ func (s *Server) finish(j *Job, err error) {
 	j.ended = time.Now()
 	if err != nil {
 		j.State, j.Error = "failed", err.Error()
+		if errors.Is(err, errChanged) {
+			j.Code = "changed"
+		}
 		return
 	}
 	j.State, j.Bytes = "done", j.Total
@@ -419,6 +434,14 @@ func (s *Server) upload(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	confirm := r.URL.Query().Get("confirm") == "1"
+	s.accept(w, r, name, func(ctx context.Context, path string, size int64) (*Item, error) {
+		return s.add(ctx, parent, name, path, size, confirm)
+	})
+}
+
+// accept receives the request body, then sends it to Proton in the background.
+func (s *Server) accept(w http.ResponseWriter, r *http.Request, name string, send func(ctx context.Context, path string, size int64) (*Item, error)) {
 	j, err := s.newJob("", 0)
 	if err == nil {
 		j.Total, err = receive(r, filepath.Join(j.dir, name))
@@ -438,12 +461,120 @@ func (s *Server) upload(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), transferTimeout)
 		defer cancel()
-		err := s.proton.transfer(ctx, "upload", []string{"--file-conflict-strategy", "rename"},
-			filepath.Join(j.dir, globSafe.Replace(name)), nodePath(parent))
+		item, err := send(ctx, filepath.Join(j.dir, globSafe.Replace(name)), view.Total)
 		os.RemoveAll(j.dir)
+		s.mu.Lock()
+		j.Item = item
+		s.mu.Unlock()
 		s.finish(j, err)
 	}()
 	reply(w, http.StatusAccepted, view)
+}
+
+// add uploads a new file. The CLI doesn't say what it created, so confirming
+// means finding the one new file that matches.
+func (s *Server) add(ctx context.Context, parent, name, path string, size int64, confirm bool) (*Item, error) {
+	before := map[string]bool{}
+	if confirm {
+		items, err := s.proton.list(ctx, parent)
+		if err != nil {
+			return nil, err
+		}
+		for _, it := range items {
+			before[it.ID] = true
+		}
+	}
+	skipped, err := s.proton.transfer(ctx, "upload", []string{"--file-conflict-strategy", "rename"}, path, nodePath(parent))
+	if err != nil || !confirm {
+		return nil, err
+	}
+	items, err := s.proton.list(ctx, parent)
+	if err != nil {
+		return nil, errUnconfirmed
+	}
+	stem := strings.TrimSuffix(name, filepath.Ext(name))
+	var found []Item
+	for _, it := range items {
+		sameName := it.Name == name || !skipped && strings.HasPrefix(it.Name, stem)
+		if !it.IsFolder && it.Size == size && sameName && before[it.ID] == skipped {
+			found = append(found, it)
+		}
+	}
+	if len(found) != 1 {
+		return nil, errUnconfirmed
+	}
+	return &found[0], nil
+}
+
+// save stores the body as a new version of an existing file. Proton keeps the
+// earlier versions.
+func (s *Server) save(w http.ResponseWriter, r *http.Request) {
+	revision := r.URL.Query().Get("revision")
+	if revision == "" {
+		fail(w, http.StatusBadRequest, "Send the version this edit started from.")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), quickTimeout)
+	defer cancel()
+	id, ok := s.target(ctx, w, r.PathValue("id"), false)
+	if !ok {
+		return
+	}
+	n, err := s.proton.info(ctx, nodePath(id))
+	if err != nil {
+		failWith(w, err)
+		return
+	}
+	name := n.Name.Value
+	switch {
+	case n.Type != "file" || !n.Name.OK || !validName(name):
+		fail(w, http.StatusBadRequest, "That file can't be edited here.")
+		return
+	case n.item().Revision != revision:
+		fail(w, http.StatusConflict, errChanged.Error())
+		return
+	}
+	s.accept(w, r, name, func(ctx context.Context, path string, size int64) (*Item, error) {
+		return s.replace(ctx, id, name, revision, path, size)
+	})
+}
+
+func (s *Server) replace(ctx context.Context, id, name, revision, path string, size int64) (*Item, error) {
+	// The CLI picks the file by name, so check again right before uploading.
+	n, err := s.proton.info(ctx, nodePath(id))
+	if err != nil {
+		return nil, err
+	}
+	if n.item().Revision != revision || n.Name.Value != name {
+		return nil, errChanged
+	}
+	skipped, err := s.proton.transfer(ctx, "upload", []string{"--file-conflict-strategy", "create-new-revision"}, path, nodePath(n.ParentUID))
+	s.dropDownload(id)
+	if err != nil {
+		return nil, err
+	}
+	if n, err = s.proton.info(ctx, nodePath(id)); err != nil {
+		return nil, errUnconfirmed
+	}
+	it := n.item()
+	if (it.Revision == revision) != skipped || it.Size != size {
+		return nil, errUnconfirmed
+	}
+	return &it, nil
+}
+
+// dropDownload makes the next download fetch the new contents.
+func (s *Server) dropDownload(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if j := s.downloads[id]; j != nil {
+		delete(s.downloads, id)
+		if j.State != "running" {
+			os.RemoveAll(j.dir)
+		} else {
+			j.dropped = true
+		}
+	}
 }
 
 func receive(r *http.Request, path string) (int64, error) {
@@ -492,6 +623,7 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, "The server has no room for that file.")
 		return
 	}
+	j.Revision = n.item().Revision
 	s.mu.Lock()
 	if other := s.downloads[id]; other != nil && other.State != "failed" {
 		view := *other
@@ -506,10 +638,15 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), transferTimeout)
 		defer cancel()
-		err := s.proton.transfer(ctx, "download", []string{"--file-conflict-strategy", "remove"}, nodePath(id), j.dir)
+		_, err := s.proton.transfer(ctx, "download", []string{"--file-conflict-strategy", "remove"}, nodePath(id), j.dir)
 		if err == nil {
 			_, err = onlyFile(j.dir)
 		}
+		s.mu.Lock()
+		if err == nil && j.dropped {
+			err = errors.New("that file changed while it was downloading")
+		}
+		s.mu.Unlock()
 		if err != nil {
 			os.RemoveAll(j.dir)
 		}

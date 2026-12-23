@@ -30,7 +30,7 @@ type Item struct {
 	Size       int64      `json:"size"`
 	MediaType  string     `json:"mediaType,omitempty"`
 	ModifiedAt *time.Time `json:"modifiedAt,omitempty"`
-	revision   string
+	Revision   string     `json:"revision,omitempty"` // changes whenever the file's contents do
 }
 
 type protonNode struct {
@@ -59,7 +59,7 @@ func (n protonNode) item() Item {
 		it.Name = "Unreadable name"
 	}
 	if r := n.ActiveRevision; r != nil {
-		it.revision = r.UID
+		it.Revision = r.UID
 		it.Size = r.StorageSize
 		if r.ClaimedSize != nil {
 			it.Size = *r.ClaimedSize
@@ -262,18 +262,19 @@ type transferSummary struct {
 	} `json:"failures"`
 }
 
-func (p *Proton) transfer(ctx context.Context, command string, options []string, args ...string) error {
+// transfer reports skipped when Proton Drive already had the same contents.
+func (p *Proton) transfer(ctx context.Context, command string, options []string, args ...string) (skipped bool, err error) {
 	out, err := p.run(ctx, command, options, args...)
 	var s transferSummary
 	parsed := json.Unmarshal(out, &s) == nil
 	if parsed && len(s.Failures) > 0 {
-		return errors.New(s.Failures[0].Error)
+		return false, errors.New(s.Failures[0].Error)
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !parsed || s.TransferredItems+s.SkippedItems == 0 {
-		return fmt.Errorf("Proton Drive did not confirm the %s", command)
+		return false, fmt.Errorf("Proton Drive did not confirm the %s", command)
 	}
-	return nil
+	return s.TransferredItems == 0, nil
 }

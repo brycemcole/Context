@@ -73,7 +73,8 @@ Errors are `{"error": "message"}`. The first four routes are open; the rest need
 | `POST /v1/folders` `{parentID, name}` | The new folder |
 | `PATCH /v1/items/ID` `{name}` or `{parentID}` | Renames or moves |
 | `DELETE /v1/items/ID` | Moves to Trash |
-| `PUT /v1/uploads?parent=ID&name=NAME` with the file as the body | A job; an existing file with that name is kept |
+| `PUT /v1/uploads?parent=ID&name=NAME` with the file as the body | A job; an existing file with that name is kept. Add `&confirm=1` before deleting the original: the job is then `done` only once Proton Drive lists the file, and has it as `item` |
+| `PUT /v1/items/ID/content?revision=REVISION` with the file as the body | A job that saves a new version of the file and returns it as `item`. 409, or a failed job with `code` `changed`, if the file is no longer at that revision |
 | `POST /v1/items/ID/download` | A job that fetches the file from Proton |
 | `GET /v1/items/ID/content` | The fetched file, with range support |
-| `GET /v1/jobs/ID` | `{state, bytes, total, error}`; state is `running`, `done` or `failed` |
+| `GET /v1/jobs/ID` | `{state, bytes, total, error, code, revision, item}`; state is `running`, `done` or `failed`. `revision` is the version a download came from |
