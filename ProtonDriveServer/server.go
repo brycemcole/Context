@@ -81,7 +81,7 @@ func (s *Server) handler() http.Handler {
 	private.HandleFunc("GET /v1/items/{id}/content", s.content)
 	private.HandleFunc("GET /v1/jobs/{id}", s.job)
 
-	// Anyone on the internet can reach these three, so they stay small and
+	// Anyone on the internet can reach these four, so they stay small and
 	// never touch Proton Drive.
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/challenge", public(func(w http.ResponseWriter, r *http.Request) {
@@ -89,6 +89,7 @@ func (s *Server) handler() http.Handler {
 	}))
 	mux.HandleFunc("POST /v1/pair", public(s.pair))
 	mux.HandleFunc("POST /v1/session", public(s.signIn))
+	mux.HandleFunc("POST /v1/unpair", public(s.unpair))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		if !ok || !s.signedIn(token) {
@@ -181,43 +182,66 @@ func (s *Server) pair(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusForbidden, "That code is wrong or has expired. Create a new one on the server.")
 		return
 	}
+	if errors.Is(err, errTaken) {
+		fail(w, http.StatusConflict, "Another phone is already paired. Unpair it in Sakura on that phone first.")
+		return
+	}
 	if err != nil {
 		log.Printf("pairing: %v", err)
 		fail(w, http.StatusInternalServerError, "The server couldn't save the pairing.")
 		return
 	}
-	log.Print("paired a new device")
+	log.Print("paired a phone")
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// signIn trades an App Attest assertion for a short-lived token.
-func (s *Server) signIn(w http.ResponseWriter, r *http.Request) {
+// prove reads a request signed by the paired phone's key and answers failures.
+func (s *Server) prove(w http.ResponseWriter, r *http.Request, unpair bool, text func(string) []byte) (string, bool) {
 	var body struct {
 		Challenge        string
 		KeyID, Assertion []byte
 	}
 	if !readJSON(w, r, &body) {
-		return
+		return "", false
 	}
 	if !s.ask.valid(body.Challenge, time.Now()) {
 		fail(w, http.StatusUnauthorized, "That took too long. Try again.")
-		return
+		return "", false
 	}
-	device, err := s.store.signIn(body.KeyID, func(d Device) (uint32, error) {
-		return s.attest.assert(body.Assertion, d.PublicKey, digest(sessionData(body.Challenge)), d.Counter)
+	phone, err := s.store.prove(body.KeyID, unpair, func(d Device) (uint32, error) {
+		return s.attest.assert(body.Assertion, d.PublicKey, digest(text(body.Challenge)), d.Counter)
 	})
-	if errors.Is(err, errUnpaired) {
-		fail(w, http.StatusForbidden, "This device isn't paired with the server.")
-		return
-	}
-	if errors.Is(err, errAttest) {
-		log.Printf("refused sign-in: %v", err)
+	switch {
+	case err == nil:
+		return phone, true
+	case errors.Is(err, errUnpaired):
+		fail(w, http.StatusForbidden, "This phone isn't paired with the server.")
+	case errors.Is(err, errAttest):
+		log.Printf("refused a signed request: %v", err)
 		fail(w, http.StatusUnauthorized, "The server couldn't confirm that this is your copy of Sakura.")
+	default:
+		log.Printf("checking a signed request: %v", err)
+		fail(w, http.StatusInternalServerError, "The server couldn't check this phone.")
+	}
+	return "", false
+}
+
+// unpair needs its own signature from the phone. A sign-in token isn't enough.
+func (s *Server) unpair(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.prove(w, r, true, unpairData); !ok {
 		return
 	}
-	if err != nil {
-		log.Printf("sign-in: %v", err)
-		fail(w, http.StatusInternalServerError, "The server couldn't sign this device in.")
+	s.mu.Lock()
+	clear(s.sessions)
+	s.mu.Unlock()
+	log.Print("the phone unpaired itself")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// signIn trades an App Attest assertion for a short-lived token.
+func (s *Server) signIn(w http.ResponseWriter, r *http.Request) {
+	device, ok := s.prove(w, r, false, sessionData)
+	if !ok {
 		return
 	}
 	raw := make([]byte, 32)
@@ -225,7 +249,7 @@ func (s *Server) signIn(w http.ResponseWriter, r *http.Request) {
 	token := hex.EncodeToString(raw)
 	s.mu.Lock()
 	if len(s.sessions) >= sessionLimit {
-		clear(s.sessions) // paired devices just sign in again
+		clear(s.sessions) // the phone just signs in again
 	}
 	s.sessions[hash(token)] = session{device, time.Now().Add(sessionLifetime)}
 	s.mu.Unlock()

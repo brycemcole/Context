@@ -6,9 +6,11 @@ A small server that runs at home and lets a paired copy of Sakura browse, open, 
 
 - The computer running this holds a signed-in Proton session. Anyone who controls that computer account can read the whole Drive.
 - The server listens only on the computer itself. Tailscale Funnel gives it a public HTTPS address, so the phone doesn't need Tailscale. Encryption ends on this computer; Tailscale's relays can't read the traffic.
-- Anyone can find that address, but only `/v1/challenge`, `/v1/pair` and `/v1/session` answer strangers, and none of them touch Proton Drive.
+- Anyone can find that address, but only `/v1/challenge`, `/v1/pair`, `/v1/session` and `/v1/unpair` answer strangers, and none of them touch Proton Drive.
 - Pairing needs both a one-time code from this computer and an Apple App Attest proof that the request comes from the configured app. After that, the server accepts only that phone's key, which stays in its Secure Enclave.
-- Each sign-in uses a fresh challenge and gives the phone a token that lasts 15 minutes. `sakura-drive revoke` cuts a phone off at once.
+- Only one phone can be paired. While it is, the server won't create a code or accept another phone. The paired phone has to unpair itself first, with its own signature. There is no reset command.
+- App Attest keys don't survive deleting the app or moving to a new phone, so unpair before doing either.
+- Each sign-in uses a fresh challenge and gives the phone a token that lasts 15 minutes.
 - Delete always means Move to Trash. There is no route for permanent deletion.
 - `SAKURA_DRIVE_ROOT` limits Sakura to one folder. The Proton session itself still covers the whole account.
 - Downloaded copies are kept unencrypted for 10 minutes after they were last read, then erased. They are also erased at start and stop.
@@ -44,7 +46,7 @@ sakura-drive pair                      # prints a code to enter in Sakura
 
 `~/.config/sakura-drive.env` can also hold `SAKURA_DRIVE_ROOT=/my-files/Sakura`.
 
-`sakura-drive devices` lists paired devices and `sakura-drive revoke DEVICE_ID` removes one.
+`sakura-drive status` shows whether a phone is paired.
 
 Stop the service before running `proton-drive` by hand with this session. Each CLI process refreshes the login by itself, and two at once can sign the account out. The server runs its own calls one at a time for the same reason, so browsing waits while a large file transfers.
 
@@ -52,18 +54,20 @@ Keep the CLI up to date. Proton plans an encryption change that older versions w
 
 ## API
 
-Errors are `{"error": "message"}`. The first three routes are open; the rest need `Authorization: Bearer TOKEN`. On 401, sign in again with a new challenge. On 403 from `/v1/session`, the phone is no longer paired.
+Errors are `{"error": "message"}`. The first four routes are open; the rest need `Authorization: Bearer TOKEN`. On 401, sign in again with a new challenge. On 403 from `/v1/session`, the phone is no longer paired.
 
 `keyID`, `attestation` and `assertion` are standard base64. The `clientDataHash` given to App Attest is the SHA-256 of this exact UTF-8 text, with `\n` as a line feed:
 
 - Pairing: `sakura-drive pair v1\nCHALLENGE\nCODE`, with the code in capitals and without dashes or spaces
 - Sign-in: `sakura-drive session v1\nCHALLENGE`
+- Unpairing: `sakura-drive unpair v1\nCHALLENGE`
 
 | Request | Result |
 | --- | --- |
 | `POST /v1/challenge` | `{challenge}`, valid for 2 minutes |
-| `POST /v1/pair` `{challenge, code, name, keyID, attestation}` | 204 when paired |
+| `POST /v1/pair` `{challenge, code, name, keyID, attestation}` | 204 when paired, 409 if another phone already is |
 | `POST /v1/session` `{challenge, keyID, assertion}` | `{token, expiresIn}` |
+| `POST /v1/unpair` `{challenge, keyID, assertion}` | 204 when unpaired |
 | `GET /v1/status` | `{version, rootID}` |
 | `GET /v1/items?parent=ID` | `{parentID, items}`; leave out `parent` for the top folder |
 | `POST /v1/folders` `{parentID, name}` | The new folder |

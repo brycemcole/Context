@@ -144,17 +144,22 @@ func (r *rig) pair(want int, p *fakePhone, code string) {
 	r.want(want, "POST", "/v1/pair", string(body), nil)
 }
 
-func (r *rig) session(p *fakePhone) string {
+func (r *rig) signed(p *fakePhone, text func(string) []byte) string {
 	c := r.challenge()
-	body, _ := json.Marshal(map[string]any{"challenge": c, "keyID": p.keyID, "assertion": p.assert(digest(sessionData(c)))})
+	body, _ := json.Marshal(map[string]any{"challenge": c, "keyID": p.keyID, "assertion": p.assert(digest(text(c)))})
 	return string(body)
 }
 
 func (r *rig) signIn(want int, p *fakePhone) string {
 	r.t.Helper()
 	var got struct{ Token string }
-	r.want(want, "POST", "/v1/session", r.session(p), &got)
+	r.want(want, "POST", "/v1/session", r.signed(p, sessionData), &got)
 	return got.Token
+}
+
+func (r *rig) unpair(want int, p *fakePhone) {
+	r.t.Helper()
+	r.want(want, "POST", "/v1/unpair", r.signed(p, unpairData), nil)
 }
 
 func (r *rig) want(code int, method, path, body string, into any) string {
@@ -217,17 +222,17 @@ func TestStrangersGetNothing(t *testing.T) {
 
 func TestPairingCodes(t *testing.T) {
 	r := newRig(t)
+	r.unpair(204, r.phone)
 	code := r.code()
-	r.pair(204, newFakePhone(t), code)
-	r.pair(403, newFakePhone(t), code)
-
-	code = r.code()
 	fake := newFakePhone(t)
 	fake.appID = "OTHERTEAM1.com.example"
 	for range pairingAttempts + 1 { // not our app, so these don't use up the attempts
 		r.pair(403, fake, "AAAA-AAAA")
 	}
-	r.pair(204, newFakePhone(t), code)
+	phone := newFakePhone(t)
+	r.pair(204, phone, code)
+	r.unpair(204, phone)
+	r.pair(403, newFakePhone(t), code) // a code works once
 
 	code = r.code()
 	for range pairingAttempts {
@@ -236,9 +241,53 @@ func TestPairingCodes(t *testing.T) {
 	r.pair(403, newFakePhone(t), code)
 }
 
+func TestOnlyOnePhone(t *testing.T) {
+	r := newRig(t)
+	second := newFakePhone(t)
+	if _, err := r.server.store.newCode(); err != errTaken {
+		t.Fatalf("made a code while a phone is paired: %v", err)
+	}
+	r.pair(409, second, "AAAA-AAAA")
+	r.unpair(403, second)
+	thief := newFakePhone(t)
+	thief.keyID, thief.counter = r.phone.keyID, 100
+	r.unpair(401, thief)
+	// A sign-in signature can't be used to unpair.
+	r.want(401, "POST", "/v1/unpair", r.signed(r.phone, sessionData), nil)
+	r.want(200, "GET", "/v1/status", "", nil)
+
+	r.unpair(204, r.phone)
+	r.want(401, "GET", "/v1/status", "", nil)
+	r.signIn(403, r.phone)
+	code := r.code()
+	r.pair(204, second, code)
+	r.token = r.signIn(200, second)
+	r.want(200, "GET", "/v1/status", "", nil)
+	r.signIn(403, r.phone)
+}
+
+func TestPhonesRacingToPair(t *testing.T) {
+	r := newRig(t)
+	r.unpair(204, r.phone)
+	code := normalizeCode(r.code())
+	results := make(chan error, 8)
+	for i := range 8 {
+		go func() { results <- r.server.store.pair(code, "Phone", []byte{byte(i)}, nil) }()
+	}
+	won := 0
+	for range 8 {
+		if <-results == nil {
+			won++
+		}
+	}
+	if won != 1 {
+		t.Fatalf("%d phones paired", won)
+	}
+}
+
 func TestSessions(t *testing.T) {
 	r := newRig(t)
-	body := r.session(r.phone)
+	body := r.signed(r.phone, sessionData)
 	r.want(200, "POST", "/v1/session", body, nil)
 	r.want(401, "POST", "/v1/session", body, nil) // replay
 	r.want(401, "POST", "/v1/session", `{"challenge":"made-up"}`, nil)
@@ -257,15 +306,6 @@ func TestSessions(t *testing.T) {
 	r.want(401, "GET", "/v1/status", "", nil)
 	r.token = r.signIn(200, r.phone)
 	r.want(200, "GET", "/v1/status", "", nil)
-
-	var st state
-	data, _ := os.ReadFile(filepath.Join(r.server.store.dir, "devices.json"))
-	json.Unmarshal(data, &st)
-	if err := r.server.store.revoke(st.Devices[0].ID); err != nil {
-		t.Fatal(err)
-	}
-	r.want(401, "GET", "/v1/status", "", nil)
-	r.signIn(403, r.phone)
 }
 
 func TestListAndChange(t *testing.T) {

@@ -44,21 +44,17 @@ func main() {
 		if code, err = store.newCode(); err == nil {
 			fmt.Printf("Pairing code: %s\nEnter it in Sakura within 10 minutes. It works once.\n", code)
 		}
-	case "devices":
+	case "status":
 		err = store.with(false, func(st *state) error {
-			for _, d := range st.Devices {
-				fmt.Printf("%s  %s  paired %s\n", d.ID, d.Name, d.PairedAt.Format("2006-01-02"))
+			if st.Device == nil {
+				fmt.Println("No phone is paired.")
+			} else {
+				fmt.Printf("Paired with %s since %s.\n", st.Device.Name, st.Device.PairedAt.Format("2006-01-02"))
 			}
 			return nil
 		})
-	case "revoke":
-		if len(os.Args) != 3 {
-			err = errors.New("usage: sakura-drive revoke DEVICE_ID")
-		} else {
-			err = store.revoke(os.Args[2])
-		}
 	default:
-		err = errors.New("usage: sakura-drive serve | pair | devices | revoke DEVICE_ID")
+		err = errors.New("usage: sakura-drive serve | pair | status")
 	}
 	if err != nil {
 		log.Fatal(err)

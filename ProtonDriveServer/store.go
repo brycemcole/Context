@@ -24,6 +24,7 @@ const (
 var (
 	errPairing  = errors.New("that code is wrong or has expired")
 	errUnpaired = errors.New("this device isn't paired with the server")
+	errTaken    = errors.New("a phone is already paired; unpair it in Sakura on that phone first")
 )
 
 // Device is a paired copy of Sakura. Its private key never leaves the phone.
@@ -37,7 +38,7 @@ type Device struct {
 }
 
 type state struct {
-	Devices []Device `json:"devices"`
+	Device  *Device `json:"device,omitempty"`
 	Pairing *struct {
 		CodeHash string    `json:"codeHash"`
 		Expires  time.Time `json:"expires"`
@@ -45,8 +46,8 @@ type state struct {
 	} `json:"pairing,omitempty"`
 }
 
-// Store keeps paired devices. The file is shared by the running server and the
-// pair, devices and revoke commands, so every access takes a file lock.
+// Store keeps the one paired phone. The file is shared by the running server
+// and the pair and status commands, so every access takes a file lock.
 type Store struct{ dir string }
 
 func (s Store) with(write bool, fn func(*state) error) error {
@@ -61,7 +62,7 @@ func (s Store) with(write bool, fn func(*state) error) error {
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
 		return err
 	}
-	path := filepath.Join(s.dir, "devices.json")
+	path := filepath.Join(s.dir, "phone.json")
 	var st state
 	data, err := os.ReadFile(path)
 	if err == nil {
@@ -104,6 +105,9 @@ func (s Store) newCode() (string, error) {
 	}
 	code := string(raw)
 	err := s.with(true, func(st *state) error {
+		if st.Device != nil {
+			return errTaken
+		}
 		st.Pairing = &struct {
 			CodeHash string    `json:"codeHash"`
 			Expires  time.Time `json:"expires"`
@@ -111,17 +115,25 @@ func (s Store) newCode() (string, error) {
 		}{hash(code), time.Now().Add(pairingLifetime), 0}
 		return nil
 	})
-	return code[:4] + "-" + code[4:], err
+	if err != nil {
+		return "", err
+	}
+	return code[:4] + "-" + code[4:], nil
 }
 
 func normalizeCode(code string) string {
 	return strings.ToUpper(strings.NewReplacer("-", "", " ", "").Replace(code))
 }
 
-// pair adds a device whose App Attest key has already been verified, so only
-// a genuine copy of the app can use up the attempts.
+// pair accepts a phone whose App Attest key has already been verified, so only
+// a genuine copy of the app can use up the attempts. There is only ever one:
+// a second phone is refused until the first one unpairs itself.
 func (s Store) pair(code, name string, keyID, publicKey []byte) error {
 	return s.with(true, func(st *state) error {
+		if st.Device != nil {
+			st.Pairing = nil
+			return errTaken
+		}
 		p := st.Pairing
 		if p == nil || time.Now().After(p.Expires) {
 			st.Pairing = nil
@@ -134,65 +146,49 @@ func (s Store) pair(code, name string, keyID, publicKey []byte) error {
 			return errPairing
 		}
 		st.Pairing = nil
-		id := make([]byte, 4)
+		id := make([]byte, 8)
 		rand.Read(id)
-		st.Devices = append(st.Devices, Device{hex.EncodeToString(id), name, keyID, publicKey, 0, time.Now().UTC()})
+		st.Device = &Device{hex.EncodeToString(id), name, keyID, publicKey, 0, time.Now().UTC()}
 		return nil
 	})
 }
 
-// signIn runs check on the device that owns keyID and saves the new counter.
-func (s Store) signIn(keyID []byte, check func(Device) (uint32, error)) (string, error) {
+// prove runs check on the paired phone if it owns keyID, then saves the new
+// counter or, for unpair, removes the phone. It returns the phone's ID.
+func (s Store) prove(keyID []byte, unpair bool, check func(Device) (uint32, error)) (string, error) {
 	// Look first without writing, so strangers can't make the server rewrite its file.
-	known := false
-	err := s.with(false, func(st *state) error {
-		for _, d := range st.Devices {
-			known = known || bytes.Equal(d.KeyID, keyID)
+	owner := func(st *state) error {
+		if st.Device == nil || !bytes.Equal(st.Device.KeyID, keyID) {
+			return errUnpaired
 		}
 		return nil
-	})
-	if err != nil {
+	}
+	if err := s.with(false, owner); err != nil {
 		return "", err
 	}
-	if !known {
-		return "", errUnpaired
-	}
 	var id string
-	err = s.with(true, func(st *state) error {
-		for i, d := range st.Devices {
-			if bytes.Equal(d.KeyID, keyID) {
-				counter, err := check(d)
-				if err != nil {
-					return err
-				}
-				st.Devices[i].Counter, id = counter, d.ID
-				return nil
-			}
+	err := s.with(true, func(st *state) error {
+		if err := owner(st); err != nil {
+			return err
 		}
-		return errUnpaired
+		counter, err := check(*st.Device)
+		if err != nil {
+			return err
+		}
+		id, st.Device.Counter = st.Device.ID, counter
+		if unpair {
+			st.Device = nil
+		}
+		return nil
 	})
 	return id, err
 }
 
 func (s Store) paired(id string) bool {
-	found := false
-	err := s.with(false, func(st *state) error {
-		for _, d := range st.Devices {
-			found = found || d.ID == id
+	return s.with(false, func(st *state) error {
+		if st.Device == nil || st.Device.ID != id {
+			return errUnpaired
 		}
 		return nil
-	})
-	return err == nil && found
-}
-
-func (s Store) revoke(id string) error {
-	return s.with(true, func(st *state) error {
-		for i, d := range st.Devices {
-			if d.ID == id {
-				st.Devices = append(st.Devices[:i], st.Devices[i+1:]...)
-				return nil
-			}
-		}
-		return errors.New("no paired device has that ID")
-	})
+	}) == nil
 }

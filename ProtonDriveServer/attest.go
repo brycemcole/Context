@@ -206,6 +206,10 @@ func sessionData(challenge string) []byte {
 	return []byte("sakura-drive session v1\n" + challenge)
 }
 
+func unpairData(challenge string) []byte {
+	return []byte("sakura-drive unpair v1\n" + challenge)
+}
+
 func digest(data []byte) []byte {
 	sum := sha256.Sum256(data)
 	return sum[:]
