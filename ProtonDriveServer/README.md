@@ -8,8 +8,8 @@ A small server that runs at home and lets a paired copy of Sakura browse, open, 
 - The server listens only on the computer itself. Tailscale Funnel gives it a public HTTPS address, so the phone doesn't need Tailscale. Encryption ends on this computer; Tailscale's relays can't read the traffic.
 - Anyone can find that address, but only `/v1/challenge`, `/v1/pair`, `/v1/session` and `/v1/unpair` answer strangers, and none of them touch Proton Drive.
 - Pairing needs both a one-time code from this computer and an Apple App Attest proof that the request comes from the configured app. After that, the server accepts only that phone's key, which stays in its Secure Enclave.
-- Only one phone can be paired. While it is, the server won't create a code or accept another phone. The paired phone has to unpair itself first, with its own signature. There is no reset command.
-- App Attest keys don't survive deleting the app or moving to a new phone, so unpair before doing either.
+- Only one phone can be paired. While it is, the server won't create a code or accept another phone. The paired phone has to unpair itself first, with its own signature. No API route or command can clear a pairing any other way.
+- App Attest keys don't survive deleting the app or moving to a new phone, so unpair before doing either. If the phone is lost, delete `~/.local/state/sakura-drive/phone.json` on this computer by hand, then pair again.
 - Each sign-in uses a fresh challenge and gives the phone a token that lasts 15 minutes.
 - Delete always means Move to Trash. There is no route for permanent deletion.
 - `SAKURA_DRIVE_ROOT` limits Sakura to one folder. The Proton session itself still covers the whole account.
