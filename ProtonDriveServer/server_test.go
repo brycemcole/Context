@@ -25,10 +25,9 @@ func nodeJSON(id, parent, name, kind string) string {
 	return s + "}"
 }
 
-// TestMain doubles as a stand-in for the Proton CLI when FAKE_CLI is set.
+// TestMain doubles as a stand-in for the Proton CLI.
 func TestMain(m *testing.M) {
-	if os.Getenv("FAKE_CLI") == "" {
-		os.Setenv("FAKE_CLI", "1")
+	if len(os.Args) < 2 || os.Args[1] != "filesystem" {
 		os.Exit(m.Run())
 	}
 	log := os.Getenv("FAKE_LOG")
@@ -103,33 +102,65 @@ type rig struct {
 	server *Server
 	web    *httptest.Server
 	log    string
-	key    string
+	token  string
+	phone  *fakePhone
 }
 
 func newRig(t *testing.T) *rig {
 	dir := t.TempDir()
 	t.Setenv("FAKE_LOG", filepath.Join(dir, "log"))
 	store := Store{filepath.Join(dir, "state")}
-	s, err := newServer(newProton(os.Args[0], "/my-files"), store, filepath.Join(dir, "tmp"), time.Minute)
+	s, err := newServer(newProton(os.Args[0], "/my-files"), store, testAttestor(t), filepath.Join(dir, "tmp"), time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
 	r := &rig{t: t, server: s, web: httptest.NewServer(s.handler()), log: filepath.Join(dir, "log")}
 	t.Cleanup(r.web.Close)
-	code, err := store.newCode()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var got struct{ Key string }
-	r.want(200, "POST", "/v1/pair", fmt.Sprintf(`{"code":%q,"name":"Phone"}`, strings.ToLower(code)), &got)
-	r.key = got.Key
+	r.phone = newFakePhone(t)
+	r.pair(204, r.phone, r.code())
+	r.token = r.signIn(200, r.phone)
 	return r
+}
+
+func (r *rig) code() string {
+	code, err := r.server.store.newCode()
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return code
+}
+
+func (r *rig) challenge() string {
+	var got struct{ Challenge string }
+	r.want(200, "POST", "/v1/challenge", "", &got)
+	return got.Challenge
+}
+
+func (r *rig) pair(want int, p *fakePhone, code string) {
+	r.t.Helper()
+	c := r.challenge()
+	body, _ := json.Marshal(map[string]any{"challenge": c, "code": strings.ToLower(code), "name": "Phone",
+		"keyID": p.keyID, "attestation": p.attest(digest(pairingData(c, normalizeCode(code))))})
+	r.want(want, "POST", "/v1/pair", string(body), nil)
+}
+
+func (r *rig) session(p *fakePhone) string {
+	c := r.challenge()
+	body, _ := json.Marshal(map[string]any{"challenge": c, "keyID": p.keyID, "assertion": p.assert(digest(sessionData(c)))})
+	return string(body)
+}
+
+func (r *rig) signIn(want int, p *fakePhone) string {
+	r.t.Helper()
+	var got struct{ Token string }
+	r.want(want, "POST", "/v1/session", r.session(p), &got)
+	return got.Token
 }
 
 func (r *rig) want(code int, method, path, body string, into any) string {
 	r.t.Helper()
 	req, _ := http.NewRequest(method, r.web.URL+path, strings.NewReader(body))
-	req.Header.Set("Authorization", "Bearer "+r.key)
+	req.Header.Set("Authorization", "Bearer "+r.token)
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
 		r.t.Fatal(err)
@@ -165,37 +196,76 @@ func (r *rig) calls() string {
 	return string(data)
 }
 
-func TestPairing(t *testing.T) {
+func TestStrangersGetNothing(t *testing.T) {
 	r := newRig(t)
-	good := r.key
-	r.key = "wrong"
-	r.want(401, "GET", "/v1/status", "", nil)
-	r.want(401, "DELETE", "/v1/items/"+fileUID, "", nil)
-	code, _ := r.server.store.newCode()
-	for range pairingAttempts {
-		r.want(403, "POST", "/v1/pair", `{"code":"AAAA-AAAA"}`, nil)
+	good := r.token
+	for _, bad := range []string{"", "wrong", hash(good)} {
+		r.token = bad
+		r.want(401, "GET", "/v1/status", "", nil)
+		r.want(401, "GET", "/v1/items", "", nil)
+		r.want(401, "DELETE", "/v1/items/"+fileUID, "", nil)
+		r.want(401, "PUT", "/v1/uploads?name=x", "x", nil)
+		r.want(401, "GET", "/v1/items/"+fileUID+"/content", "", nil)
 	}
-	r.want(403, "POST", "/v1/pair", fmt.Sprintf(`{"code":%q}`, code), nil)
-	r.key = good
+	r.signIn(403, newFakePhone(t)) // genuine app, but not a paired phone
+	if r.calls() != "" {
+		t.Fatalf("a stranger reached Proton:\n%s", r.calls())
+	}
+	r.token = good
 	r.want(200, "GET", "/v1/status", "", nil)
-	data, _ := os.ReadFile(filepath.Join(r.server.store.dir, "devices.json"))
-	if strings.Contains(string(data), good) {
-		t.Fatal("the device key is stored in the clear")
+}
+
+func TestPairingCodes(t *testing.T) {
+	r := newRig(t)
+	code := r.code()
+	r.pair(204, newFakePhone(t), code)
+	r.pair(403, newFakePhone(t), code)
+
+	code = r.code()
+	fake := newFakePhone(t)
+	fake.appID = "OTHERTEAM1.com.example"
+	for range pairingAttempts + 1 { // not our app, so these don't use up the attempts
+		r.pair(403, fake, "AAAA-AAAA")
 	}
+	r.pair(204, newFakePhone(t), code)
+
+	code = r.code()
+	for range pairingAttempts {
+		r.pair(403, newFakePhone(t), "AAAA-AAAA")
+	}
+	r.pair(403, newFakePhone(t), code)
+}
+
+func TestSessions(t *testing.T) {
+	r := newRig(t)
+	body := r.session(r.phone)
+	r.want(200, "POST", "/v1/session", body, nil)
+	r.want(401, "POST", "/v1/session", body, nil) // replay
+	r.want(401, "POST", "/v1/session", `{"challenge":"made-up"}`, nil)
+
+	thief := newFakePhone(t)
+	thief.keyID = r.phone.keyID // knows the ID, not the key
+	thief.counter = 100
+	r.signIn(401, thief)
+
+	r.server.mu.Lock()
+	for k, v := range r.server.sessions {
+		v.expires = time.Now().Add(-time.Second)
+		r.server.sessions[k] = v
+	}
+	r.server.mu.Unlock()
+	r.want(401, "GET", "/v1/status", "", nil)
+	r.token = r.signIn(200, r.phone)
+	r.want(200, "GET", "/v1/status", "", nil)
+
 	var st state
+	data, _ := os.ReadFile(filepath.Join(r.server.store.dir, "devices.json"))
 	json.Unmarshal(data, &st)
 	if err := r.server.store.revoke(st.Devices[0].ID); err != nil {
 		t.Fatal(err)
 	}
 	r.want(401, "GET", "/v1/status", "", nil)
-}
-
-func TestCodeWorksOnce(t *testing.T) {
-	r := newRig(t)
-	code, _ := r.server.store.newCode()
-	body := fmt.Sprintf(`{"code":%q}`, code)
-	r.want(200, "POST", "/v1/pair", body, nil)
-	r.want(403, "POST", "/v1/pair", body, nil)
+	r.signIn(403, r.phone)
 }
 
 func TestListAndChange(t *testing.T) {
@@ -266,7 +336,7 @@ func TestOneCLIAtATime(t *testing.T) {
 	for range 8 {
 		go func() {
 			req, _ := http.NewRequest("GET", r.web.URL+"/v1/items", nil)
-			req.Header.Set("Authorization", "Bearer "+r.key)
+			req.Header.Set("Authorization", "Bearer "+r.token)
 			res, err := http.DefaultClient.Do(req)
 			if err != nil {
 				errs <- err.Error()

@@ -72,14 +72,18 @@ func serve(store Store, dir string) error {
 		return err
 	}
 	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
-		return errors.New("SAKURA_DRIVE_LISTEN must be a loopback address; Tailscale Serve provides the private HTTPS address")
+		return errors.New("SAKURA_DRIVE_LISTEN must be a loopback address; Tailscale provides the HTTPS address")
 	}
 	root := strings.TrimRight(setting("SAKURA_DRIVE_ROOT", "/my-files"), "/")
 	if root != "/my-files" && !strings.HasPrefix(root, "/my-files/") {
 		return errors.New("SAKURA_DRIVE_ROOT must be /my-files or a folder inside it")
 	}
+	attest, err := newAttestor(os.Getenv("SAKURA_DRIVE_APP_ID"), setting("SAKURA_DRIVE_ATTEST", "production"), appleRoot)
+	if err != nil {
+		return fmt.Errorf("%w; set SAKURA_DRIVE_APP_ID to TEAMID.bundle.id", err)
+	}
 	proton := newProton(setting("SAKURA_DRIVE_CLI", "proton-drive"), root)
-	server, err := newServer(proton, store, filepath.Join(dir, "transfers"), 10*time.Minute)
+	server, err := newServer(proton, store, attest, filepath.Join(dir, "transfers"), 10*time.Minute)
 	if err != nil {
 		return err
 	}
@@ -90,7 +94,8 @@ func serve(store Store, dir string) error {
 			server.clean(now)
 		}
 	}()
-	web := &http.Server{Addr: address, Handler: server.handler(), ReadHeaderTimeout: 10 * time.Second}
+	web := &http.Server{Addr: address, Handler: server.handler(), ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 16 << 10}
 	go func() {
 		<-ctx.Done()
 		web.Close()

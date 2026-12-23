@@ -1,10 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -21,13 +21,19 @@ const (
 	codeAlphabet    = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789" // 32 symbols, no I, O, 0 or 1
 )
 
-var errPairing = errors.New("that code is wrong or has expired")
+var (
+	errPairing  = errors.New("that code is wrong or has expired")
+	errUnpaired = errors.New("this device isn't paired with the server")
+)
 
+// Device is a paired copy of Sakura. Its private key never leaves the phone.
 type Device struct {
-	ID       string    `json:"id"`
-	Name     string    `json:"name"`
-	KeyHash  string    `json:"keyHash"`
-	PairedAt time.Time `json:"pairedAt"`
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	KeyID     []byte    `json:"keyID"`
+	PublicKey []byte    `json:"publicKey"`
+	Counter   uint32    `json:"counter"`
+	PairedAt  time.Time `json:"pairedAt"`
 }
 
 type state struct {
@@ -108,10 +114,14 @@ func (s Store) newCode() (string, error) {
 	return code[:4] + "-" + code[4:], err
 }
 
-func (s Store) pair(code, name string) (string, error) {
-	code = strings.ToUpper(strings.NewReplacer("-", "", " ", "").Replace(code))
-	var key string
-	err := s.with(true, func(st *state) error {
+func normalizeCode(code string) string {
+	return strings.ToUpper(strings.NewReplacer("-", "", " ", "").Replace(code))
+}
+
+// pair adds a device whose App Attest key has already been verified, so only
+// a genuine copy of the app can use up the attempts.
+func (s Store) pair(code, name string, keyID, publicKey []byte) error {
+	return s.with(true, func(st *state) error {
 		p := st.Pairing
 		if p == nil || time.Now().After(p.Expires) {
 			st.Pairing = nil
@@ -124,21 +134,51 @@ func (s Store) pair(code, name string) (string, error) {
 			return errPairing
 		}
 		st.Pairing = nil
-		raw := make([]byte, 36)
-		rand.Read(raw)
-		key = base64.RawURLEncoding.EncodeToString(raw[:32])
-		st.Devices = append(st.Devices, Device{hex.EncodeToString(raw[32:]), name, hash(key), time.Now().UTC()})
+		id := make([]byte, 4)
+		rand.Read(id)
+		st.Devices = append(st.Devices, Device{hex.EncodeToString(id), name, keyID, publicKey, 0, time.Now().UTC()})
 		return nil
 	})
-	return key, err
 }
 
-func (s Store) allowed(key string) bool {
-	found := false
-	h := hash(key)
+// signIn runs check on the device that owns keyID and saves the new counter.
+func (s Store) signIn(keyID []byte, check func(Device) (uint32, error)) (string, error) {
+	// Look first without writing, so strangers can't make the server rewrite its file.
+	known := false
 	err := s.with(false, func(st *state) error {
 		for _, d := range st.Devices {
-			found = same(d.KeyHash, h) || found
+			known = known || bytes.Equal(d.KeyID, keyID)
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	if !known {
+		return "", errUnpaired
+	}
+	var id string
+	err = s.with(true, func(st *state) error {
+		for i, d := range st.Devices {
+			if bytes.Equal(d.KeyID, keyID) {
+				counter, err := check(d)
+				if err != nil {
+					return err
+				}
+				st.Devices[i].Counter, id = counter, d.ID
+				return nil
+			}
+		}
+		return errUnpaired
+	})
+	return id, err
+}
+
+func (s Store) paired(id string) bool {
+	found := false
+	err := s.with(false, func(st *state) error {
+		for _, d := range st.Devices {
+			found = found || d.ID == id
 		}
 		return nil
 	})

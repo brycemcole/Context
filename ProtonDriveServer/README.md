@@ -5,8 +5,10 @@ A small server that runs at home and lets a paired copy of Sakura browse, open, 
 ## Security
 
 - The computer running this holds a signed-in Proton session. Anyone who controls that computer account can read the whole Drive.
-- The server listens only on the computer itself. Tailscale Serve gives the phone a private HTTPS address. Never use Tailscale Funnel or open a router port for it.
-- Every request needs a key issued by pairing. Keys are stored hashed and can be revoked.
+- The server listens only on the computer itself. Tailscale Funnel gives it a public HTTPS address, so the phone doesn't need Tailscale. Encryption ends on this computer; Tailscale's relays can't read the traffic.
+- Anyone can find that address, but only `/v1/challenge`, `/v1/pair` and `/v1/session` answer strangers, and none of them touch Proton Drive.
+- Pairing needs both a one-time code from this computer and an Apple App Attest proof that the request comes from the configured app. After that, the server accepts only that phone's key, which stays in its Secure Enclave.
+- Each sign-in uses a fresh challenge and gives the phone a token that lasts 15 minutes. `sakura-drive revoke` cuts a phone off at once.
 - Delete always means Move to Trash. There is no route for permanent deletion.
 - `SAKURA_DRIVE_ROOT` limits Sakura to one folder. The Proton session itself still covers the whole account.
 - Downloaded copies are kept unencrypted for 10 minutes after they were last read, then erased. They are also erased at start and stop.
@@ -14,7 +16,7 @@ A small server that runs at home and lets a paired copy of Sakura browse, open, 
 
 ## Install on Linux
 
-Needs Go 1.24 or later to build, plus `pass`, `gpg` and Tailscale.
+Needs Go 1.25 or later to build, plus `pass`, `gpg` and Tailscale.
 
 ```sh
 go build -o ~/.local/bin/sakura-drive .
@@ -27,17 +29,20 @@ mkdir -p -m 700 ~/.local/share/sakura-drive ~/.local/share/sakura-drive/gnupg
 ./with-env proton-drive auth login     # open the printed link on any device
 ./with-env proton-drive filesystem list /my-files
 
+# The app allowed to connect: Apple team ID, a dot, then the bundle ID. Use
+# SAKURA_DRIVE_ATTEST=development for builds installed from Xcode.
 mkdir -p ~/.config/systemd/user
+printf 'SAKURA_DRIVE_APP_ID=TEAMID.bundle.id\nSAKURA_DRIVE_ATTEST=development\n' > ~/.config/sakura-drive.env
 cp sakura-drive.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now sakura-drive
 loginctl enable-linger                 # keep running after logout and restart
 
-tailscale serve --bg 8787              # prints the private HTTPS address
+sudo tailscale funnel --bg --https=443 8787   # prints the public HTTPS address
 sakura-drive pair                      # prints a code to enter in Sakura
 ```
 
-Optional settings go in `~/.config/sakura-drive.env`, such as `SAKURA_DRIVE_ROOT=/my-files/Sakura`.
+`~/.config/sakura-drive.env` can also hold `SAKURA_DRIVE_ROOT=/my-files/Sakura`.
 
 `sakura-drive devices` lists paired devices and `sakura-drive revoke DEVICE_ID` removes one.
 
@@ -47,11 +52,18 @@ Keep the CLI up to date. Proton plans an encryption change that older versions w
 
 ## API
 
-All routes except `/v1/pair` need `Authorization: Bearer KEY`. Errors are `{"error": "message"}`.
+Errors are `{"error": "message"}`. The first three routes are open; the rest need `Authorization: Bearer TOKEN`. On 401, sign in again with a new challenge. On 403 from `/v1/session`, the phone is no longer paired.
+
+`keyID`, `attestation` and `assertion` are standard base64. The `clientDataHash` given to App Attest is the SHA-256 of this exact UTF-8 text, with `\n` as a line feed:
+
+- Pairing: `sakura-drive pair v1\nCHALLENGE\nCODE`, with the code in capitals and without dashes or spaces
+- Sign-in: `sakura-drive session v1\nCHALLENGE`
 
 | Request | Result |
 | --- | --- |
-| `POST /v1/pair` `{code, name}` | `{key}` |
+| `POST /v1/challenge` | `{challenge}`, valid for 2 minutes |
+| `POST /v1/pair` `{challenge, code, name, keyID, attestation}` | 204 when paired |
+| `POST /v1/session` `{challenge, keyID, assertion}` | `{token, expiresIn}` |
 | `GET /v1/status` | `{version, rootID}` |
 | `GET /v1/items?parent=ID` | `{parentID, items}`; leave out `parent` for the top folder |
 | `POST /v1/folders` `{parentID, name}` | The new folder |

@@ -22,6 +22,8 @@ const (
 	quickTimeout    = 3 * time.Minute
 	transferTimeout = 6 * time.Hour
 	jobLifetime     = time.Hour
+	sessionLifetime = 15 * time.Minute
+	sessionLimit    = 100
 )
 
 // Job is one transfer between this server and Proton Drive.
@@ -36,18 +38,26 @@ type Job struct {
 	dir    string
 }
 
+type session struct {
+	device  string
+	expires time.Time
+}
+
 type Server struct {
 	proton *Proton
 	store  Store
+	attest *Attestor
+	ask    *Challenger
 	tmp    string
 	keep   time.Duration // how long a decrypted download stays on disk
 
 	mu        sync.Mutex
 	jobs      map[string]*Job
-	downloads map[string]*Job // by item ID
+	downloads map[string]*Job    // by item ID
+	sessions  map[string]session // by token hash
 }
 
-func newServer(p *Proton, store Store, tmp string, keep time.Duration) (*Server, error) {
+func newServer(p *Proton, store Store, attest *Attestor, tmp string, keep time.Duration) (*Server, error) {
 	// Decrypted files left by a crash or power cut must not survive a restart.
 	if err := os.RemoveAll(tmp); err != nil {
 		return nil, err
@@ -55,8 +65,8 @@ func newServer(p *Proton, store Store, tmp string, keep time.Duration) (*Server,
 	if err := os.MkdirAll(tmp, 0o700); err != nil {
 		return nil, err
 	}
-	return &Server{proton: p, store: store, tmp: tmp, keep: keep,
-		jobs: map[string]*Job{}, downloads: map[string]*Job{}}, nil
+	return &Server{proton: p, store: store, attest: attest, ask: newChallenger(), tmp: tmp, keep: keep,
+		jobs: map[string]*Job{}, downloads: map[string]*Job{}, sessions: map[string]session{}}, nil
 }
 
 func (s *Server) handler() http.Handler {
@@ -71,17 +81,37 @@ func (s *Server) handler() http.Handler {
 	private.HandleFunc("GET /v1/items/{id}/content", s.content)
 	private.HandleFunc("GET /v1/jobs/{id}", s.job)
 
+	// Anyone on the internet can reach these three, so they stay small and
+	// never touch Proton Drive.
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v1/pair", s.pair)
+	mux.HandleFunc("POST /v1/challenge", public(func(w http.ResponseWriter, r *http.Request) {
+		reply(w, http.StatusOK, map[string]string{"challenge": s.ask.issue(time.Now())})
+	}))
+	mux.HandleFunc("POST /v1/pair", public(s.pair))
+	mux.HandleFunc("POST /v1/session", public(s.signIn))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		key, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if !ok || !s.store.allowed(key) {
-			fail(w, http.StatusUnauthorized, "This device isn't paired with the server.")
+		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok || !s.signedIn(token) {
+			fail(w, http.StatusUnauthorized, "Sign in again.")
 			return
 		}
 		private.ServeHTTP(w, r)
 	})
 	return mux
+}
+
+func public(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		http.NewResponseController(w).SetReadDeadline(time.Now().Add(15 * time.Second))
+		next(w, r)
+	}
+}
+
+func (s *Server) signedIn(token string) bool {
+	s.mu.Lock()
+	current, ok := s.sessions[hash(token)]
+	s.mu.Unlock()
+	return ok && time.Now().Before(current.expires) && s.store.paired(current.device)
 }
 
 func reply(w http.ResponseWriter, code int, value any) {
@@ -124,15 +154,29 @@ func validName(name string) bool {
 }
 
 func (s *Server) pair(w http.ResponseWriter, r *http.Request) {
-	var body struct{ Code, Name string }
+	var body struct {
+		Challenge, Code, Name string
+		KeyID, Attestation    []byte
+	}
 	if !readJSON(w, r, &body) {
 		return
 	}
+	code := normalizeCode(body.Code)
+	if !s.ask.valid(body.Challenge, time.Now()) {
+		fail(w, http.StatusForbidden, "That took too long. Try again.")
+		return
+	}
+	publicKey, err := s.attest.attest(body.Attestation, body.KeyID, digest(pairingData(body.Challenge, code)))
+	if err != nil {
+		log.Printf("refused pairing: %v", err)
+		fail(w, http.StatusForbidden, "The server couldn't confirm that this is your copy of Sakura.")
+		return
+	}
 	name := strings.TrimSpace(body.Name)
-	if name == "" || len(name) > 100 {
+	if name == "" || len(name) > 100 || !utf8.ValidString(name) {
 		name = "Sakura"
 	}
-	key, err := s.store.pair(body.Code, name)
+	err = s.store.pair(code, name, body.KeyID, publicKey)
 	if errors.Is(err, errPairing) {
 		fail(w, http.StatusForbidden, "That code is wrong or has expired. Create a new one on the server.")
 		return
@@ -143,7 +187,49 @@ func (s *Server) pair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Print("paired a new device")
-	reply(w, http.StatusOK, map[string]string{"key": key})
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// signIn trades an App Attest assertion for a short-lived token.
+func (s *Server) signIn(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Challenge        string
+		KeyID, Assertion []byte
+	}
+	if !readJSON(w, r, &body) {
+		return
+	}
+	if !s.ask.valid(body.Challenge, time.Now()) {
+		fail(w, http.StatusUnauthorized, "That took too long. Try again.")
+		return
+	}
+	device, err := s.store.signIn(body.KeyID, func(d Device) (uint32, error) {
+		return s.attest.assert(body.Assertion, d.PublicKey, digest(sessionData(body.Challenge)), d.Counter)
+	})
+	if errors.Is(err, errUnpaired) {
+		fail(w, http.StatusForbidden, "This device isn't paired with the server.")
+		return
+	}
+	if errors.Is(err, errAttest) {
+		log.Printf("refused sign-in: %v", err)
+		fail(w, http.StatusUnauthorized, "The server couldn't confirm that this is your copy of Sakura.")
+		return
+	}
+	if err != nil {
+		log.Printf("sign-in: %v", err)
+		fail(w, http.StatusInternalServerError, "The server couldn't sign this device in.")
+		return
+	}
+	raw := make([]byte, 32)
+	rand.Read(raw)
+	token := hex.EncodeToString(raw)
+	s.mu.Lock()
+	if len(s.sessions) >= sessionLimit {
+		clear(s.sessions) // paired devices just sign in again
+	}
+	s.sessions[hash(token)] = session{device, time.Now().Add(sessionLifetime)}
+	s.mu.Unlock()
+	reply(w, http.StatusOK, map[string]any{"token": token, "expiresIn": int(sessionLifetime.Seconds())})
 }
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
@@ -486,6 +572,11 @@ func (s *Server) clean(now time.Time) {
 		if j.State == "failed" || j.State == "done" && now.Sub(j.ended) > s.keep {
 			os.RemoveAll(j.dir)
 			delete(s.downloads, id)
+		}
+	}
+	for token, current := range s.sessions {
+		if now.After(current.expires) {
+			delete(s.sessions, token)
 		}
 	}
 	for id, j := range s.jobs {
