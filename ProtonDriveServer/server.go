@@ -1,0 +1,496 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"mime"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+)
+
+const (
+	quickTimeout    = 3 * time.Minute
+	transferTimeout = 6 * time.Hour
+	jobLifetime     = time.Hour
+)
+
+// Job is one transfer between this server and Proton Drive.
+type Job struct {
+	ID     string `json:"id"`
+	State  string `json:"state"` // running, done or failed
+	Bytes  int64  `json:"bytes"`
+	Total  int64  `json:"total"`
+	Error  string `json:"error,omitempty"`
+	ended  time.Time
+	itemID string
+	dir    string
+}
+
+type Server struct {
+	proton *Proton
+	store  Store
+	tmp    string
+	keep   time.Duration // how long a decrypted download stays on disk
+
+	mu        sync.Mutex
+	jobs      map[string]*Job
+	downloads map[string]*Job // by item ID
+}
+
+func newServer(p *Proton, store Store, tmp string, keep time.Duration) (*Server, error) {
+	// Decrypted files left by a crash or power cut must not survive a restart.
+	if err := os.RemoveAll(tmp); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(tmp, 0o700); err != nil {
+		return nil, err
+	}
+	return &Server{proton: p, store: store, tmp: tmp, keep: keep,
+		jobs: map[string]*Job{}, downloads: map[string]*Job{}}, nil
+}
+
+func (s *Server) handler() http.Handler {
+	private := http.NewServeMux()
+	private.HandleFunc("GET /v1/status", s.status)
+	private.HandleFunc("GET /v1/items", s.list)
+	private.HandleFunc("POST /v1/folders", s.createFolder)
+	private.HandleFunc("PATCH /v1/items/{id}", s.update)
+	private.HandleFunc("DELETE /v1/items/{id}", s.trash)
+	private.HandleFunc("PUT /v1/uploads", s.upload)
+	private.HandleFunc("POST /v1/items/{id}/download", s.download)
+	private.HandleFunc("GET /v1/items/{id}/content", s.content)
+	private.HandleFunc("GET /v1/jobs/{id}", s.job)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/pair", s.pair)
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		key, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok || !s.store.allowed(key) {
+			fail(w, http.StatusUnauthorized, "This device isn't paired with the server.")
+			return
+		}
+		private.ServeHTTP(w, r)
+	})
+	return mux
+}
+
+func reply(w http.ResponseWriter, code int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(value)
+}
+
+func fail(w http.ResponseWriter, code int, message string) {
+	reply(w, code, map[string]string{"error": message})
+}
+
+func failWith(w http.ResponseWriter, err error) {
+	code := http.StatusBadGateway
+	switch {
+	case errors.Is(err, errSignedOut):
+		code = http.StatusServiceUnavailable
+	case errors.Is(err, errNotFound):
+		code = http.StatusNotFound
+	case errors.Is(err, errOutside):
+		code = http.StatusForbidden
+	case errors.Is(err, context.DeadlineExceeded):
+		code, err = http.StatusGatewayTimeout, errors.New("Proton Drive took too long to answer")
+	}
+	fail(w, code, err.Error())
+}
+
+func readJSON(w http.ResponseWriter, r *http.Request, into any) bool {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(into); err != nil {
+		fail(w, http.StatusBadRequest, "The request wasn't readable.")
+		return false
+	}
+	return true
+}
+
+func validName(name string) bool {
+	return name != "" && name != "." && name != ".." && len(name) <= 255 &&
+		utf8.ValidString(name) && !strings.ContainsAny(name, "/\\\x00")
+}
+
+func (s *Server) pair(w http.ResponseWriter, r *http.Request) {
+	var body struct{ Code, Name string }
+	if !readJSON(w, r, &body) {
+		return
+	}
+	name := strings.TrimSpace(body.Name)
+	if name == "" || len(name) > 100 {
+		name = "Sakura"
+	}
+	key, err := s.store.pair(body.Code, name)
+	if errors.Is(err, errPairing) {
+		fail(w, http.StatusForbidden, "That code is wrong or has expired. Create a new one on the server.")
+		return
+	}
+	if err != nil {
+		log.Printf("pairing: %v", err)
+		fail(w, http.StatusInternalServerError, "The server couldn't save the pairing.")
+		return
+	}
+	log.Print("paired a new device")
+	reply(w, http.StatusOK, map[string]string{"key": key})
+}
+
+func (s *Server) status(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), quickTimeout)
+	defer cancel()
+	id, err := s.proton.rootItemID(ctx)
+	if err != nil {
+		failWith(w, err)
+		return
+	}
+	reply(w, http.StatusOK, map[string]any{"version": 1, "rootID": id})
+}
+
+// target reads an item ID and confirms that it is inside the shared folder.
+func (s *Server) target(ctx context.Context, w http.ResponseWriter, id string, allowRoot bool) (string, bool) {
+	root, err := s.proton.rootItemID(ctx)
+	if err == nil {
+		if id == "" || id == "root" {
+			id = root
+		}
+		if id == root && !allowRoot {
+			fail(w, http.StatusForbidden, "The top folder can't be changed.")
+			return "", false
+		}
+		err = s.proton.authorize(ctx, id)
+	}
+	if err != nil {
+		failWith(w, err)
+		return "", false
+	}
+	return id, true
+}
+
+func (s *Server) list(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), quickTimeout)
+	defer cancel()
+	id, ok := s.target(ctx, w, r.URL.Query().Get("parent"), true)
+	if !ok {
+		return
+	}
+	items, err := s.proton.list(ctx, id)
+	if err != nil {
+		failWith(w, err)
+		return
+	}
+	reply(w, http.StatusOK, map[string]any{"parentID": id, "items": items})
+}
+
+// Changes finish even if the phone disconnects midway, so they don't use r.Context().
+func changeContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), quickTimeout)
+}
+
+func (s *Server) createFolder(w http.ResponseWriter, r *http.Request) {
+	var body struct{ ParentID, Name string }
+	if !readJSON(w, r, &body) {
+		return
+	}
+	if !validName(body.Name) {
+		fail(w, http.StatusBadRequest, "That name can't be used.")
+		return
+	}
+	ctx, cancel := changeContext()
+	defer cancel()
+	parent, ok := s.target(ctx, w, body.ParentID, true)
+	if !ok {
+		return
+	}
+	item, err := s.proton.node(ctx, "create-folder", nodePath(parent), body.Name)
+	if err != nil {
+		failWith(w, err)
+		return
+	}
+	item.ParentID = parent
+	s.proton.remember(item.ID, parent)
+	reply(w, http.StatusCreated, item)
+}
+
+func (s *Server) update(w http.ResponseWriter, r *http.Request) {
+	var body struct{ Name, ParentID *string }
+	if !readJSON(w, r, &body) {
+		return
+	}
+	if (body.Name == nil) == (body.ParentID == nil) {
+		fail(w, http.StatusBadRequest, "Send either a new name or a new folder.")
+		return
+	}
+	if body.Name != nil && !validName(*body.Name) {
+		fail(w, http.StatusBadRequest, "That name can't be used.")
+		return
+	}
+	ctx, cancel := changeContext()
+	defer cancel()
+	id, ok := s.target(ctx, w, r.PathValue("id"), false)
+	if !ok {
+		return
+	}
+	var err error
+	if body.Name != nil {
+		_, err = s.proton.node(ctx, "rename", nodePath(id), *body.Name)
+	} else {
+		parent, ok := s.target(ctx, w, *body.ParentID, true)
+		if !ok {
+			return
+		}
+		err = s.proton.change(ctx, "move", id, nodePath(parent))
+	}
+	if err != nil {
+		failWith(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) trash(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := changeContext()
+	defer cancel()
+	id, ok := s.target(ctx, w, r.PathValue("id"), false)
+	if !ok {
+		return
+	}
+	if err := s.proton.change(ctx, "trash", id); err != nil {
+		failWith(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) newJob(itemID string, total int64) (*Job, error) {
+	raw := make([]byte, 16)
+	rand.Read(raw)
+	dir, err := os.MkdirTemp(s.tmp, "transfer-")
+	if err != nil {
+		return nil, err
+	}
+	return &Job{ID: hex.EncodeToString(raw), State: "running", Total: total, itemID: itemID, dir: dir}, nil
+}
+
+func (s *Server) finish(j *Job, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	j.ended = time.Now()
+	if err != nil {
+		j.State, j.Error = "failed", err.Error()
+		return
+	}
+	j.State, j.Bytes = "done", j.Total
+}
+
+// The CLI expands * ? [ { in local paths. The file is alone in its folder, so
+// a ? in place of each of those characters still matches only that file.
+var globSafe = strings.NewReplacer("*", "?", "[", "?", "{", "?")
+
+func (s *Server) upload(w http.ResponseWriter, r *http.Request) {
+	name := r.URL.Query().Get("name")
+	if !validName(name) {
+		fail(w, http.StatusBadRequest, "That name can't be used.")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), quickTimeout)
+	defer cancel()
+	parent, ok := s.target(ctx, w, r.URL.Query().Get("parent"), true)
+	if !ok {
+		return
+	}
+	j, err := s.newJob("", 0)
+	if err == nil {
+		j.Total, err = receive(r, filepath.Join(j.dir, name))
+	}
+	if err != nil {
+		if j != nil {
+			os.RemoveAll(j.dir)
+		}
+		log.Printf("receiving upload: %v", err)
+		fail(w, http.StatusInternalServerError, "The server didn't receive the whole file.")
+		return
+	}
+	s.mu.Lock()
+	s.jobs[j.ID] = j
+	view := *j
+	s.mu.Unlock()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), transferTimeout)
+		defer cancel()
+		err := s.proton.transfer(ctx, "upload", []string{"--file-conflict-strategy", "rename"},
+			filepath.Join(j.dir, globSafe.Replace(name)), nodePath(parent))
+		os.RemoveAll(j.dir)
+		s.finish(j, err)
+	}()
+	reply(w, http.StatusAccepted, view)
+}
+
+func receive(r *http.Request, path string) (int64, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return 0, err
+	}
+	n, err := io.Copy(f, r.Body)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil && r.ContentLength >= 0 && n != r.ContentLength {
+		err = io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
+func (s *Server) download(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), quickTimeout)
+	defer cancel()
+	id, ok := s.target(ctx, w, r.PathValue("id"), false)
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	if j := s.downloads[id]; j != nil && j.State != "failed" {
+		view := *j
+		s.mu.Unlock()
+		reply(w, http.StatusAccepted, view)
+		return
+	}
+	s.mu.Unlock()
+
+	n, err := s.proton.info(ctx, nodePath(id))
+	if err != nil {
+		failWith(w, err)
+		return
+	}
+	if n.Type != "file" {
+		fail(w, http.StatusBadRequest, "Only files can be downloaded.")
+		return
+	}
+	j, err := s.newJob(id, n.item().Size)
+	if err != nil {
+		log.Printf("starting download: %v", err)
+		fail(w, http.StatusInternalServerError, "The server has no room for that file.")
+		return
+	}
+	s.mu.Lock()
+	if other := s.downloads[id]; other != nil && other.State != "failed" {
+		view := *other
+		s.mu.Unlock()
+		os.RemoveAll(j.dir)
+		reply(w, http.StatusAccepted, view)
+		return
+	}
+	s.jobs[j.ID], s.downloads[id] = j, j
+	view := *j
+	s.mu.Unlock()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), transferTimeout)
+		defer cancel()
+		err := s.proton.transfer(ctx, "download", []string{"--file-conflict-strategy", "remove"}, nodePath(id), j.dir)
+		if err == nil {
+			_, err = onlyFile(j.dir)
+		}
+		if err != nil {
+			os.RemoveAll(j.dir)
+		}
+		s.finish(j, err)
+	}()
+	reply(w, http.StatusAccepted, view)
+}
+
+func onlyFile(dir string) (string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", err
+	}
+	if len(entries) != 1 || !entries[0].Type().IsRegular() {
+		return "", errors.New("Proton Drive did not deliver the file")
+	}
+	return filepath.Join(dir, entries[0].Name()), nil
+}
+
+func (s *Server) content(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	j := s.downloads[r.PathValue("id")]
+	ready := j != nil && j.State == "done"
+	if ready {
+		j.ended = time.Now() // reading a file keeps it around a little longer
+	}
+	s.mu.Unlock()
+	if !ready {
+		fail(w, http.StatusConflict, "That file isn't ready yet.")
+		return
+	}
+	path, err := onlyFile(j.dir)
+	if err != nil {
+		fail(w, http.StatusConflict, "That file isn't ready yet.")
+		return
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		fail(w, http.StatusConflict, "That file isn't ready yet.")
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "The server couldn't read that file.")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": filepath.Base(path)}))
+	http.ServeContent(w, r, path, info.ModTime(), f)
+}
+
+func (s *Server) job(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	j := s.jobs[r.PathValue("id")]
+	if j == nil {
+		s.mu.Unlock()
+		fail(w, http.StatusNotFound, "That transfer is no longer listed.")
+		return
+	}
+	view := *j
+	s.mu.Unlock()
+	if view.State == "running" && view.itemID != "" {
+		view.Bytes = min(folderSize(view.dir), view.Total)
+	}
+	reply(w, http.StatusOK, view)
+}
+
+func folderSize(dir string) (total int64) {
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if info, err := e.Info(); err == nil {
+			total += info.Size()
+		}
+	}
+	return total
+}
+
+// clean erases decrypted downloads after s.keep and forgets old transfers.
+func (s *Server) clean(now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, j := range s.downloads {
+		if j.State == "failed" || j.State == "done" && now.Sub(j.ended) > s.keep {
+			os.RemoveAll(j.dir)
+			delete(s.downloads, id)
+		}
+	}
+	for id, j := range s.jobs {
+		if j.State != "running" && now.Sub(j.ended) > jobLifetime {
+			delete(s.jobs, id)
+		}
+	}
+}
