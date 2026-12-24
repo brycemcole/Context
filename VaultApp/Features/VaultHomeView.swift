@@ -4469,36 +4469,43 @@ private struct StableOptionsMenuButton: UIViewRepresentable {
                 ])
             }
 
-            let viewMenu = UIMenu(
-                title: "View",
-                options: .displayInline,
-                children: [
-                    makeAction(
-                        title: "Grid",
-                        imageName: "square.grid.2x2",
-                        state: state.viewMode == .grid ? .on : .off
-                    ) { [weak self] in self?.actions.setViewMode(.grid) },
-                    makeAction(
-                        title: "List",
-                        imageName: "list.bullet",
-                        state: state.viewMode == .list ? .on : .off
-                    ) { [weak self] in self?.actions.setViewMode(.list) },
-                    UIMenu(
-                        title: "Grid Columns",
-                        children: (2...4).map { count in
-                            makeAction(
-                                title: "\(count) Columns",
-                                imageName: "rectangle.split.\(count)",
-                                state: state.gridColumnCount == count ? .on : .off
-                            ) { [weak self] in self?.actions.setGridColumnCount(count) }
-                        }
-                    )
-                ]
-            )
+            // Layout: Select, then a "View" group (layout / filter / sort / group),
+            // then folder actions, then a single "Manage" submenu for rarer
+            // maintenance tools, and finally app-level items.
+            let layoutActions: [UIMenuElement] = [
+                makeAction(
+                    title: "Grid",
+                    imageName: "square.grid.2x2",
+                    state: state.viewMode == .grid ? .on : .off
+                ) { [weak self] in self?.actions.setViewMode(.grid) },
+                makeAction(
+                    title: "List",
+                    imageName: "list.bullet",
+                    state: state.viewMode == .list ? .on : .off
+                ) { [weak self] in self?.actions.setViewMode(.list) }
+            ]
+            var viewChildren: [UIMenuElement] = [
+                UIMenu(title: "", options: [.displayInline, .singleSelection], children: layoutActions)
+            ]
+            if state.viewMode == .grid {
+                viewChildren.append(UIMenu(
+                    title: "Grid Size",
+                    image: UIImage(systemName: "square.grid.3x3"),
+                    children: (2...4).map { count in
+                        makeAction(
+                            title: "\(count) Columns",
+                            imageName: "rectangle.split.\(count)",
+                            state: state.gridColumnCount == count ? .on : .off
+                        ) { [weak self] in self?.actions.setGridColumnCount(count) }
+                    }
+                ))
+            }
 
-            let showMenu = UIMenu(
-                title: "Show",
-                options: .displayInline,
+            let filterMenu = UIMenu(
+                title: "Filter",
+                image: UIImage(systemName: state.mediaFilter == .all
+                    ? "line.3.horizontal.decrease.circle"
+                    : "line.3.horizontal.decrease.circle.fill"),
                 children: [
                     makeFilterAction("All Items", filter: .all, imageName: "square.grid.2x2"),
                     makeFilterAction("Images", filter: .images, imageName: "photo"),
@@ -4535,47 +4542,59 @@ private struct StableOptionsMenuButton: UIViewRepresentable {
                     makeGroupingAction("Size", value: .size, imageName: "internaldrive")
                 ]
             )
+            viewChildren.append(contentsOf: [filterMenu, sortMenu, groupingMenu])
 
-            var managementChildren: [UIMenuElement] = []
+            var folderChildren: [UIMenuElement] = []
             if let createFolder = actions.createFolder {
-                managementChildren.append(makeAction(title: "New Folder", imageName: "folder.badge.plus") { createFolder() })
+                folderChildren.append(makeAction(title: "New Folder", imageName: "folder.badge.plus") { createFolder() })
             }
             if let editFolder = actions.editFolder {
-                managementChildren.append(makeAction(title: "Edit Folder", imageName: "folder.badge.gearshape") { editFolder() })
+                folderChildren.append(makeAction(title: "Edit Folder", imageName: "folder.badge.gearshape") { editFolder() })
             }
-            managementChildren.append(makeAction(title: "Download This Folder", imageName: "icloud.and.arrow.down") { [weak self] in
+            folderChildren.append(makeAction(title: "Download Folder", imageName: "icloud.and.arrow.down") { [weak self] in
                 self?.actions.downloadFolder()
             })
-            managementChildren.append(makeAction(title: "Process Input Queue", imageName: "tray.and.arrow.down") { [weak self] in
-                self?.actions.processInput()
-            })
+
+            var manageChildren: [UIMenuElement] = [
+                makeAction(title: "Process Input Queue", imageName: "tray.and.arrow.down") { [weak self] in
+                    self?.actions.processInput()
+                }
+            ]
             if let organizeInput = actions.organizeInput {
-                managementChildren.append(makeAction(title: "Organize Input by Source", imageName: "folder.badge.gearshape") { organizeInput() })
+                manageChildren.append(makeAction(title: "Organize Input by Source", imageName: "tray.2") { organizeInput() })
             }
-            managementChildren.append(makeAction(title: "Compress Large Media", imageName: "arrow.down.right.and.arrow.up.left") { [weak self] in
+            manageChildren.append(makeAction(title: "Compress Large Media", imageName: "arrow.down.right.and.arrow.up.left") { [weak self] in
                 self?.actions.reviewLargeFiles()
             })
             if state.duplicateCount > 0 {
-                managementChildren.append(makeAction(
+                manageChildren.append(makeAction(
                     title: "Review \(state.duplicateCount) Duplicate\(state.duplicateCount == 1 ? "" : "s")",
-                    imageName: "rectangle.on.rectangle.badge.exclamationmark"
+                    imageName: "rectangle.on.rectangle"
                 ) { [weak self] in self?.actions.reviewDuplicates() })
             }
             if state.deadLinkCount > 0 {
-                managementChildren.append(makeAction(
+                manageChildren.append(makeAction(
                     title: "Review \(state.deadLinkCount) Dead Link\(state.deadLinkCount == 1 ? "" : "s")",
                     imageName: "link.badge.plus"
                 ) { [weak self] in self?.actions.reviewDeadLinks() })
             }
-            managementChildren.append(makeAction(title: "Activity", imageName: "bell") { [weak self] in
-                self?.actions.openActivity()
-            })
-            managementChildren.append(makeAction(title: "Settings & Storage Health", imageName: "gearshape") { [weak self] in
-                self?.actions.openSettings()
-            })
-            managementChildren.append(makeAction(title: "Lock Storage", imageName: "lock") { [weak self] in
-                self?.actions.lockStorage()
-            })
+            let manageMenu = UIMenu(
+                title: "Manage",
+                image: UIImage(systemName: "wrench.and.screwdriver"),
+                children: manageChildren
+            )
+
+            let appChildren: [UIMenuElement] = [
+                makeAction(title: "Activity", imageName: "bell") { [weak self] in
+                    self?.actions.openActivity()
+                },
+                makeAction(title: "Settings", imageName: "gearshape") { [weak self] in
+                    self?.actions.openSettings()
+                },
+                makeAction(title: "Lock Storage", imageName: "lock") { [weak self] in
+                    self?.actions.lockStorage()
+                }
+            ]
 
             return UIMenu(children: [
                 UIMenu(title: "", options: .displayInline, children: [makeAction(
@@ -4583,10 +4602,10 @@ private struct StableOptionsMenuButton: UIViewRepresentable {
                     imageName: "checkmark.circle",
                     attributes: state.canSelect ? [] : .disabled
                 ) { [weak self] in self?.actions.select() }]),
-                viewMenu,
-                showMenu,
-                UIMenu(title: "", options: .displayInline, children: [sortMenu, groupingMenu]),
-                UIMenu(title: "", options: .displayInline, children: managementChildren)
+                UIMenu(title: "", options: .displayInline, children: viewChildren),
+                UIMenu(title: "", options: .displayInline, children: folderChildren),
+                UIMenu(title: "", options: .displayInline, children: [manageMenu]),
+                UIMenu(title: "", options: .displayInline, children: appChildren)
             ])
         }
 
