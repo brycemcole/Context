@@ -288,14 +288,6 @@ struct ContextSettingsView: View {
 
                 Section {
                     NavigationLink {
-                        AppIconPickerView()
-                    } label: {
-                        Label("App Icon", systemImage: "app.badge")
-                    }
-                }
-
-                Section {
-                    NavigationLink {
                         XMediaBrowser(model: model, initialRoute: .login)
                     } label: {
                         Label("X / Twitter Login & Media", systemImage: "photo.on.rectangle")
