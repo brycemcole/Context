@@ -358,9 +358,9 @@ struct ArchivedPageBlocksView: View {
 
     private func priceText(_ product: WebPageProduct) -> String? {
         guard let price = product.price else { return nil }
-        let code = product.currency ?? "USD"
+        let code = ProductCurrency.resolve(product.currency, source: URL(string: document.sourceURL))
         func format(_ value: String) -> String {
-            guard let number = Double(value) else { return value }
+            guard let code, let number = Double(value) else { return value }
             return number.formatted(.currency(code: code))
         }
         if let high = product.highPrice, high != price { return "\(format(price)) – \(format(high))" }
@@ -382,6 +382,15 @@ struct ArchivedPageBlocksView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
+            }
+            if let variant = product.variantTitle ?? product.selectedColor {
+                Text("Selected: \(variant)").font(.subheadline)
+            }
+            if let colors = product.colors, !colors.isEmpty {
+                Text("Colors: \(colors.joined(separator: ", "))").font(.subheadline)
+            }
+            if let sizes = product.sizes, !sizes.isEmpty {
+                Text("Sizes: \(sizes.joined(separator: ", "))").font(.subheadline)
             }
             HStack(spacing: 14) {
                 if let rating = product.ratingValue {

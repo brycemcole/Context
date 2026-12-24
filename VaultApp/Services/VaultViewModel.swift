@@ -5859,6 +5859,9 @@ final class VaultViewModel: ObservableObject {
         }
 
         var importedCount = 0
+        var alreadySavedCount = 0
+        // Resolve a source once per drain. Always check membership against the live manifest.
+        var identityBySource: [String: String] = [:]
         var discardedProtectedCount = 0
         var failedNames: [String] = []
         var completedCount = 0
@@ -5974,6 +5977,29 @@ final class VaultViewModel: ObservableObject {
                     await self.importGate.release()
                     return
                 }
+                // Check under the import gate, after earlier inbox items have committed.
+                if let sharedURL,
+                   item.metadata.destinationFolderID == nil,
+                   let identity = SavedLinkIdentity.webKey(sharedURL.absoluteString) {
+                    if let existing = self.manifest.entries.first(where: { entry in
+                        guard let source = entry.sourceURL, SavedLinkIdentity.isCandidate(entry) else { return false }
+                        if let known = identityBySource[source] { return known == identity }
+                        let known = SavedLinkIdentity.webKey(source)
+                        identityBySource[source] = known
+                        return known == identity
+                    }) {
+                        self.committedSharedInboxEntryIDs[item.metadata.id] = existing.id
+                        committedInboxItems.append(item)
+                        alreadySavedCount += 1
+                        completedCount += 1
+                        if existing.kind == .link,
+                           !deferredLinkEntries.contains(where: { $0.id == existing.id }) {
+                            deferredLinkEntries.append(existing)
+                        }
+                        await self.importGate.release()
+                        return
+                    }
+                }
                 for _ in 0..<3 where savedManifest == nil && !failed {
                     // Re-read live state each attempt: a user import may have
                     // committed while this item waited for the slot.
@@ -6081,6 +6107,8 @@ final class VaultViewModel: ObservableObject {
                 label: "Imported \(importedCount) shared item\(importedCount == 1 ? "" : "s")",
                 detail: "Items are available in Input as they finish"
             )
+        } else if alreadySavedCount > 0 {
+            entryTransferState.complete(importOperationID, label: "Already saved", detail: "Skipped \(alreadySavedCount) existing links")
         } else if discardedProtectedCount > 0 {
             entryTransferState.complete(
                 importOperationID,
@@ -6097,7 +6125,7 @@ final class VaultViewModel: ObservableObject {
         } else if discardedProtectedCount > 0 {
             "Cleared \(discardedProtectedCount) unreadable queued item\(discardedProtectedCount == 1 ? "" : "s"). Share the originals again."
         } else {
-            "Imported \(importedCount) item\(importedCount == 1 ? "" : "s") into Input."
+            alreadySavedCount > 0 ? "Imported \(importedCount). Already saved \(alreadySavedCount)." : "Imported \(importedCount) item\(importedCount == 1 ? "" : "s") into Input."
         }
         if cancellationRequested {
             errorMessage = nil

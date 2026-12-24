@@ -24,6 +24,29 @@ struct WebPageBlock: Codable, Equatable, Sendable {
     var displayWidth: Int?
 }
 
+enum ProductCurrency {
+    private static let codes = Set(Locale.Currency.isoCurrencies.map(\.identifier))
+
+    static func resolve(_ raw: String?, source: URL?) -> String? {
+        let code = raw?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        // Older captures guessed USD for bare prices and JPY for every yen sign.
+        if isWeidian(source), code == nil || code == "USD" || code == "JPY" { return "CNY" }
+        if let code, codes.contains(code) { return code }
+        if isMarksAndWeb(source) { return "JPY" }
+        return nil
+    }
+
+    nonisolated static func isWeidian(_ url: URL?) -> Bool {
+        guard let host = url?.host?.lowercased() else { return false }
+        return host == "weidian.com" || host.hasSuffix(".weidian.com")
+    }
+
+    nonisolated static func isMarksAndWeb(_ url: URL?) -> Bool {
+        guard let host = url?.host?.lowercased() else { return false }
+        return host == "marksandweb.com" || host.hasSuffix(".marksandweb.com")
+    }
+}
+
 struct WebPageProduct: Codable, Equatable, Sendable {
     var name: String?
     var brand: String?
@@ -34,6 +57,10 @@ struct WebPageProduct: Codable, Equatable, Sendable {
     var sku: String?
     var ratingValue: String?
     var ratingCount: String?
+    var colors: [String]? = nil
+    var sizes: [String]? = nil
+    var selectedColor: String? = nil
+    var variantTitle: String? = nil
 }
 
 private final class CaptureNavigator: NSObject, WKNavigationDelegate {
@@ -100,7 +127,7 @@ extension WebPageArchiveService {
             if Task.isCancelled { return nil }
         }
         try? await Task.sleep(for: .seconds(1))
-        guard let json = try? await webView.callAsyncJavaScript(richCaptureScript, contentWorld: .page) as? String else { return nil }
+        guard let json = try? await webView.callAsyncJavaScript(richCaptureScript, arguments: ["sharedURL": url.absoluteString], contentWorld: .page) as? String else { return nil }
         return (json, await snapshots(in: json, webView: webView))
     }
 
@@ -251,9 +278,11 @@ extension WebPageArchiveService {
             }
             product = WebPageProduct(
                 name: stringValue(raw["name"]), brand: stringValue(raw["brand"]), price: stringValue(raw["price"]),
-                highPrice: stringValue(raw["high"]), currency: stringValue(raw["currency"]),
+                highPrice: stringValue(raw["high"]), currency: ProductCurrency.resolve(stringValue(raw["currency"]), source: url),
                 availability: stringValue(raw["availability"]), sku: stringValue(raw["sku"]),
-                ratingValue: rating.0, ratingCount: rating.1
+                ratingValue: rating.0, ratingCount: rating.1,
+                colors: raw["colors"] as? [String], sizes: raw["sizes"] as? [String],
+                selectedColor: stringValue(raw["selectedColor"]), variantTitle: stringValue(raw["variantTitle"])
             )
         }
         let title = stringValue(root["title"]) ?? product?.name ?? url.host ?? "Archived Page"
