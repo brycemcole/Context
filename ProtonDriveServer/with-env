@@ -1,0 +1,10 @@
+#!/bin/sh
+# Runs a command with the same Proton session the service uses, for example:
+#   ./with-env proton-drive auth login
+# Stop the service first. Two Proton CLI processes can sign each other out.
+data="$HOME/.local/share/sakura-drive"
+export PROTON_DRIVE_CREDENTIALS_STORE=pass
+export PASSWORD_STORE_DIR="$data/pass" GNUPGHOME="$data/gnupg"
+export PROTON_DRIVE_CACHE_DIR="$data/proton"
+export PATH="$HOME/.local/bin:$PATH"
+exec "$@"

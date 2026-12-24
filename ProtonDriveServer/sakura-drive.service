@@ -1,0 +1,19 @@
+[Unit]
+Description=Proton Drive server for Sakura
+After=network-online.target
+
+[Service]
+EnvironmentFile=-%h/.config/sakura-drive.env
+Environment=PROTON_DRIVE_CREDENTIALS_STORE=pass
+Environment=PASSWORD_STORE_DIR=%h/.local/share/sakura-drive/pass
+Environment=GNUPGHOME=%h/.local/share/sakura-drive/gnupg
+Environment=PROTON_DRIVE_CACHE_DIR=%h/.local/share/sakura-drive/proton
+Environment=SAKURA_DRIVE_CLI=%h/.local/bin/proton-drive
+ExecStart=%h/.local/bin/sakura-drive serve
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
