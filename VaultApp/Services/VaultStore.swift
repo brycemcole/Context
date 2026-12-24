@@ -410,7 +410,9 @@ enum VaultStore {
             }
             var createdBlobURLs: [URL] = []
             backfillImageFingerprints(in: &manifest, root: root, key: key)
-            var duplicateIndex = DuplicateIndex(entries: manifest.entries)
+            let checkLinks = payloads.contains { $0.restorationMetadata == nil &&
+                ($0.kind == .link || $0.contentType.identifier == UTType.contextPage.identifier) }
+            var duplicateIndex = DuplicateIndex(entries: manifest.entries, indexLinks: checkLinks)
 
             do {
                 for payload in payloads {
@@ -426,7 +428,10 @@ enum VaultStore {
                     let fingerprint = visual.fingerprint
                     let duplicateMatch = duplicateIndex.match(
                         contentHash: contentHash,
-                        imageFingerprint: fingerprint
+                        imageFingerprint: fingerprint,
+                        link: payload.restorationMetadata == nil && (payload.kind == .link ||
+                            payload.contentType.identifier == UTType.contextPage.identifier)
+                            ? SavedLinkIdentity.webKey(payload.sourceURL) : nil
                     )
                     let isDuplicate = duplicateMatch != nil
                     let restorationFolderID = payload.restorationMetadata?.folderID.flatMap { folderID in
@@ -705,11 +710,15 @@ enum VaultStore {
             var prepared = prepared
             let baselineIDs = Set(baseline.entries.map(\.id))
             let baselineFolderIDs = Set((baseline.folders ?? []).map(\.id))
-            var duplicateIndex = DuplicateIndex(entries: current.entries)
+            let checkLinks = prepared.entries.contains { !baselineIDs.contains($0.id) && ($0.kind == .link || $0.isWebPageArchive) }
+            var duplicateIndex = DuplicateIndex(entries: current.entries, indexLinks: checkLinks)
             var destinations = current
             for index in prepared.entries.indices where !baselineIDs.contains(prepared.entries[index].id) {
                 let entry = prepared.entries[index]
-                let match = entry.contentHash.flatMap { duplicateIndex.match(contentHash: $0, imageFingerprint: entry.imageFingerprint) }
+                let match = entry.contentHash.flatMap {
+                    duplicateIndex.match(contentHash: $0, imageFingerprint: entry.imageFingerprint,
+                                         link: checkLinks ? SavedLinkIdentity.key(for: entry) : nil)
+                }
                 guard entry.ephemeralDuplicate || match != nil else {
                     duplicateIndex.insert(entry)
                     continue
@@ -1950,6 +1959,8 @@ enum VaultStore {
     }
 
     private struct DuplicateIndex {
+        private let indexLinks: Bool
+        private var entryIDByLink: [String: UUID] = [:]
         private var entryIDByHash: [String: UUID] = [:]
         private var photos: [UUID: VaultImageFingerprint] = [:]
         /// Perceptual candidates are bucketed by each byte of the 64-bit
@@ -1957,7 +1968,8 @@ enum VaultStore {
         /// seven differing bits, so one of the eight bytes must be identical.
         private var bucketsByByte: [UInt16: Set<UUID>] = [:]
 
-        init(entries: [VaultEntry]) {
+        init(entries: [VaultEntry], indexLinks: Bool = false) {
+            self.indexLinks = indexLinks
             for entry in entries where entry.deletedAt == nil && !entry.ephemeralDuplicate {
                 insert(entry)
             }
@@ -1971,6 +1983,7 @@ enum VaultStore {
         }
 
         mutating func insert(_ entry: VaultEntry) {
+            if indexLinks, let key = SavedLinkIdentity.key(for: entry) { entryIDByLink[key] = entry.id }
             if let hash = entry.contentHash { entryIDByHash[hash] = entry.id }
             if entry.kind == .photo, let fingerprint = entry.imageFingerprint,
                let keys = Self.bucketKeys(for: fingerprint) {
@@ -1979,7 +1992,8 @@ enum VaultStore {
             }
         }
 
-        func match(contentHash: String, imageFingerprint: VaultImageFingerprint?) -> DuplicateMatch? {
+        func match(contentHash: String, imageFingerprint: VaultImageFingerprint?, link: String? = nil) -> DuplicateMatch? {
+            if let link, let id = entryIDByLink[link] { return DuplicateMatch(entryID: id, similarity: 1) }
             if let id = entryIDByHash[contentHash] { return DuplicateMatch(entryID: id, similarity: 1) }
             guard let imageFingerprint, let keys = Self.bucketKeys(for: imageFingerprint) else { return nil }
             var candidates = Set<UUID>()

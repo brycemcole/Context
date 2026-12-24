@@ -556,6 +556,45 @@ enum LinkeeperFolderAssignment: Sendable, Equatable {
     case existing(id: UUID)
 }
 
+enum SavedLinkIdentity {
+    static func isCandidate(_ entry: VaultEntry) -> Bool {
+        entry.deletedAt == nil && !entry.ephemeralDuplicate &&
+            (entry.kind == .link || entry.isWebPageArchive)
+    }
+
+    static func key(for entry: VaultEntry) -> String? {
+        isCandidate(entry) ? webKey(entry.sourceURL) : nil
+    }
+
+    static func webKey(_ source: String?) -> String? {
+        guard let source, let url = URL(string: source), url.host != nil,
+              ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return nil }
+        return key(for: url)
+    }
+
+    static func key(for url: URL) -> String {
+        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url.absoluteString }
+        parts.scheme = parts.scheme?.lowercased()
+        parts.host = parts.host?.lowercased()
+        if (parts.scheme == "https" && parts.port == 443) || (parts.scheme == "http" && parts.port == 80) { parts.port = nil }
+        // Keep hash routes and variant selectors, but ignore ordinary page anchors.
+        if let fragment = parts.fragment, !fragment.contains("="), !fragment.hasPrefix("/") {
+            parts.fragment = nil
+        }
+        if parts.path.isEmpty { parts.path = "/" }
+        let weidian = ProductCurrency.isWeidian(url) && parts.path == "/item.html" &&
+            parts.queryItems?.contains { $0.name == "itemID" && $0.value?.isEmpty == false } == true
+        if weidian { parts.host = "weidian.com" }
+        let tracking = Set(["fbclid", "gclid", "dclid", "msclkid", "igshid", "mc_cid", "mc_eid"])
+        let items = parts.queryItems?.filter {
+            !(weidian && $0.name.lowercased() == "spider_token") && !$0.name.lowercased().hasPrefix("utm_") && !tracking.contains($0.name.lowercased())
+        }
+        // Swift's stable sort preserves the order of repeated parameters.
+        parts.queryItems = items?.isEmpty == false ? items?.sorted { $0.name < $1.name } : nil
+        return parts.string ?? url.absoluteString
+    }
+}
+
 enum LinkeeperImport {
     struct Result: Sendable {
         var bookmarks: [LinkeeperBookmark] = []
@@ -566,18 +605,7 @@ enum LinkeeperImport {
     }
 
     static func identity(for url: URL) -> String {
-        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url.absoluteString }
-        parts.scheme = parts.scheme?.lowercased()
-        parts.host = parts.host?.lowercased()
-        if (parts.scheme == "https" && parts.port == 443) || (parts.scheme == "http" && parts.port == 80) { parts.port = nil }
-        parts.fragment = nil
-        if parts.path.isEmpty { parts.path = "/" }
-        let tracking = Set(["fbclid", "gclid", "dclid", "msclkid", "igshid", "mc_cid", "mc_eid"])
-        let items = parts.queryItems?.filter {
-            !$0.name.lowercased().hasPrefix("utm_") && !tracking.contains($0.name.lowercased())
-        }
-        parts.queryItems = items?.isEmpty == false ? items : nil
-        return parts.string ?? url.absoluteString
+        SavedLinkIdentity.key(for: url)
     }
 
     static func parse(_ text: String) throws -> Result {
